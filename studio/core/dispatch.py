@@ -127,6 +127,10 @@ class Dispatcher:
         while self._tasks:
             tasks = list(self._tasks.values())
             await asyncio.gather(*tasks, return_exceptions=True)
+            # ``gather`` on an already-finished task does not yield, so the
+            # done callbacks that retire entries from ``_tasks`` would never
+            # run and the loop would spin forever.
+            await asyncio.sleep(0)
 
     wait_idle = drain
 
