@@ -1,0 +1,68 @@
+# Creation Studio managed GPU worker (example unit).
+#
+# Install as a *system* unit (root-owned, immutable) when the Studio service
+# user is allowed to manage it:
+#
+#   sudo install -m 0644 ops/runtime/creation-gpu-worker.service \
+#       /etc/systemd/system/creation-gpu-worker.service
+#   sudo systemctl daemon-reload
+#
+# For an unprivileged deployment install the same file as a *user* unit
+# (~/.config/systemd/user/creation-gpu-worker.service) and configure
+# `runtime.unit_scope: user` (the default).  Studio runs `systemctl --user`.
+#
+# The unit name and the command are an immutable allowlist: the API can start
+# and stop this unit, nothing else.  Never pass request data on the command
+# line; the worker reads its plan from its own loopback endpoint.
+#
+# The [Install] section is intentionally absent: Studio starts the worker on
+# demand after admission and stops it when the GPU is released.  Enabling it at
+# boot would create an unmanaged resident process that Studio has to reclaim.
+
+[Unit]
+Description=Creation Studio managed GPU worker
+Documentation=file:///opt/creation-studio/ops/runtime/README.md
+After=network-online.target
+# A crashed worker must stay down until Studio (or an operator) acts.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Immutable command allowlist.  Fixed argv, no shell, no user-controlled parts.
+ExecStart=/opt/creation-studio/worker/bin/python -m creation_worker --bind 127.0.0.1 --port 8769
+WorkingDirectory=/var/lib/creation-studio/worker
+# Dedicated loopback port.  Keep it distinct from every other local service.
+Environment=CREATION_WORKER_PORT=8769
+Environment=PYTHONUNBUFFERED=1
+# Exactly one GPU is visible to this worker.
+Environment=CUDA_VISIBLE_DEVICES=GPU-00000000-0000-0000-0000-000000000000
+
+# Reclaim the whole process tree.  The Runtime verifies unit-inactive + empty
+# cgroup + no attributed compute context before the next load may start.
+KillMode=control-group
+KillSignal=SIGTERM
+# Matches runtime.stop_grace_seconds (15 s).  TERM first, KILL after the grace.
+TimeoutStopSec=15
+# Never restart automatically: a restart would hide a crash from the Runtime.
+Restart=no
+SuccessExitStatus=143
+
+# No root, no Docker socket, no writable system paths.
+User=creation
+Group=creation
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/creation-studio
+LimitNOFILE=65536
+# A single GPU worker: no CUDA MPS, no fork storm.
+TasksMax=256
+MemoryMax=48G
+
+[Install]
+# Intentionally empty.  Do not enable at boot.
