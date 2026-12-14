@@ -12,13 +12,57 @@ edited.
 
 | Package | Findings | Branch | State |
 |---|---|---|---|
-| W1 Core ownership / queue / deadlines / packaging | CS-01, CS-05, CS-09, CS-10, CS-18, CS-20 (Core) | `fix/w1-core` | in progress |
-| W2 Runtime ownership / unit binding / fail-closed | CS-02, CS-03, CS-04, CS-11, CS-17 | `fix/w2-runtime` | in progress |
-| W4 Backends Stable Audio qualification | CS-13, CS-21 (adapter docs) | `fix/w4-backends` | in progress |
-| W3 Assets, body limits, storage, provenance, GC | CS-06, CS-07, CS-08, CS-12, CS-16 | `fix/w3-storage` | pending |
-| W5 Bundled UX + stdio MCP | CS-14 (web), CS-15, CS-20 (MCP) | `fix/w5-clients` | pending |
-| W6 Integration QA / release gate | CS-19, all cross-cutting | `fix/w6-qa` | pending |
-| Maintainer | CS-14 Core, CS-21 contract decisions, merge gate | `main` | in progress |
+| W1 Core ownership / queue / deadlines / packaging | CS-01, CS-05, CS-09, CS-10, CS-18, CS-20 (Core) | `fix/w1-core` | merged (`5a6f553`) |
+| W2 Runtime ownership / unit binding / fail-closed | CS-02, CS-03, CS-04, CS-11, CS-17 | `fix/w2-runtime` | merged (`d651650`) |
+| W4 Backends Stable Audio qualification | CS-13, CS-21 (adapter docs) | `fix/w4-backends` | merged (`908bdcc`) |
+| W3 Assets, body limits, storage, provenance, GC | CS-06, CS-07, CS-08, CS-12, CS-16 | `fix/w3-storage` | merged (`c1ee4eb`) |
+| W5 Bundled UX + stdio MCP | CS-14 (web), CS-15, CS-20 (MCP) | `fix/w5-clients` | merged (`cb28b31`) |
+| W6 Integration QA / release gate | CS-19, all cross-cutting | `fix/w6-qa` | in progress |
+| Maintainer wiring | CS-04/CS-13 health + binding, CS-14 Core, CS-21 decisions | `main` | merged (`8da60ae`, `0193875`, `b0da94c`) |
+
+## Work package results
+
+Each package added a regression that reproduces the audit observation before
+the fix; all standard runs are offline, model-free and do not use CUDA.
+
+- **W1 (CS-01, CS-05, CS-09, CS-10, CS-18, CS-20)** — `studio.lock` flock is
+  acquired before migrations/DB/recovery and released on failed startup or
+  shutdown; one claim deadline runs through preparation, admission, execution,
+  validation, collection and the success CAS with cancel-intent ordering;
+  queued jobs carry a model/backend/runtime-binding fingerprint checked at
+  claim; LOADING is persisted; the wheel carries migrations and contracts;
+  private modes and sanitised logs. Tests: `tests/core/{test_storelock,
+  test_deadlines,test_snapshot,test_loading_state,test_wheel_packaging,
+  test_permissions_logging}.py`.
+- **W2 (CS-02, CS-03, CS-04, CS-11, CS-17)** — unknown NVML/cgroup/unit
+  evidence is fail-closed (`CLEANUP_UNVERIFIED` + quarantine); partially
+  started units stay owned and are stopped/verified; every GPU backend resolves
+  its dedicated unit/device/endpoint; idle deadline, admission and reclaim run
+  under one lock with post-commit confirmation; a real subprocess fixture
+  worker proves crash handling and confirmed-vs-unverified stops. Tests:
+  `tests/runtime/{test_evidence,test_partial_start,test_binding,test_idle,
+  test_fixture_worker,test_units}.py`.
+- **W4 (CS-13, CS-21)** — `health()` requires reachable CUDA and the configured
+  repo/revision cached; the observed duration bounds `describe()`; `last_health`
+  and `runtime_binding()` are exposed; WAV/OGG are validated structurally from
+  bytes (real embedded Ogg fixture); upstream `interrupted` stays
+  `UPSTREAM_ERROR`. Tests: `tests/backends/`.
+- **W3 (CS-06, CS-07, CS-08, CS-12, CS-16)** — artifacts and imports are
+  validated from a Core-owned copy (PNG CRC/IDAT, WAV data completeness, GLB
+  external URI/extensions, voxel bounds, OGG pages); request bodies stream under
+  a byte cap; staging uses stable dirfds; workers get 0400 private input copies;
+  delete tombstones then reclaims physically with restart retry and capacity
+  accounting; provenance links inputs and inherits `mock`. Tests:
+  `tests/core/{test_media_validation,test_body_limits,test_storage_reclamation,
+  test_provenance}.py`.
+- **W5 (CS-14, CS-15, CS-20)** — Vite proxy targets 8765 and same-origin login
+  is tested; LOADING is indeterminate with cancel in every active state; polling
+  backs off 2–15 s and pauses when hidden; MCP publishes the exclusive model
+  reference, inlines waveform PNGs by content, enforces the real 512 KiB cap,
+  and rejects insecure token files. Tests: `mcp/tests/`, `web/src/**/*.test.*`.
+- **W6 (CS-19)** — browser evidence requires Chromium and Firefox, process-level
+  regressions, real stdio MCP coverage, OpenAPI operation/status/header matrix
+  and CI wiring. See the W6 report below.
 
 ## Maintainer decisions recorded during remediation
 
@@ -35,6 +79,11 @@ edited.
   "deferred" note in `docs/PROGRESS.md` was wrong and is corrected.
 - **Canonical local port** — API `127.0.0.1:8765`, Vite dev `127.0.0.1:5173`
   proxying `/v1` to 8765; both origins are in the shipped development config.
+- **Drain yield** — `Dispatcher.drain` yields after `gather` so completed tasks
+  retire through their done callbacks instead of spinning.
+- **Private inputs** — `build_plan` copies inputs after the staging directory
+  exists and passes 0400 copies to the worker; startup recovery reclaims
+  tombstoned objects left by a crash.
 
 ## Verification gate
 

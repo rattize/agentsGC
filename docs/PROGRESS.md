@@ -192,10 +192,14 @@ Both QA defects were fixed and their strict-xfail markers removed; see
 - **Contract conflict — upstream `interrupted`**: `docs/BACKEND_SPEC.md` asks
   for `error.code=interrupted`, but `ErrorCode` has no such value; mapped to
   `UPSTREAM_ERROR` with a sanitised message (`docs/DECISIONS.md` D15).
-- **Physical asset GC**: tombstoned assets keep their files; only orphan and
-  staging cleanup is implemented (allowed by `docs/ASSET_SPEC.md`).
+- **Physical asset GC**: implemented.  Deletion tombstones the row, keeps
+  provenance, removes preview references and reclaims the object file after
+  in-flight streams finish, retrying on restart; capacity accounting includes
+  tombstoned and quarantine bytes.
 - **CI**: `.github/workflows/ci.yml` is committed but was not executed on
-  GitHub in this environment; the same commands were run locally.
+  GitHub in this environment; the same commands were run locally.  The release
+  job includes the real stdio MCP E2E and an opt-in browser job runs Chromium
+  and Firefox.
 
 ## Integration order
 
