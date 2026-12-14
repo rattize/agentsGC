@@ -1,0 +1,45 @@
+[project]
+name = "creation-studio"
+version = "0.1.0"
+description = "Creation Studio control plane (model-free MVP)"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "pydantic>=2.9,<3",
+  "uvicorn>=0.30,<1",
+  "PyYAML>=6.0.2,<7",
+  "jsonschema>=4.23,<5",
+  "httpx>=0.27,<1",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8.3,<9",
+  "pytest-asyncio>=0.24,<1",
+  "openapi-spec-validator>=0.7,<1",
+]
+
+[project.scripts]
+creation-studio = "studio.app:main"
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["studio"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-ra"
+markers = [
+  "live_gpu: requires an operator-provisioned GPU unit and is excluded from standard runs",
+  "network: requires outbound network access and is excluded from standard runs",
+  "browser: requires a Playwright browser installation",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100

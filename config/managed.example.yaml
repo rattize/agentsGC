@@ -1,0 +1,69 @@
+# Managed (operator) configuration example.
+#
+# Copy to a protected location, fill in real digests and paths, then run with
+#   CREATION_PROFILE=managed CREATION_CONFIG=/etc/creation-studio/studio.yaml
+#
+# The Stable Audio adapter is registered but disabled by default.  Enabling it
+# requires an operator-provisioned dedicated instance (separate port, token,
+# output directory, SQLite and a read-only model cache mount).  The existing
+# Stable Audio service must stay independently usable.
+
+profile: managed
+
+allowed_hosts:
+  - 127.0.0.1
+  - localhost
+
+projects:
+  - id: demo
+    name: Demo Project
+
+auth:
+  session_ttl_seconds: 43200
+  cookie_secure: true
+  login_per_minute: 10
+  allowed_origins:
+    - https://studio.example.internal
+  principals:
+    - id: operator
+      role: operator
+      scopes: [read, generate, asset:write, asset:delete, session]
+      token_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      projects: [demo]
+
+backends:
+  mock:
+    type: mock
+    enabled: true
+  stable-audio:
+    type: http
+    enabled: false
+    base_url: http://127.0.0.1:8321
+    token_file: /etc/creation-studio/stable-audio.token
+    unit: creation-stable-audio.service
+    request_timeout_seconds: 5
+    service_max_duration: 30
+
+runtime:
+  mode: nvml
+  device_uuid: GPU-00000000-0000-0000-0000-000000000000
+  lock_path: /run/creation-studio/gpu.lock
+  idle_seconds: 60
+  thermal_limit_c: 80
+  thermal_release_c: 75
+  unit: creation-gpu-worker.service
+  stop_grace_seconds: 15
+  recovery_grace_seconds: 10
+
+limits:
+  queue_total: 64
+  queue_per_principal: 16
+  generate_per_minute: 30
+  import_per_minute: 10
+  json_body_bytes: 65536
+  upload_bytes: 268435456
+  gpu_wait_seconds: 1800
+  max_artifacts: 8
+  max_job_bytes: 536870912
+  store_bytes: 53687091200
+  reserve_bytes: 2147483648

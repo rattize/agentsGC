@@ -1,0 +1,71 @@
+# Creation Studio development configuration.
+#
+# Only token *digests* belong here.  The matching plaintext fixture tokens are
+# documented in config/tokens.example and are development-only.
+#
+#   CREATION_PROFILE=mock      real control plane with deterministic mocks
+#   CREATION_PROFILE=fake-api  test-only contract-shaped fixtures
+
+profiles:
+  mock:
+    backends:
+      mock:
+        type: mock
+        models:
+          - mock-image
+          - mock-audio
+          - mock-mesh
+          - mock-voxel
+    runtime:
+      mode: fake
+      simulated: true
+      device_uuid: fake-gpu-0000
+      idle_seconds: 60
+      total_mib: 24576
+      free_mib: 24000
+      temperature_c: 50
+  fake-api:
+    backends: {}
+    runtime:
+      mode: fake
+      simulated: true
+      device_uuid: fake-gpu-0000
+      idle_seconds: 60
+
+projects:
+  - id: demo
+    name: Demo Project
+  - id: lab
+    name: Agent Lab
+
+auth:
+  session_ttl_seconds: 43200
+  cookie_secure: false
+  login_per_minute: 10
+  allowed_origins:
+    - http://127.0.0.1:5173
+    - http://localhost:5173
+  principals:
+    - id: operator
+      role: operator
+      scopes: [read, generate, asset:write, asset:delete, session]
+      token_sha256: 1507034283204f06781282c46ca909ed7aadf81e45e6f3fe1be5712e5219595b
+      projects: [demo, lab]
+    - id: bot
+      role: agent
+      scopes: [read, generate, asset:write]
+      token_sha256: cccf7b05deeb4ea0c70cb464b2506a1860695c07243cab8424022f905b75a052
+      projects: [demo]
+
+limits:
+  queue_total: 64
+  queue_per_principal: 16
+  generate_per_minute: 30
+  import_per_minute: 10
+  json_body_bytes: 65536
+  upload_bytes: 268435456
+  gpu_wait_seconds: 1800
+  max_artifacts: 8
+  max_job_bytes: 536870912
+  store_bytes: 53687091200
+  reserve_bytes: 2147483648

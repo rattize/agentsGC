@@ -1,0 +1,12 @@
+# Development-only plaintext tokens.
+#
+# These match the SHA-256 digests in config/studio.yaml.  They are fixtures for
+# local development and tests, not secrets.  A managed deployment must generate
+# fresh 256-bit tokens and keep the plaintext in a client-only file with mode
+# 0600; only the digest is written to the server configuration.
+#
+# Generate a digest:
+#   python -m studio.core.config digest '<token>'
+
+CREATION_OPERATOR_TOKEN=fixture-operator-token-0000000000000001
+CREATION_AGENT_TOKEN=fixture-agent-token-00000000000000001

@@ -1,0 +1,89 @@
+# Implementation decisions
+
+Decisions taken while implementing the specification baseline.  Each entry
+records the specification reference, the interpretation and the reason.  Any
+change that would alter a shared contract must follow the change procedure in
+`docs/IMPLEMENTATION_PLAN.md` instead of being recorded here.
+
+## D1 — Toolchain
+
+Python 3.12 is selected through uv (`requires-python = ">=3.12,<3.13"`).  The
+web client is built with Node 22 (installed under `~/.local/opt/node-v22.14.0`
+and exposed on `PATH` through `~/.local/bin`).  No model weights, CUDA runtime
+or inference SDK is installed for the standard test suite.
+
+## D2 — Configuration shape
+
+A single YAML document holds shared `projects`/`auth`/`limits` plus optional
+`profiles.{mock,fake-api,managed}` overrides.  Only token SHA-256 digests are
+stored in configuration; plaintext lives in a client-only file
+(`config/tokens.example` documents the development fixtures).  `managed`
+requires an explicit configuration file and explicit principals.
+
+## D3 — Origin policy
+
+`auth.allowed_origins` is enforced exactly (no prefix matching) for login and
+for every cookie-authenticated state-changing request.  When the list is empty
+(development profiles) the check is disabled so loopback CLI/tests work; the
+managed example sets it.  Bearer clients never require an Origin.
+
+## D4 — Fake API versus mock profile
+
+`fake-api` is an in-memory, deterministic, contract-shaped fixture server used
+by GUI/MCP client development.  `mock` is the real control plane with
+deterministic mock adapters and SQLite.  The fake API enforces the same auth,
+scope, error envelope and schema rules so client code does not diverge.
+
+## D5 — `Job.artifact_ids`
+
+`artifact_ids` lists the job's `source` and `derived` assets ordered by asset
+ordinal.  `preview` assets are excluded from the job summary and are reached
+through `inspection.previews`.  This keeps previews from inflating the
+"artifacts per job" limit.
+
+## D6 — Slots and fairness
+
+Slots are fixed as `gpu:0`, `cpu:0`, `cpu:1`, `remote:0` (GPU 1, CPU 2,
+remote 1).  `jobs.priority_rank` stores 0 for `interactive` and 1 for `normal`
+so the claim index `(lane, state, priority_rank, accept_seq)` supports the
+fairness rule without SQL string comparisons.  `lane_policy.interactive_streak`
+persists the consecutive interactive count.
+
+## D7 — Rate limiting
+
+Admission limits are process-local sliding windows (single Core instance).  A
+restart intentionally resets short windows.  Rejected requests do not consume a
+slot; `Retry-After` is returned in whole seconds.
+
+## D8 — Migrations
+
+`PRAGMA user_version` is the schema version.  Each `migrations/NNNN_*.sql` runs
+inside `BEGIN IMMEDIATE ... COMMIT`.  Migrations containing `DROP TABLE`,
+`DROP COLUMN` or `ALTER TABLE` trigger a SQLite backup into
+`<data_dir>/backups/` before applying.
+
+## D9 — Body limits
+
+A pure-ASGI middleware rejects declared `Content-Length` above the JSON or
+upload limit with `413 TOO_LARGE`.  Upload handlers additionally re-check the
+actual byte length after reading, so a lying `Content-Length` cannot bypass the
+limit.
+
+## D10 — Cursor signing secret
+
+`cursor_secret` may be supplied as hex in configuration.  Otherwise a 32-byte
+secret is generated once at `<data_dir>/secret.key` with mode `0600`.  Cursors
+carry the ordering key plus the query scope and are rejected with
+`422 INVALID_INPUT` when the HMAC or the scope does not match.
+
+## D11 — GPU status permission
+
+`GET /v1/gpu` nulls `active_job_id` when the caller cannot read that job's
+project, as required by `docs/API_SPEC.md`.
+
+## D12 — Session revocation
+
+Sessions are stored as SHA-256 digests with an expiry timestamp.  Resolving a
+session re-checks `principals.active`, so token rotation or principal removal
+invalidates sessions on restart.  `DELETE /v1/session` is cookie-only; Bearer
+returns `403`.
