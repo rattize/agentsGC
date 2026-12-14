@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import pytest
 
-from studio.core.config import ConfigError
+from studio.backends import build_adapters
+from studio.core.config import ConfigError, load_settings
+from studio.runtime import build_runtime
 from tests.core.fakes import FakeAdapter, FakeClock, FakeRuntime, build_container
 
 MODEL = {"id": "mock-image", "version": "1"}
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class HealthAdapter(FakeAdapter):
@@ -74,6 +78,19 @@ def _bound_config(runtime: dict) -> dict:
             }
         }
     }
+
+
+def test_managed_example_accepts_a_cpu_mock_backend(tmp_path) -> None:
+    settings = load_settings(
+        config_path=REPO_ROOT / "config" / "managed.example.yaml",
+        profile="managed",
+        data_dir=tmp_path / "data",
+    )
+    runtime = build_runtime(settings.runtime, build_adapters(settings.backends))
+    # Config parsing must not demand a GPU unit for the CPU mock backend.
+    runtime._configure()
+    assert runtime.unit_bindings["mock"][0] is None
+    assert runtime.unit_bindings["stable-audio"][0] == "creation-stable-audio.service"
 
 
 def test_enabled_backend_requires_a_dedicated_unit(tmp_path) -> None:

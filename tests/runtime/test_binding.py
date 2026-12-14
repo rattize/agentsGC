@@ -284,6 +284,51 @@ async def test_gpu_plan_for_a_cpu_only_backend_is_refused(tmp_path: Path) -> Non
         await harness.close()
 
 
+async def test_cpu_lane_adapter_needs_no_gpu_binding(tmp_path: Path) -> None:
+    """A mock/CPU backend beside a GPU backend shares the process."""
+
+    class LaneAdapter(FakeAdapter):
+        def __init__(self, name: str, lane: str) -> None:
+            super().__init__(name)
+            self.lane = lane
+
+        def describe(self):
+            return ({"id": "model", "resources": {"lane": self.lane}},)
+
+    settings = two_backend_settings(tmp_path)
+    settings["units"] = {"stable-audio": "worker-audio"}
+    settings["backends"] = {
+        "stable-audio": {
+            "device_uuid": "GPU-audio",
+            "endpoint": "http://127.0.0.1:8766",
+        }
+    }
+    mock_unit = TaggedUnit("worker-mock", "mock", [])
+    audio_unit = TaggedUnit("worker-audio", "audio", [])
+    runtime = RuntimeService(
+        settings,
+        {
+            "mock": LaneAdapter("mock", "cpu"),
+            "stable-audio": LaneAdapter("stable-audio", "gpu"),
+        },
+        clock=FakeClock(),
+        observer=FakeGpuObserver(),
+        units={"worker-audio": audio_unit},
+        auto_monitor=False,
+    )
+    await runtime.start()
+    try:
+        assert set(runtime.unit_bindings) == {"stable-audio"}
+        await runtime.execute(
+            fake_plan(backend_id="mock", lane="cpu", peak_vram_mib=None), noop_emit
+        )
+        await runtime.finish("fence-0001", keep_warm=False)
+        assert mock_unit.start_calls == 0
+        assert audio_unit.start_calls == 0
+    finally:
+        await runtime.close()
+
+
 async def test_configured_profile_without_a_unit_key_binds_the_fake(tmp_path: Path) -> None:
     """The bundled mock profile sets no ``unit``; the fake is still releasable."""
 

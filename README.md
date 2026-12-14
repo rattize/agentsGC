@@ -114,12 +114,12 @@ JOB=$(curl -s -X POST "$API/v1/jobs" \
   -H 'content-type: application/json' \
   -H 'Idempotency-Key: curl-example-0001' \
   -d '{"project_id":"demo","model":{"id":"mock-image","version":"1"},"parameters":{"prompt":"sunrise","seed":12}}' \
-  | python -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 curl -s "$API/v1/jobs/$JOB" -H "Authorization: Bearer $TOKEN"
 
 # 成果物のメタデータとバイト（Range 可）
 ASSET=$(curl -s "$API/v1/jobs/$JOB" -H "Authorization: Bearer $TOKEN" \
-  | python -c 'import json,sys; print(json.load(sys.stdin)["artifact_ids"][0])')
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["artifact_ids"][0])')
 curl -s "$API/v1/assets/$ASSET" -H "Authorization: Bearer $TOKEN"
 curl -s "$API/v1/assets/$ASSET/content" -H "Authorization: Bearer $TOKEN" -o /tmp/asset.png
 curl -s -H "Range: bytes=0-15" "$API/v1/assets/$ASSET/content" \

@@ -242,28 +242,66 @@ class RuntimeService:
         """
 
         bindings = {item.backend_id: item for item in settings.bindings}
-        if self._adapters:
-            if bindings:
-                missing = [name for name in self._adapters if name not in bindings]
-                if missing:
-                    raise ConfigError("backends")
-            else:
-                if len(self._adapters) != 1 or len(self._units) != 1:
-                    raise ConfigError("backends")
-                backend_id = next(iter(self._adapters))
-                name = next(iter(self._units))
-                device = settings.device_uuid
-                if settings.mode == "nvml" and not device:
-                    raise ConfigError("device_uuid")
-                bindings = {
-                    backend_id: BackendBinding(
-                        backend_id=backend_id,
-                        unit=name,
-                        device_uuid=device,
-                        endpoint=None,
-                        lane="gpu",
-                    )
-                }
+        # Only GPU-lane backends need a managed unit.  A CPU/remote adapter
+        # (for example the mock backend alongside Stable Audio) shares the
+        # process and must not be forced into a GPU binding.
+        gpu_backends: set[str] = set()
+        for name, adapter in self._adapters.items():
+            documents = [
+                document
+                for document in adapter.describe()
+                if isinstance(document, Mapping)
+            ]
+            if not documents:
+                # An adapter that advertises nothing could still need a GPU
+                # worker; stay conservative rather than silently unbound.
+                gpu_backends.add(name)
+            elif any(
+                str((document.get("resources") or {}).get("lane", "cpu")) == "gpu"
+                for document in documents
+            ):
+                gpu_backends.add(name)
+        required = gpu_backends | set(bindings)
+        unknown = set(bindings) - set(self._adapters)
+        if unknown:
+            raise ConfigError("backends")
+        if bindings:
+            missing = [name for name in required if name not in bindings]
+            if missing:
+                raise ConfigError("backends")
+        elif gpu_backends:
+            if len(gpu_backends) != 1 or len(self._units) != 1:
+                raise ConfigError("backends")
+            backend_id = next(iter(gpu_backends))
+            name = next(iter(self._units))
+            device = settings.device_uuid
+            if settings.mode == "nvml" and not device:
+                raise ConfigError("device_uuid")
+            bindings = {
+                backend_id: BackendBinding(
+                    backend_id=backend_id,
+                    unit=name,
+                    device_uuid=device,
+                    endpoint=None,
+                    lane="gpu",
+                )
+            }
+        elif len(self._adapters) == 1 and len(self._units) == 1:
+            # A single CPU-only profile still gets one releasable unit so
+            # startup reclaim and shutdown have a concrete target.
+            backend_id = next(iter(self._adapters))
+            name = next(iter(self._units))
+            bindings = {
+                backend_id: BackendBinding(
+                    backend_id=backend_id,
+                    unit=name,
+                    device_uuid=settings.device_uuid,
+                    endpoint=None,
+                    lane="gpu",
+                )
+            }
+        elif self._adapters:
+            raise ConfigError("backends")
         for binding in bindings.values():
             if binding.unit is not None and binding.unit not in self._units:
                 raise ConfigError("backends")

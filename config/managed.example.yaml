@@ -61,6 +61,8 @@ runtime:
   units:
     stable-audio: creation-stable-audio.service
   backends:
+    mock:
+      lane: cpu
     stable-audio:
       unit: creation-stable-audio.service
       device_uuid: GPU-00000000-0000-0000-0000-000000000000
