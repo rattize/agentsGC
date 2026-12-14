@@ -488,16 +488,53 @@ class RuntimeService:
             return False
         return sample.temperature_c > self._required_settings().thermal_limit_c
 
+    def _note_attribution(self, worker: Worker, pids: Sequence[int]) -> None:
+        """Record PIDs a successful cgroup read proved belong to the worker.
+
+        An empty read is *not* proof of attribution: the worker may still own a
+        compute context the cgroup did not expose.  Only a non-empty successful
+        observation raises ``attribution_known``.
+        """
+
+        known = frozenset(int(pid) for pid in pids)
+        if not known:
+            return
+        worker.pids = worker.pids | known
+        worker.attribution_known = True
+
+    def _observe_attribution(
+        self, worker: Worker, unit: UnitController, *, inactive_is_clean: bool = False
+    ) -> None:
+        try:
+            pids = tuple(int(pid) for pid in unit.cgroup_pids())
+        except Exception:
+            # A failed query is unknown, never "no PIDs".
+            return
+        if pids:
+            self._note_attribution(worker, pids)
+            return
+        if not inactive_is_clean:
+            return
+        try:
+            if not bool(unit.is_active()):
+                # The unit was provably inactive before the stop: nothing was
+                # running under it, so any residual compute is external and can
+                # be told apart.  An *active* empty cgroup stays unknown.
+                worker.attribution_known = True
+        except Exception:
+            # An unreadable state is unknown, not a clean attribution.
+            return
+
     def _managed_pids(self) -> frozenset[int]:
         worker = self._worker
         if worker is None:
             return frozenset()
-        pids = set(worker.pids)
         try:
-            pids.update(int(pid) for pid in self._unit_by_name(worker.unit_name).cgroup_pids())
+            pids = tuple(int(pid) for pid in self._unit_by_name(worker.unit_name).cgroup_pids())
         except Exception:
-            pass
-        return frozenset(pids)
+            return worker.pids
+        self._note_attribution(worker, pids)
+        return worker.pids
 
     def _external_count(self, sample: Sample | None) -> int | None:
         """``None`` means the compute state is unknown; never read it as zero."""
@@ -1195,12 +1232,10 @@ class RuntimeService:
         worker.idle_deadline = None
         worker.job_id = None
         self._record(reason)
-        try:
-            # Union with the PIDs seen earlier: a failed query must not erase the
-            # attribution we already have.
-            worker.pids = worker.pids | frozenset(int(pid) for pid in unit.cgroup_pids())
-        except Exception:
-            pass
+        # Keep the union of PIDs seen earlier: a failed query must not erase the
+        # attribution we already have, and only a non-empty successful read is
+        # proof (R04).
+        self._observe_attribution(worker, unit, inactive_is_clean=True)
         try:
             await self._unit_stop(unit)
         except Exception:
@@ -1220,12 +1255,17 @@ class RuntimeService:
         return True
 
     async def _verify(self, unit: UnitController, worker: Worker) -> bool:
-        """Explicitly inactive unit + empty recursive cgroup + no attributed context.
+        """Explicitly inactive unit + empty recursive cgroup + no residual context.
 
         The unit state is polled every 100 ms for at most ``recovery_grace``
         seconds; NVML is re-sampled at most five times in that window so a real
         host is not hammered with ``nvidia-smi`` calls.  Unknown evidence is
         never accepted as proof.
+
+        A surviving compute context is only excused when the pre-stop cgroup
+        read *proved* which PIDs belonged to this worker and the residual PIDs
+        are disjoint from them.  An empty/unknown attribution therefore cannot
+        turn a leaked context into a successful stop (R04).
         """
 
         grace = self._required_settings().recovery_grace_seconds
@@ -1242,12 +1282,12 @@ class RuntimeService:
                 pids = None
             if stopped and pids == () and (index % sample_every == 0 or index == attempts - 1):
                 sample = await self._observe()
-                if (
-                    sample is not None
-                    and sample.compute_pids is not None
-                    and sample.compute_pids.isdisjoint(worker.pids)
-                ):
-                    return True
+                if sample is not None and sample.compute_pids is not None:
+                    residual = sample.compute_pids
+                    if not residual:
+                        return True
+                    if worker.attribution_known and residual.isdisjoint(worker.pids):
+                        return True
             if index + 1 < attempts:
                 await asyncio.sleep(VERIFY_POLL_SECONDS)
         return False
@@ -1256,10 +1296,7 @@ class RuntimeService:
         ok = True
         for name, unit in list(self._units.items()):
             worker = Worker(reuse_key="", generation=self._generation, unit_name=name)
-            try:
-                worker.pids = frozenset(int(pid) for pid in unit.cgroup_pids())
-            except Exception:
-                pass
+            self._observe_attribution(worker, unit, inactive_is_clean=True)
             try:
                 await self._unit_stop(unit)
             except Exception:
