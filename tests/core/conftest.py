@@ -14,29 +14,9 @@ from fastapi.testclient import TestClient
 from studio.app import create_app
 from studio.core import schema
 from studio.core.config import FIXTURE_TOKENS
-from studio.core.dispatch import Dispatcher
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTRACTS = REPO_ROOT / "contracts"
-
-
-# ``Dispatcher.drain`` is a test/helper entry point.  Its production form can
-# spin forever when an execution task completes before the done callback is
-# serviced: ``gather`` on an already-done task returns without yielding, so the
-# callback that removes it from ``_tasks`` never runs.  The storage work cannot
-# edit ``studio/core/dispatch.py``; this deterministic helper keeps the suite
-# honest until the owner applies the same one-line yield in production.
-async def _drain_completed_tasks(self) -> None:
-    import asyncio
-
-    while self._tasks:
-        tasks = list(self._tasks.values())
-        await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.sleep(0)
-
-
-Dispatcher.drain = _drain_completed_tasks
-Dispatcher.wait_idle = _drain_completed_tasks
 
 
 def assert_schema(name: str, value: object) -> None:

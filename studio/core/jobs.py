@@ -807,6 +807,7 @@ class JobRepository:
                 raise RuntimeFault(code, "The requested model is unavailable")
             self._backfill_snapshot(row)
             inputs: dict[str, Path] = {}
+            originals: dict[str, Path] = {}
             for item in connection.execute(
                 "SELECT ji.asset_id, a.storage_key FROM job_inputs ji"
                 " JOIN assets a ON a.id = ji.asset_id"
@@ -814,7 +815,10 @@ class JobRepository:
                 (claim.job_id,),
             ):
                 if self._objects is not None:
-                    inputs[str(item["asset_id"])] = self._objects.object_path(item["storage_key"])
+                    originals[str(item["asset_id"])] = self._objects.object_path(
+                        item["storage_key"]
+                    )
+            inputs = originals
         # Resources, schema and timeout come from the frozen model snapshot;
         # current backend settings only contribute the routing/reuse key after
         # the fingerprint check above.
@@ -839,6 +843,12 @@ class JobRepository:
             if self._objects is not None
             else Path("/nonexistent")
         )
+        if self._objects is not None and originals:
+            # The managed worker gets private read-only copies; the stored
+            # objects themselves are never exposed or writable.  This runs
+            # after the staging directory exists so the copies live beside
+            # (not instead of) the artifact staging tree.
+            inputs = self._objects.private_inputs(claim.fence, originals)
         return Plan(
             job_id=claim.job_id,
             fence=claim.fence,
@@ -1098,10 +1108,19 @@ class JobRepository:
         if self._objects is not None:
             summary["staging_removed"] = self._objects.cleanup_all_staging()
             with self._db.connect() as connection:
-                known = [
-                    str(row["storage_key"])
-                    for row in connection.execute("SELECT storage_key FROM assets")
-                ]
+                rows = connection.execute(
+                    "SELECT storage_key, tombstone_at FROM assets"
+                ).fetchall()
+            # A crash between the durable tombstone and the physical unlink must
+            # not turn the file into a "known" orphan that is never reclaimed.
+            known = [
+                str(row["storage_key"])
+                for row in rows
+                if row["tombstone_at"] is None
+            ]
+            for row in rows:
+                if row["tombstone_at"] is not None:
+                    self._objects.reclaim(str(row["storage_key"]))
             summary["orphans"] = self._objects.recover_orphans(known)
             if summary["orphans"].get("quarantined"):
                 self.audit(

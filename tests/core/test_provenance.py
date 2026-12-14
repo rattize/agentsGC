@@ -125,6 +125,65 @@ def test_parent_link_survives_parent_tombstone(tmp_path) -> None:
     assert imported["id"] in after["parent_asset_ids"]
 
 
+def test_worker_receives_private_read_only_input_copies(tmp_path) -> None:
+    seen: dict[str, object] = {}
+
+    class RecordingRuntime(FakeRuntime):
+        async def execute(self, plan, emit):
+            seen["inputs"] = {
+                str(asset_id): (path, path.stat().st_mode & 0o777, path.read_bytes())
+                for asset_id, path in plan.inputs.items()
+            }
+            seen["staging"] = plan.staging
+            return await super().execute(plan, emit)
+
+    container = build_container(
+        tmp_path,
+        runtime=RecordingRuntime(),
+        adapter=FakeAdapter(),
+        clock=FakeClock(),
+    )
+    imported = _import(container, "prov-private-01")
+    _submit(container, "prov-private-02", [imported["id"]])
+    asyncio.run(_run(container))
+
+    inputs = seen["inputs"]
+    staging = seen["staging"]
+    assert inputs
+    for path, mode, content in inputs.values():
+        assert path.parent == staging / "inputs"
+        assert mode == 0o400
+        assert content == fixtures.png_checkerboard()
+
+
+def test_tombstoned_object_is_reclaimed_after_a_crash(tmp_path) -> None:
+    container = build_container(
+        tmp_path, runtime=FakeRuntime(), adapter=FakeAdapter(), clock=FakeClock()
+    )
+    imported = _import(container, "prov-crash-01")
+    with container.db.connect() as connection:
+        key = connection.execute(
+            "SELECT storage_key FROM assets WHERE id = ?", (imported["id"],)
+        ).fetchone()["storage_key"]
+    path = container.objects.object_path(key)
+    # Simulate a crash between the durable tombstone and the unlink.
+    with container.db.transaction() as connection:
+        connection.execute(
+            "UPDATE assets SET tombstone_at = '2026-01-01T00:00:00.000Z' WHERE id = ?",
+            (imported["id"],),
+        )
+    assert path.exists()
+    container.close()
+
+    restarted = build_container(
+        tmp_path, runtime=FakeRuntime(), adapter=FakeAdapter(), clock=FakeClock()
+    )
+    try:
+        assert not path.exists()
+    finally:
+        restarted.close()
+
+
 def test_unknown_parent_path_is_recorded(tmp_path) -> None:
     class UnknownParentRuntime(FakeRuntime):
         def _write_artifacts(self, plan, kind):
