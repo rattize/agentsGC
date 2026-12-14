@@ -20,9 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
 import json
-import wave
+import struct
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -68,6 +67,23 @@ _TERMINAL_STATES = frozenset(
     }
 )
 _RUNNING_STATES = frozenset({"queued", "pending", "running", "processing"})
+_HEALTHY_STATUSES = frozenset({"ok", "healthy", "ready"})
+_MEDIA_TYPES: dict[str, tuple[str, ...]] = {
+    "wav": ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"),
+    "ogg": (
+        "audio/ogg",
+        "audio/x-ogg",
+        "application/ogg",
+        "audio/vorbis",
+        "audio/opus",
+    ),
+}
+_GENERIC_MEDIA_TYPES = frozenset({"application/octet-stream", "binary/octet-stream"})
+_OGG_CAPTURE = b"OggS"
+_OGG_BOS = 0x02
+_OGG_EOS = 0x04
+_OGG_CONTINUED = 0x01
+_OGG_RESERVED = 0xF8
 
 
 def _cancelled_fault() -> RuntimeFault:
@@ -98,6 +114,34 @@ def _as_int(value: object, default: int, *, minimum: int = 1) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         return default
     return value
+
+
+def _text_setting(settings: Mapping[str, object], key: str) -> str | None:
+    value = settings.get(key)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _json_object(response: httpx.Response) -> Mapping[str, object] | None:
+    try:
+        document = response.json()
+    except ValueError:
+        return None
+    if isinstance(document, Mapping):
+        return document
+    return None
+
+
+def _media_type_matches(value: object, format_name: str) -> bool:
+    """Return True when a declared media type is compatible with ``format_name``."""
+
+    if not isinstance(value, str) or not value.strip():
+        return False
+    media_type = value.split(";", 1)[0].strip().lower()
+    if media_type in _GENERIC_MEDIA_TYPES:
+        return True
+    return media_type in _MEDIA_TYPES[format_name]
 
 
 def _state(document: Mapping[str, object]) -> str:
@@ -137,6 +181,59 @@ class _ArtifactMetadata:
     revision: str | None
 
 
+@dataclass(frozen=True)
+class _HealthSnapshot:
+    """Result of the last readiness probe (no I/O outside ``health``/``load``)."""
+
+    status: Literal["ok", "degraded", "offline"]
+    health_code: int | None = None
+    models_code: int | None = None
+    cuda_available: bool | None = None
+    cached: bool | None = None
+    revision: str | None = None
+    max_duration: float | None = None
+    model: str | None = None
+    repo: str | None = None
+
+    def as_mapping(self) -> dict[str, object]:
+        return {
+            "status": self.status,
+            "cuda_available": self.cuda_available,
+            "cached": self.cached,
+            "revision": self.revision,
+            "max_duration": self.max_duration,
+            "model": self.model,
+            "repo": self.repo,
+        }
+
+
+def _match_model_entry(
+    entries: list[object],
+    model_name: str,
+    repo: str | None,
+) -> Mapping[str, object] | None:
+    """Find the configured model in the upstream catalogue.
+
+    A configured ``model_repo`` must match exactly.  Without one the entry is
+    identified by its ``name``/``model``/``id`` so an older fixture that only
+    reports a name still works.  The pinned revision and cache flag are checked
+    by the caller so a degraded snapshot can still report what was observed.
+    """
+
+    for raw in entries:
+        if not isinstance(raw, Mapping):
+            continue
+        if repo is not None:
+            if raw.get("repo") != repo:
+                continue
+        else:
+            name = raw.get("name", raw.get("model", raw.get("id")))
+            if isinstance(name, str) and name.strip() and name.strip() != model_name:
+                continue
+        return raw
+    return None
+
+
 class StableAudioAdapter:
     """Adapter for the operator-provisioned Stable Audio HTTP service."""
 
@@ -150,7 +247,12 @@ class StableAudioAdapter:
         self._backend_id = backend_id
         self._settings = dict(settings)
         self._enabled = bool(settings.get("enabled", False))
-        self._model_name = str(settings.get("model", _DEFAULT_MODEL))
+        self._model_name = _text_setting(settings, "model") or _DEFAULT_MODEL
+        self._model_repo = _text_setting(settings, "model_repo")
+        self._model_revision = _text_setting(settings, "model_revision")
+        self._unit = _text_setting(settings, "unit")
+        self._device_uuid = _text_setting(settings, "device_uuid")
+        self._last_health: _HealthSnapshot | None = None
         base_url = settings.get("base_url")
         self._base_url = (
             base_url.rstrip("/")
@@ -222,6 +324,61 @@ class StableAudioAdapter:
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def backend_id(self) -> str:
+        return self._backend_id
+
+    @property
+    def unit(self) -> str | None:
+        """Dedicated systemd unit Runtime may stop for this backend."""
+
+        return self._unit
+
+    @property
+    def device_uuid(self) -> str | None:
+        """GPU UUID the dedicated unit is pinned to, when configured."""
+
+        return self._device_uuid
+
+    @property
+    def base_url(self) -> str | None:
+        return self._base_url
+
+    def runtime_binding(self) -> dict[str, object]:
+        """Ownership tuple Core/Runtime must validate before enabling GPU work.
+
+        Exactly one enabled backend maps to one dedicated unit, one GPU UUID and
+        one loopback endpoint.  Core/Runtime should reject unresolved, duplicate
+        or shared bindings instead of silently reusing a primary unit.
+        """
+
+        return {
+            "backend_id": self._backend_id,
+            "unit": self._unit,
+            "device_uuid": self._device_uuid,
+            "base_url": self._base_url,
+        }
+
+    @property
+    def last_health(self) -> Mapping[str, object] | None:
+        """Snapshot of the last ``health()``/``load()`` probe, or ``None``.
+
+        ``describe`` never performs I/O, so Core reads this property after a
+        startup health check to downgrade an unhealthy model.  Keys: ``status``,
+        ``cuda_available``, ``cached``, ``revision``, ``max_duration``,
+        ``model`` and ``repo``.
+        """
+
+        if self._last_health is None:
+            return None
+        return self._last_health.as_mapping()
+
+    def _effective_max_duration(self) -> float:
+        maximum = min(_MAX_DURATION, self._service_max_duration)
+        if self._observed_max_duration is not None:
+            maximum = min(maximum, self._observed_max_duration)
+        return max(_MIN_DURATION, maximum)
+
     def _effective_availability(self) -> str:
         if not self._enabled:
             return "disabled"
@@ -253,6 +410,16 @@ class StableAudioAdapter:
 
     def describe(self) -> tuple[Mapping[str, object], ...]:
         availability = self._effective_availability()
+        input_schema = parameter_schema("StableAudioParameters")
+        properties = input_schema.get("properties")
+        if isinstance(properties, dict):
+            duration = properties.get("duration")
+            if isinstance(duration, dict):
+                # Advertise the smallest known limit: the public cap, the
+                # configured service limit and the observed service limit.  The
+                # observed value is only available after ``health``/``load``;
+                # this method itself never performs I/O.
+                duration["maximum"] = self._effective_max_duration()
         document = {
             "id": _MODEL_ID,
             "version": _MODEL_VERSION,
@@ -262,7 +429,7 @@ class StableAudioAdapter:
             "installation": self._installation(),
             "availability": availability,
             "mock": False,
-            "input_schema": parameter_schema("StableAudioParameters"),
+            "input_schema": input_schema,
             "resources": {
                 "lane": "gpu",
                 "peak_vram_mib": self._peak_vram_mib(),
@@ -316,41 +483,121 @@ class StableAudioAdapter:
             raise RuntimeFault("MODEL_UNAVAILABLE", "The requested model is not served")
 
     # -- health ---------------------------------------------------------
+    async def _probe(self) -> _HealthSnapshot:
+        """Read ``/health`` and ``/models`` and decide real readiness.
+
+        The probe never raises: transport failures become ``offline`` and a
+        reachable but unusable service becomes ``degraded``.  ``load`` uses the
+        same snapshot to fail closed before it asks the service to load a model.
+        """
+
+        if not self._enabled:
+            return _HealthSnapshot("offline")
+        client = self._client
+        if client is None:
+            return _HealthSnapshot("offline")
+        headers = self._auth_headers()
+        if headers is None:
+            return _HealthSnapshot("offline")
+        try:
+            health_response = await client.get("/health", headers=headers)
+            models_response = await client.get("/models", headers=headers)
+        except Exception:  # noqa: BLE001 - health() must never raise
+            return _HealthSnapshot("offline")
+
+        health_code = health_response.status_code
+        models_code = models_response.status_code
+        health_document = _json_object(health_response) if health_code == 200 else None
+        models_document = _json_object(models_response) if models_code == 200 else None
+
+        cuda: bool | None = None
+        max_duration: float | None = None
+        if health_document is not None:
+            raw_cuda = health_document.get("cuda_available", health_document.get("cuda"))
+            if isinstance(raw_cuda, bool):
+                cuda = raw_cuda
+            raw_duration = health_document.get("service_max_duration")
+            if isinstance(raw_duration, (int, float)) and not isinstance(
+                raw_duration, bool
+            ):
+                value = float(raw_duration)
+                if value > 0:
+                    max_duration = value
+                    # Record the observed limit even when the catalogue is empty
+                    # or broken: ``describe`` must advertise what the service
+                    # actually accepts, not the configured wish.
+                    self._observed_max_duration = value
+
+        cached: bool | None = None
+        revision: str | None = None
+        matched_name: str | None = None
+        matched_repo: str | None = None
+        status: Literal["ok", "degraded", "offline"] = "ok"
+
+        if health_code >= 500:
+            status = "offline"
+        elif (
+            health_code != 200
+            or models_code != 200
+            or health_document is None
+            or models_document is None
+        ):
+            status = "degraded"
+        else:
+            raw_status = health_document.get("status")
+            if (
+                isinstance(raw_status, str)
+                and raw_status.strip().lower() not in _HEALTHY_STATUSES
+            ):
+                status = "degraded"
+            if cuda is not True:
+                # Stable Audio is a GPU-lane model: an absent or false CUDA
+                # flag cannot be treated as ready.
+                status = "degraded"
+            entries = models_document.get("models", models_document.get("items"))
+            if not isinstance(entries, list) or not entries:
+                status = "degraded"
+            else:
+                entry = _match_model_entry(entries, self._model_name, self._model_repo)
+                if entry is None:
+                    status = "degraded"
+                else:
+                    raw_cached = entry.get("cached")
+                    if isinstance(raw_cached, bool):
+                        cached = raw_cached
+                    if cached is not True:
+                        status = "degraded"
+                    raw_revision = entry.get("revision")
+                    if isinstance(raw_revision, str) and raw_revision:
+                        revision = raw_revision
+                    if (
+                        self._model_revision is not None
+                        and revision != self._model_revision
+                    ):
+                        status = "degraded"
+                    raw_name = entry.get("name", entry.get("model", entry.get("id")))
+                    if isinstance(raw_name, str) and raw_name:
+                        matched_name = raw_name
+                    raw_repo = entry.get("repo")
+                    if isinstance(raw_repo, str) and raw_repo:
+                        matched_repo = raw_repo
+
+        return _HealthSnapshot(
+            status=status,
+            health_code=health_code,
+            models_code=models_code,
+            cuda_available=cuda,
+            cached=cached,
+            revision=revision or self._model_revision,
+            max_duration=max_duration,
+            model=matched_name or self._model_name,
+            repo=matched_repo or self._model_repo,
+        )
+
     async def health(self) -> LiteralHealth:
-        try:
-            if self._client is None:
-                return "offline"
-            headers = self._auth_headers()
-            if headers is None:
-                return "offline"
-            health_response = await self._client.get("/health", headers=headers)
-            models_response = await self._client.get("/models", headers=headers)
-        except Exception:
-            return "offline"
-        if health_response.status_code != 200:
-            return "degraded" if health_response.status_code < 500 else "offline"
-        if models_response.status_code != 200:
-            return "degraded"
-        try:
-            health_document = health_response.json()
-            models_document = models_response.json()
-        except ValueError:
-            return "degraded"
-        if not isinstance(health_document, Mapping) or not isinstance(
-            models_document, Mapping
-        ):
-            return "degraded"
-        status = health_document.get("status")
-        if isinstance(status, str) and status.lower() not in ("ok", "healthy", "ready"):
-            return "degraded"
-        cuda = health_document.get("cuda_available", health_document.get("cuda"))
-        if cuda is False:
-            return "degraded"
-        if not isinstance(models_document.get("models"), list) and not isinstance(
-            models_document.get("items"), list
-        ):
-            return "degraded"
-        return "ok"
+        snapshot = await self._probe()
+        self._last_health = snapshot
+        return snapshot.status
 
     # -- errors ---------------------------------------------------------
     @staticmethod
@@ -368,7 +615,13 @@ class StableAudioAdapter:
                 "MODEL_UNAVAILABLE", "The audio service does not have the requested resource"
             )
         if status in (400, 422):
-            return RuntimeFault("INVALID_INPUT", "The audio service rejected the request")
+            # The adapter validates the public parameters itself, so a 400/422
+            # from the upstream means the request shape was rejected by the
+            # service (a contract problem), not that the caller's input was
+            # invalid.  Keep the public code in the allowed upstream set.
+            return RuntimeFault(
+                "UPSTREAM_ERROR", "The audio service rejected the request"
+            )
         if status >= 500:
             return RuntimeFault("UPSTREAM_ERROR", "The audio service failed")
         return RuntimeFault(
@@ -379,15 +632,18 @@ class StableAudioAdapter:
     async def load(self, plan: Plan) -> None:
         self._require_model(plan)
         client, headers = self._require_headers()
-        try:
-            health_response = await client.get("/health", headers=headers)
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise RuntimeFault("UPSTREAM_ERROR", "The audio service is unavailable") from None
-        except httpx.HTTPError:
-            raise RuntimeFault("UPSTREAM_ERROR", "The audio service is unavailable") from None
-        if health_response.status_code != 200:
-            raise self._map_status(health_response.status_code)
-        self._observe_health(health_response)
+        snapshot = await self._probe()
+        self._last_health = snapshot
+        if snapshot.health_code is None and snapshot.models_code is None:
+            raise RuntimeFault("UPSTREAM_ERROR", "The audio service is unavailable")
+        if snapshot.health_code is not None and snapshot.health_code != 200:
+            raise self._map_status(snapshot.health_code)
+        if snapshot.models_code is not None and snapshot.models_code != 200:
+            raise self._map_status(snapshot.models_code)
+        if snapshot.status != "ok":
+            # Empty catalogue, missing repo/revision, uncached model or missing
+            # CUDA: fail before asking the service to load anything.
+            raise RuntimeFault("MODEL_UNAVAILABLE", "The audio service is not ready")
         try:
             response = await client.post(
                 "/models/load",
@@ -404,25 +660,6 @@ class StableAudioAdapter:
                 self._revisions[plan.fence] = revision
             return
         raise self._map_status(response.status_code)
-
-    def _observe_health(self, response: httpx.Response) -> None:
-        try:
-            document = response.json()
-        except ValueError:
-            return
-        if not isinstance(document, Mapping):
-            return
-        status = document.get("status")
-        if isinstance(status, str) and status.lower() not in ("ok", "healthy", "ready"):
-            raise RuntimeFault("MODEL_UNAVAILABLE", "The audio service is not ready")
-        cuda = document.get("cuda_available", document.get("cuda"))
-        if cuda is False:
-            raise RuntimeFault("MODEL_UNAVAILABLE", "The audio service has no CUDA device")
-        duration = document.get("service_max_duration")
-        if isinstance(duration, (int, float)) and not isinstance(duration, bool):
-            value = float(duration)
-            if value > 0:
-                self._observed_max_duration = value
 
     @staticmethod
     def _revision_from_response(response: httpx.Response) -> str | None:
@@ -495,11 +732,7 @@ class StableAudioAdapter:
         if not isinstance(ogg, bool):
             raise RuntimeFault("INVALID_INPUT", "ogg must be a boolean")
 
-        maximum = min(_MAX_DURATION, self._service_max_duration)
-        if self._observed_max_duration is not None:
-            maximum = min(maximum, self._observed_max_duration)
-        maximum = max(_MIN_DURATION, maximum)
-        duration = min(duration, maximum)
+        duration = min(duration, self._effective_max_duration())
 
         return _Parameters(
             prompt=prompt,
@@ -678,13 +911,13 @@ class StableAudioAdapter:
         metadata = await self._metadata(client, headers, job_id)
         wav_data = await self._download(client, headers, job_id, "wav")
         wav_info = _validate_wav(wav_data)
-        _validate_expected(metadata.entries.get("wav"), wav_data)
+        _validate_expected(metadata.entries.get("wav"), wav_data, format_name="wav")
 
         ogg_data: bytes | None = None
         if parameters.ogg:
             ogg_data = await self._download(client, headers, job_id, "ogg")
             _validate_ogg(ogg_data)
-            _validate_expected(metadata.entries.get("ogg"), ogg_data)
+            _validate_expected(metadata.entries.get("ogg"), ogg_data, format_name="ogg")
 
         # Validate every artifact before writing any of them, so a broken OGG
         # never leaves a partially published WAV in staging.
@@ -787,7 +1020,9 @@ class StableAudioAdapter:
         for format_name in ("wav", "ogg"):
             value = document.get(format_name)
             if isinstance(value, Mapping) and format_name not in entries:
-                entries[format_name] = dict(value)
+                entry = dict(value)
+                entry.setdefault("format", format_name)
+                entries[format_name] = entry
 
         seed_value = document.get("seed")
         seed = (
@@ -822,6 +1057,13 @@ class StableAudioAdapter:
             raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is missing")
         if response.status_code != 200:
             raise self._map_status(response.status_code)
+        declared_type = response.headers.get("content-type")
+        if declared_type is not None and not _media_type_matches(
+            declared_type, format_name
+        ):
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact media type is invalid"
+            )
         data = response.content
         if not data or len(data) > self._max_artifact_bytes:
             raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is invalid")
@@ -916,59 +1158,228 @@ def _terminal_fault(document: Mapping[str, object], state: str) -> RuntimeFault:
 
 
 def _validate_expected(
-    entry: Mapping[str, object] | None, data: bytes
+    entry: Mapping[str, object] | None, data: bytes, *, format_name: str
 ) -> None:
-    if entry is None:
-        return
+    """Cross-check the declared artifact metadata against the actual bytes."""
+
+    if not isinstance(entry, Mapping):
+        raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact metadata is missing")
+
+    declared_format = entry.get("format")
+    if (
+        not isinstance(declared_format, str)
+        or declared_format.strip().lower() != format_name
+    ):
+        raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact format is invalid")
+
     expected_bytes = entry.get("bytes")
     if (
-        isinstance(expected_bytes, int)
-        and not isinstance(expected_bytes, bool)
-        and expected_bytes != len(data)
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or expected_bytes != len(data)
     ):
         raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact size is invalid")
+
     expected_sha = entry.get("sha256")
-    if isinstance(expected_sha, str) and expected_sha:
-        if expected_sha.strip().lower() != hashlib.sha256(data).hexdigest():
-            raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact digest is invalid")
+    if (
+        not isinstance(expected_sha, str)
+        or expected_sha.strip().lower() != hashlib.sha256(data).hexdigest()
+    ):
+        raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact digest is invalid")
+
+    declared_type = entry.get(
+        "media_type", entry.get("content_type", entry.get("mime_type"))
+    )
+    if declared_type is not None and not _media_type_matches(declared_type, format_name):
+        raise RuntimeFault(
+            "ARTIFACT_INVALID", "The audio artifact media type is invalid"
+        )
 
 
 def _validate_wav(data: bytes) -> dict[str, object]:
+    """Validate a canonical PCM16 RIFF/WAVE file, including the data chunk.
+
+    The data chunk must be the final chunk and its declared size must equal the
+    bytes actually present.  This rejects truncated downloads that the ``wave``
+    module alone would accept.
+    """
+
     if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
         raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is not a WAV file")
-    try:
-        with wave.open(io.BytesIO(data), "rb") as handle:
-            channels = handle.getnchannels()
-            rate = handle.getframerate()
-            width = handle.getsampwidth()
-            frames = handle.getnframes()
-            compression = handle.getcomptype()
-    except (wave.Error, EOFError, ValueError):
-        raise RuntimeFault(
-            "ARTIFACT_INVALID", "The audio artifact is not a WAV file"
-        ) from None
+    riff_size = struct.unpack_from("<I", data, 4)[0]
+    if riff_size + 8 != len(data):
+        raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is not a WAV file")
+
+    fmt: tuple[int, int, int, int, int, int] | None = None
+    data_chunk: tuple[int, int] | None = None
+    position = 12
+    while position + 8 <= len(data):
+        chunk_id = data[position : position + 4]
+        chunk_size = struct.unpack_from("<I", data, position + 4)[0]
+        body_start = position + 8
+        body_end = body_start + chunk_size
+        if body_end > len(data):
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact is not a WAV file"
+            )
+        if chunk_id == b"fmt ":
+            if fmt is not None or chunk_size < 16:
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not a WAV file"
+                )
+            fmt = struct.unpack_from("<HHIIHH", data, body_start)
+        elif chunk_id == b"data":
+            if data_chunk is not None:
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not a WAV file"
+                )
+            data_chunk = (body_start, chunk_size)
+        position = body_end + (chunk_size & 1)
+
+    if position != len(data) or fmt is None or data_chunk is None:
+        raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is not a WAV file")
+
+    audio_format, channels, rate, byte_rate, block_align, width = fmt
+    data_start, data_size = data_chunk
     if (
-        channels not in (1, 2)
-        or width != 2
+        audio_format != 1
+        or width != 16
+        or channels not in (1, 2)
         or rate < 8000
-        or frames <= 0
-        or compression != "NONE"
+        or block_align != channels * 2
+        or byte_rate != rate * block_align
+        or data_size <= 0
+        or data_size % block_align != 0
+        or data_start + data_size != len(data)
     ):
         raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is not a WAV file")
+
+    frames = data_size // block_align
     return {
         "sample_rate": rate,
         "channels": channels,
-        "sample_width": width,
+        "sample_width": 2,
         "frames": frames,
-        "duration_seconds": frames / rate if rate else 0.0,
+        "duration_seconds": frames / rate,
     }
 
 
+def _ogg_crc_table() -> tuple[int, ...]:
+    table: list[int] = []
+    for index in range(256):
+        value = index << 24
+        for _ in range(8):
+            if value & 0x80000000:
+                value = ((value << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                value = (value << 1) & 0xFFFFFFFF
+        table.append(value)
+    return tuple(table)
+
+
+_OGG_CRC_TABLE = _ogg_crc_table()
+
+
+def _ogg_crc(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ _OGG_CRC_TABLE[((crc >> 24) & 0xFF) ^ byte]
+    return crc
+
+
 def _validate_ogg(data: bytes) -> None:
-    if len(data) < 27 or data[:4] != b"OggS" or data[4] != 0:
+    """Validate real Ogg pages: capture pattern, CRC, BOS/EOS and sequencing.
+
+    A 27-byte header stub has no EOS page and therefore fails.  The parser also
+    rejects truncated pages, bad CRCs, duplicate BOS pages and sequence gaps.
+    """
+
+    if len(data) < 27 or data[:4] != _OGG_CAPTURE:
         raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is not an OGG file")
-    segments = data[26]
-    if len(data) < 27 + segments:
+
+    position = 0
+    serial: int | None = None
+    expected_sequence = 0
+    pages = 0
+    saw_bos = False
+    saw_eos = False
+    total_body = 0
+
+    while position < len(data):
+        if len(data) - position < 27:
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+            )
+        if data[position : position + 4] != _OGG_CAPTURE or data[position + 4] != 0:
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+            )
+        header_type = data[position + 5]
+        if header_type & _OGG_RESERVED:
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+            )
+        page_serial = struct.unpack_from("<I", data, position + 14)[0]
+        page_sequence = struct.unpack_from("<I", data, position + 18)[0]
+        stored_crc = struct.unpack_from("<I", data, position + 22)[0]
+        segments = data[position + 26]
+        segment_end = position + 27 + segments
+        if segment_end > len(data):
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+            )
+        body_length = sum(data[position + 27 : segment_end])
+        body_end = segment_end + body_length
+        if body_end > len(data):
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+            )
+
+        page = bytearray(data[position:body_end])
+        page[22:26] = b"\x00\x00\x00\x00"
+        if _ogg_crc(bytes(page)) != stored_crc:
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+            )
+
+        if pages == 0:
+            if (header_type & _OGG_BOS) == 0 or (header_type & _OGG_CONTINUED):
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+                )
+            if body_length == 0:
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+                )
+            serial = page_serial
+            saw_bos = True
+            if page_sequence != 0:
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+                )
+        else:
+            if header_type & _OGG_BOS or page_serial != serial:
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+                )
+            if page_sequence != ((expected_sequence + 1) & 0xFFFFFFFF):
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+                )
+
+        if header_type & _OGG_EOS:
+            if saw_eos or body_end != len(data):
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is not an OGG file"
+                )
+            saw_eos = True
+
+        expected_sequence = page_sequence
+        total_body += body_length
+        pages += 1
+        position = body_end
+
+    if position != len(data) or pages < 2 or not saw_bos or not saw_eos or not total_body:
         raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is not an OGG file")
 
 

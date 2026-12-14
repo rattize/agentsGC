@@ -122,6 +122,51 @@ def parse_wav(data: bytes) -> dict[str, Any]:
         }
 
 
+def _ogg_crc(data: bytes) -> int:
+    crc = 0
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            if crc & 0x80000000:
+                crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def parse_ogg(data: bytes) -> list[dict[str, Any]]:
+    """Independent Ogg page parser used to prove the fixture is real audio."""
+
+    pages: list[dict[str, Any]] = []
+    position = 0
+    while position < len(data):
+        assert data[position : position + 4] == b"OggS"
+        assert data[position + 4] == 0
+        header_type = data[position + 5]
+        serial, sequence, stored_crc = struct.unpack_from(
+            "<III", data, position + 14
+        )
+        segments = data[position + 26]
+        segment_table = data[position + 27 : position + 27 + segments]
+        assert len(segment_table) == segments
+        body_start = position + 27 + segments
+        body_end = body_start + sum(segment_table)
+        page = bytearray(data[position:body_end])
+        page[22:26] = b"\x00\x00\x00\x00"
+        assert _ogg_crc(bytes(page)) == stored_crc
+        pages.append(
+            {
+                "header_type": header_type,
+                "serial": serial,
+                "sequence": sequence,
+                "body": bytes(data[body_start:body_end]),
+            }
+        )
+        position = body_end
+    assert position == len(data)
+    return pages
+
+
 def parse_glb(data: bytes) -> tuple[dict[str, Any], bytes]:
     magic, version, total = struct.unpack("<4sII", data[:12])
     assert magic == b"glTF"

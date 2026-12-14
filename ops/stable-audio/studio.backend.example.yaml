@@ -16,8 +16,20 @@ backends:
     # Dedicated loopback instance, not the existing shared service.
     base_url: http://127.0.0.1:8321
     token_file: /etc/creation-studio/stable-audio.token
-    # The systemd unit Runtime may stop after an unverified cancellation.
+    # Ownership binding: exactly one dedicated unit, GPU UUID and loopback
+    # endpoint per enabled backend.  Runtime/Core must reject an enabled
+    # backend whose binding is missing, duplicated or shared with another
+    # backend.  The unit is the only process tree Runtime may stop.
     unit: creation-stable-audio.service
+    device_uuid: GPU-00000000-0000-0000-0000-000000000000
+    # Fixed model identity that health() verifies against GET /models.
+    # Set model_revision to the exact revision present in the dedicated
+    # read-only cache.  A mismatched revision is reported as degraded and
+    # load() fails closed with MODEL_UNAVAILABLE; leaving it empty means the
+    # revision is not pinned and the instance is not qualified for real use.
+    model: medium
+    model_repo: stabilityai/stable-audio-3-medium
+    model_revision: REPLACE_WITH_PINNED_REVISION
     # Adapter-specific request settings.
     request_timeout_seconds: 5
     service_max_duration: 30
