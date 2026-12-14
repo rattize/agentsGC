@@ -24,14 +24,34 @@ COMPUTE_QUERY = "gpu_uuid,pid"
 
 @dataclass(frozen=True)
 class Sample:
-    """One immutable observation of the GPU."""
+    """One immutable observation of the GPU.
+
+    ``compute_pids is None`` means the compute query failed: it is *not* an
+    empty result and must never be used as proof that no compute context exists.
+    ``temperature_c is None`` likewise means "unknown", not "cool".  The default
+    for ``compute_pids`` is ``None`` so a partially built sample fails closed.
+    """
 
     total_mib: int
     free_mib: int
     temperature_c: int | None = None
-    compute_pids: frozenset[int] = frozenset()
+    compute_pids: frozenset[int] | None = None
     graphics_pids: frozenset[int] = frozenset()
     observed_at: datetime | None = None
+
+    @property
+    def compute_known(self) -> bool:
+        return self.compute_pids is not None
+
+    @property
+    def temperature_known(self) -> bool:
+        return self.temperature_c is not None
+
+    @property
+    def complete(self) -> bool:
+        """A successful sample with every piece of evidence the Runtime needs."""
+
+        return self.compute_known and self.temperature_known
 
 
 class GpuObserver(Protocol):
@@ -70,6 +90,8 @@ class FakeGpuObserver:
         self.calls = 0
         self.samples: list[Sample] = []
         self._failures = 0
+        self._compute_failures = 0
+        self._temperature_failures = 0
 
     # -- test seams -----------------------------------------------------
     def configure(self, **values: object) -> None:
@@ -92,8 +114,20 @@ class FakeGpuObserver:
 
         self._failures += max(0, count)
 
+    def fail_compute(self, count: int = 1) -> None:
+        """The next ``count`` samples cannot report the compute process list."""
+
+        self._compute_failures += max(0, count)
+
+    def fail_temperature(self, count: int = 1) -> None:
+        """The next ``count`` samples cannot report the temperature."""
+
+        self._temperature_failures += max(0, count)
+
     def clear_failures(self) -> None:
         self._failures = 0
+        self._compute_failures = 0
+        self._temperature_failures = 0
 
     def add_compute_pid(self, pid: int) -> None:
         self._compute_pids = (*self._compute_pids, pid)
@@ -109,11 +143,21 @@ class FakeGpuObserver:
             return None
         if self._total_mib is None or self._free_mib is None:
             return None
+        compute: frozenset[int] | None
+        if self._compute_failures > 0:
+            self._compute_failures -= 1
+            compute = None
+        else:
+            compute = frozenset(self._compute_pids)
+        temperature = self._temperature_c
+        if self._temperature_failures > 0:
+            self._temperature_failures -= 1
+            temperature = None
         observation = Sample(
             total_mib=int(self._total_mib),
             free_mib=int(self._free_mib),
-            temperature_c=None if self._temperature_c is None else int(self._temperature_c),
-            compute_pids=frozenset(self._compute_pids),
+            temperature_c=None if temperature is None else int(temperature),
+            compute_pids=compute,
             graphics_pids=frozenset(self._graphics_pids),
             observed_at=self._observed_at,
         )
@@ -188,7 +232,9 @@ class NvidiaSmiObserver:
             observed_at=datetime.now(UTC),
         )
 
-    def _compute_pids(self) -> frozenset[int]:
+    def _compute_pids(self) -> frozenset[int] | None:
+        """``None`` means the query failed; ``frozenset()`` means "no compute"."""
+
         output = self._run(
             [
                 "nvidia-smi",
@@ -197,7 +243,8 @@ class NvidiaSmiObserver:
             ]
         )
         if output is None:
-            return frozenset()
+            self.last_error = "compute query failed"
+            return None
         pids: set[int] = set()
         for line in output.splitlines():
             fields = [field.strip() for field in line.split(",")]

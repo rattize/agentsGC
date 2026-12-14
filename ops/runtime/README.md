@@ -18,15 +18,16 @@ tests; A16 is the gate that proves them on the target host.
 2. Install the unit from `ops/runtime/creation-gpu-worker.service`.  Keep the
    file root-owned and not writable by `creation`; the allowlist is the file
    itself.
-3. Set the unit name, scope and device UUID in the managed configuration:
+3. Bind **every enabled GPU backend** to its own unit, device UUID and loopback
+   endpoint.  A profile switch (mock → Stable Audio) starts and stops the unit of
+   the plan's `backend_id` only; an unrelated unit is never touched.
 
    ```yaml
    runtime:
      mode: nvml
-     device_uuid: GPU-00000000-0000-0000-0000-000000000000
+     device_uuid: GPU-00000000-0000-0000-0000-000000000000  # host default
      lock_path: /run/creation-studio/gpu.lock
-     unit: creation-gpu-worker.service
-     unit_scope: user          # or "system" when the unit is system-wide
+     unit_scope: user          # or "system" when the units are system-wide
      idle_seconds: 60
      thermal_limit_c: 80
      thermal_release_c: 75
@@ -34,12 +35,42 @@ tests; A16 is the gate that proves them on the target host.
      recovery_grace_seconds: 10
      warm_vram_headroom_mib: 1024
      sample_interval_seconds: 2
+     # backend_id -> the one managed unit allowed to serve it
+     units:
+       mock: creation-gpu-worker.service
+       stable-audio: creation-stable-audio.service
+     # per-backend identity; endpoint is a fixed loopback URL with a port
+     backends:
+       mock:
+         device_uuid: GPU-00000000-0000-0000-0000-000000000000
+         endpoint: http://127.0.0.1:8769
+       stable-audio:
+         device_uuid: GPU-00000000-0000-0000-0000-000000000000
+         endpoint: http://127.0.0.1:8321
    ```
 
-   `mode: nvml` without `unit` is rejected at startup: a physical GPU that
+   `Runtime.start()` refuses an ambiguous configuration (Core then keeps CPU
+   work in degraded mode) when:
+
+   * a registered backend (including a disabled one that stays visible) has no
+     binding — bind it, or mark it `lane: cpu`/`remote`;
+   * two GPU backends share one unit;
+   * a binding names a service that is not in `units`/`known_units`/`unit`;
+   * a GPU binding has no device UUID (`mode: nvml`);
+   * an `endpoint` is not `http(s)://127.0.0.1|localhost|[::1]:<port>`.
+
+   `lane: cpu` (or `remote`) marks a backend that never owns the GPU; it needs no
+   unit, and a `gpu` plan for it is refused instead of being routed somewhere.
+
+   `mode: nvml` without any unit is rejected at startup: a physical GPU that
    cannot be stopped through a managed unit must not be kept warm.
-4. `known_units:` (list) may name additional operator-registered units.  Every
-   listed unit is stopped and verified during `Runtime.start()`.
+
+   A single-adapter, single-unit profile (the bundled `mock`) needs no explicit
+   map: the only unit is bound to the only backend.  With two adapters, the
+   explicit `units` map is required — there is no "primary unit" fallback.
+4. `known_units:` (list) may name additional operator-registered units, and
+   `unit:` still declares one unit for a single-backend profile.  Every listed
+   unit is stopped and verified during `Runtime.start()`.
 
 `systemctl --user` needs a reachable user manager.  For a service that runs
 without a login session, either use `unit_scope: system` with a narrowly
@@ -77,6 +108,12 @@ nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits
   timeout or a missing binary yields "no sample".
 * Three consecutive failures, or a sample older than 6 s, set the state to
   `OFFLINE`.  CPU lanes keep working; GPU admission returns `gpu_offline`.
+* A successful GPU query whose compute list **or** temperature is unknown
+  (`[N/A]`, a failed `--query-compute-apps`, a parse failure) is *unknown*
+  evidence, not "no compute" and not "cool".  It sets `OFFLINE` with
+  `GPU compute state is unavailable` / `GPU temperature is unavailable` and
+  blocks GPU admission (`gpu_offline`).  A host whose driver cannot report the
+  temperature must not run GPU jobs until the observer is repaired.
 * `status()` samples on demand (it is a read-through, not a cached value), so a
   failing `nvidia-smi` is visible immediately.
 * Admission re-samples.  New load needs `free_mib >= peak + 1024`; warm reuse
@@ -97,18 +134,54 @@ covered by parsing tests with a patched `subprocess.run`.
 | Adapter cooperative cancel | 10 s | `adapter.cancel(fence)` wrapped in `asyncio.wait_for` (`cancel_grace_seconds`) |
 | Unit stop | 15 s | `systemctl stop <unit>` with `TimeoutStopSec=15`; TERM, then KILL by the unit's own timer |
 | Forced control-group kill | 10 s | `systemctl kill --signal=SIGKILL <unit>` if `stop` times out or fails |
-| Reclaim verification | 10 s | `recovery_grace_seconds`, polled every 20 ms |
+| Reclaim verification | 10 s | `recovery_grace_seconds`, polled every 100 ms |
 | Job deadline | `timeout_seconds` | measured from the PREPARING commit on the monotonic clock |
 
 Verification requires **all** of:
 
-1. `systemctl is-active <unit>` is not `active`;
-2. the unit's `cgroup.procs` is empty;
-3. no compute PID observed for the worker's cgroup remains in NVML.
+1. `systemctl is-active <unit>` answers exactly `inactive` (or `failed`);
+   `deactivating`, `unknown`, an empty answer or a failed command is unknown;
+2. the unit's `cgroup.procs` — and every nested `cgroup.procs` below it — is
+   empty and readable (a failed `systemctl show` is unknown, not empty);
+3. a fresh successful NVML sample with a *known* compute list shows no PID that
+   belongs to the worker's cgroup.
 
 If verification fails, the state becomes `QUARANTINED`, the failed job raises
 `CLEANUP_UNVERIFIED`, and no GPU work may start.  `torch.cuda.empty_cache()` is
 never used as evidence of reclamation.
+
+Ownership is taken **before** `systemctl start` and released only by a verified
+stop.  If the start raises, hangs, is cancelled or loses its acknowledgement,
+the Runtime keeps the worker reference, stops and verifies the unit, and refuses
+the next GPU start until the reclaim is verified.  Start and stop calls for one
+unit are serialised: a stop requested during a start waits for the start call to
+return and then stops and verifies (there is no fire-and-forget thread).
+`Runtime.close()` stops a partially started unit.
+
+CPU and remote tasks are in-process coroutines, so they cannot be reclaimed by a
+unit stop.  A cancellation or deadline that is ignored after the bounded wait is
+reported as `CLEANUP_UNVERIFIED`; a cooperative stop stays `CANCELLED`/`TIMEOUT`.
+
+## 4a. Idle deadline and the commit confirmation
+
+The idle deadline belongs to the same ownership boundary as admission: `admit`
+re-checks it (and the `reuse_key`) even if the monitor tick has not run yet, and
+a stale or mismatched warm worker is stopped, verified and re-sampled *before*
+the memory decision.  The old worker's resident estimate is never reused for a
+different key.
+
+The frozen `Runtime` protocol has no `confirm_commit`, so the deadline is
+confirmed with a **second** `finish(fence, keep_warm=True)` for the same fence:
+
+| Call | Effect |
+|---|---|
+| `finish(fence, keep_warm=True)` (first) | keeps the worker warm and sets a tentative deadline |
+| `finish(fence, keep_warm=True)` (second) | the success commit happened: refreshes the deadline **once** |
+| further `finish(fence, keep_warm=True)` | idempotent, never extends the deadline |
+| `finish(fence, keep_warm=False)` | overrides any tentative keep and stops the worker |
+
+Core must call the second `finish` after its success commit.  Without it the
+tentative deadline (measured from the first `finish`) applies.
 
 ## 5. Quarantine recovery
 
@@ -116,12 +189,13 @@ never used as evidence of reclamation.
 (leftover cgroup, unreadable unit state, or a surviving compute context).
 
 1. Do **not** delete the lock file; it does not block recovery.
-2. Inspect the unit and the device:
+2. Inspect the unit bound to the failed backend and the device:
 
    ```sh
    systemctl --user status creation-gpu-worker.service
    systemctl --user show --property=ControlGroup --value creation-gpu-worker.service
    cat /sys/fs/cgroup/<ControlGroup>/cgroup.procs
+   find /sys/fs/cgroup/<ControlGroup> -name cgroup.procs -exec cat {} +
    nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits
    ```
 
