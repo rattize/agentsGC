@@ -205,7 +205,19 @@ class RequestContextMiddleware:
             await self._reject(send, request_id, 413, "TOO_LARGE", "The request body is too large")
             return
 
-        await self.app(scope, receive, send)
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    # Stop the application before it buffers another frame.
+                    raise ApiError(413, "TOO_LARGE", "The request body is too large")
+            return message
+
+        await self.app(scope, limited_receive, send)
 
     async def _reject(self, send, request_id: str, status: int, code: str, message: str) -> None:
         body = json.dumps(error_payload(request_id, code, message)).encode("utf-8")

@@ -80,9 +80,16 @@ def model_document(
 
 
 class FakeAdapter:
-    def __init__(self, *, lane: str = "cpu", models: tuple[str, ...] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        lane: str = "cpu",
+        models: tuple[str, ...] | None = None,
+        mock: bool = True,
+    ) -> None:
         self.lane = lane
         self.models = models or tuple(item[0] for item in MOCK_MODELS)
+        self.mock = mock
         self.unloaded = 0
 
     def describe(self) -> tuple[dict[str, Any], ...]:
@@ -97,6 +104,7 @@ class FakeAdapter:
                     [format_name],
                     lane=self.lane,
                     peak_vram_mib=1024 if self.lane == "gpu" else None,
+                    mock=self.mock,
                 )
             )
         return tuple(documents)
@@ -258,6 +266,9 @@ class FakeRuntime:
             job_hold.set()
 
     async def finish(self, fence: str, keep_warm: bool) -> None:
+        # Model a real asynchronous worker hand-off so the dispatcher task is
+        # still pending when a test starts draining completed work.
+        await asyncio.sleep(0)
         self.finish_calls.append((fence, keep_warm))
 
     async def close(self) -> None:

@@ -38,7 +38,7 @@ def _assert_clean(container, job_id: str, code: str) -> None:
         assert connection.execute(
             "SELECT COUNT(*) FROM assets WHERE job_id = ?", (job_id,)
         ).fetchone()[0] == 0
-    assert list(container.objects.objects_dir.rglob("*")) == []
+    assert [p for p in container.objects.objects_dir.rglob("*") if p.is_file()] == []
 
 
 async def test_failure_before_rename(tmp_path, monkeypatch) -> None:

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
+import os
 import re
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from studio.api.bodies import read_json
+from studio.api.bodies import read_chunks, read_json
 from studio.api.deps import (
     AuthContext,
     ensure_project,
@@ -44,16 +47,72 @@ def _require_octet_stream(request: Request) -> None:
         raise ApiError(415, "UNSUPPORTED_MEDIA", "Expected an application/octet-stream body")
 
 
-def _iter_file(path, start: int, end: int):
+def _iter_fd(fd: int, start: int, end: int, release):
     remaining = end - start + 1
-    with open(path, "rb") as handle:
-        handle.seek(start)
+    released = False
+
+    def close() -> None:
+        nonlocal released
+        if released:
+            return
+        released = True
+        release()
+
+    try:
+        os.lseek(fd, start, os.SEEK_SET)
         while remaining > 0:
-            chunk = handle.read(min(CHUNK, remaining))
+            chunk = os.read(fd, min(CHUNK, remaining))
             if not chunk:
                 break
             remaining -= len(chunk)
             yield chunk
+    finally:
+        close()
+
+
+async def _receive_upload(request: Request, container: Container):
+    limit = container.settings.limits.upload_bytes
+    declared = request.headers.get("content-length")
+    declared_length: int | None = None
+    if declared is not None:
+        try:
+            declared_length = int(declared)
+        except ValueError:
+            raise ApiError(400, "INVALID_INPUT", "The request body length is not valid") from None
+        if declared_length > limit:
+            raise ApiError(413, "TOO_LARGE", "The request body is too large")
+    try:
+        path, descriptor = container.objects.new_upload_temp()
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
+        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
+    received = 0
+    try:
+        with os.fdopen(descriptor, "wb") as writer:
+            async for chunk in read_chunks(request, limit):
+                received += len(chunk)
+                writer.write(chunk)
+            writer.flush()
+            os.fsync(writer.fileno())
+    except ApiError:
+        container.objects.discard_upload(path)
+        raise
+    except OSError as exc:
+        container.objects.discard_upload(path)
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
+        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
+    except BaseException:
+        container.objects.discard_upload(path)
+        raise
+    if received <= 0:
+        container.objects.discard_upload(path)
+        raise ApiError(422, "INVALID_INPUT", "The uploaded file is empty")
+    if declared_length is not None and received != declared_length:
+        container.objects.discard_upload(path)
+        raise ApiError(400, "INVALID_INPUT", "The request body length does not match")
+    return path
 
 
 @router.get("/assets")
@@ -85,8 +144,19 @@ async def import_asset(
     key = _idempotency_key(request)
     ensure_project(container.settings, auth.principal, project_id)
     _require_octet_stream(request)
-    data = await request.body()
-    asset = container.assets.import_asset(auth.principal, project_id, filename, data, key)
+    async with container.objects.upload_semaphore():
+        path = await _receive_upload(request, container)
+        try:
+            asset = await asyncio.to_thread(
+                container.assets.import_asset_file,
+                auth.principal,
+                project_id,
+                filename,
+                path,
+                key,
+            )
+        finally:
+            container.objects.discard_upload(path)
     return JSONResponse(
         asset, status_code=201, headers={"Location": f"/v1/assets/{asset['id']}"}
     )
@@ -136,10 +206,11 @@ def export_asset(
     container: Container = Depends(get_container),
 ) -> Response:
     validate_uuid(asset_id, "asset_id")
-    info = container.assets.content(auth.principal, asset_id)
+    info = container.assets.open_content(auth.principal, asset_id)
     try:
-        resolved = ObjectStore.read_range(info.path, request.headers.get("range"))
+        resolved = ObjectStore.read_range_fd(info.fd, request.headers.get("range"))
     except StorageError:
+        container.assets.release_content(info)
         raise ApiError(500, "INTERNAL", "The asset content is unavailable") from None
     disposition = "attachment" if download else "inline"
     headers = {
@@ -149,6 +220,7 @@ def export_asset(
         "Cache-Control": "private, max-age=0, no-store",
     }
     if resolved.status == 416:
+        container.assets.release_content(info)
         raise ApiError(
             416,
             "UNSATISFIABLE_RANGE",
@@ -160,12 +232,21 @@ def export_asset(
         headers["Content-Range"] = (
             f"bytes {resolved.start}-{resolved.end}/{resolved.total}"
         )
-    return StreamingResponse(
-        _iter_file(info.path, resolved.start, resolved.end),
-        status_code=resolved.status,
-        media_type=info.media_type,
-        headers=headers,
-    )
+    try:
+        return StreamingResponse(
+            _iter_fd(
+                info.fd,
+                resolved.start,
+                resolved.end,
+                lambda: container.assets.release_content(info),
+            ),
+            status_code=resolved.status,
+            media_type=info.media_type,
+            headers=headers,
+        )
+    except BaseException:
+        container.assets.release_content(info)
+        raise
 
 
 @router.get("/assets/{asset_id}/inspection")
