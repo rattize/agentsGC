@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "impl/**", "integration/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  # Standard suites are model-free and offline.  Dependency installation happens
+  # in the setup steps below; no test reaches the network, CUDA or model weights.
+  CREATION_PROFILE: mock
+
+jobs:
+  python:
+    name: Python control plane, mocks and integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+      - name: Install Python and locked test dependencies
+        run: uv sync --locked --extra test
+      - name: Validate the planning contracts
+        run: uv run python contracts/validate.py
+      - name: Core, Runtime, Backends and integration suites
+        # tests/e2e is intentionally excluded: MCP/browser smoke are opt-in and
+        # A16 is never run in CI.  No live_gpu/network/browser markers execute.
+        run: >
+          uv run pytest
+          tests/core tests/runtime tests/backends tests/integration
+          -q -m "not live_gpu and not network and not browser"
+
+  web:
+    name: Frontend build and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Verify the frontend package is present
+        run: test -f package.json
+      - name: Install locked dependencies
+        run: npm ci
+      - name: Build
+        run: npm run build
+      - name: Unit tests
+        run: npm test
+
+  mcp:
+    name: MCP package tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+      - name: Verify the MCP package is present
+        run: test -f pyproject.toml
+      - name: Install locked dependencies
+        run: uv sync --locked
+      - name: MCP tests
+        run: uv run pytest -q
