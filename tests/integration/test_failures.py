@@ -8,8 +8,6 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import pytest
-
 from studio.api import fixtures
 from tests.integration.support import (
     AGENT,

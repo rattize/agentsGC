@@ -29,12 +29,16 @@ job runs only the standard four directories.
 | Path | Purpose |
 |---|---|
 | `tests/integration/test_contracts.py` | A01: contract validator, examples, fixtures, MCP operation mapping, OpenAPI route table, all JSON response kinds. |
+| `tests/integration/test_openapi_matrix.py` | A01/CS-19: every OpenAPI operation, documented status, required header (`Location`, `WWW-Authenticate`, `Retry-After`, `Content-Range`, `Accept-Ranges`), `nosniff`, error envelope and negative path. |
 | `tests/integration/test_api_flow.py` | A01–A06, A09–A12, A17 over HTTP with the real mock control plane. |
 | `tests/integration/test_failures.py` | Crash between artifact placement and DB commit, double-submit races, cancel/success races, disk-full/oversize, missing object, HTTP error matrix. |
+| `tests/integration/test_process_lifecycle.py` | Real OS-process regressions: second Core on the same root, SIGKILL restart (INTERRUPTED/RESTARTED, QUEUED resume, SUCCEEDED preserved), durable LOADING over REST. |
+| `tests/integration/test_audit_regressions.py` | Cross-cutting audit failures at the HTTP boundary: header-only PNG, corrupt object, tombstone reclamation, shipped Host/Origin, LOADING, changed snapshot. |
+| `tests/integration/AUDIT_REGRESSIONS.md` | Every `audit/TEST_RESULTS.md` failure mapped to a failing-on-`a6073a2` regression. |
 | `tests/integration/ACCEPTANCE_MATRIX.md` | A01–A17 traceability with executed/skipped/delegated status. |
 | `tests/integration/KNOWN_ISSUES.md` | Defects found but not fixed by this role, with owner/severity/reproduction. |
-| `tests/e2e/test_mcp_stdio.py` | A14: real `creation-mcp` subprocess over stdio against a local mock API. Skips when `mcp/` is absent. |
-| `tests/e2e/test_browser_smoke.py` | A13: opt-in Playwright smoke. |
+| `tests/e2e/test_mcp_stdio.py` | A14: real `creation-mcp` subprocess over stdio against a local mock API. Covers 12 tools, model schemas, error parity, waveform PNG and the exact/over 512 KiB inline cap. |
+| `tests/e2e/test_browser_smoke.py` | A13: opt-in Playwright Chromium **and** Firefox at 1280×900 and 480×800, bound to the returned job/asset ids. |
 
 ## Opt-in MCP smoke
 
@@ -57,17 +61,20 @@ JSON-RPC protocol lines.
 
 ```sh
 uv pip install playwright
-uv run playwright install chromium
+uv run playwright install chromium firefox
 (cd web && npm ci && npm run build)
-# Serve web/dist (or the frontend preview server) with /v1 proxied to the mock API:
-CREATION_BROWSER_TESTS=1 CREATION_WEB_BASE=http://127.0.0.1:4173 \
-  uv run pytest tests/e2e/test_browser_smoke.py -q
+CREATION_BROWSER_TESTS=1 uv run --no-sync pytest tests/e2e/test_browser_smoke.py -q
 ```
 
-The test is marked `browser`, requires the explicit environment variable and
-skips when `web/`, Playwright or the browser binary is absent.  It covers login,
-generate, job completion/cancel, asset preview and the GLB/voxel viewers at
-1280×900 and 480×800.
+The test is marked `browser` and is skipped unless `CREATION_BROWSER_TESTS=1`.
+Once enabled it **requires both engines**: a missing Playwright install, a
+missing browser binary or a launch failure is a test failure, not a skip.  The
+test starts the real mock application and serves `web/dist` from the same
+origin (or uses `CREATION_WEB_BASE` when supplied).  It runs Chromium and
+Firefox at 1280×900 and 480×800 as four separate cases, captures the job id
+from the browser's own `POST /v1/jobs`, polls that id over REST, opens the
+returned asset id and asserts PNG decode, WAV/OGG playback, GLB `model-viewer`
+orbit, voxel canvas rendering, progress and cancellation.
 
 ## A16 — real hardware (never in CI)
 
@@ -87,5 +94,7 @@ GPU-profile limits with a safety margin.  See `tests/integration/ACCEPTANCE_MATR
 - No test-only authorization bypass.  Direct SQLite inserts are used only for
   restart/recovery scenarios where the fault is the point of the test.
 - Application defects are recorded in `KNOWN_ISSUES.md`, not fixed here.
-- The Python CI job excludes `live_gpu`, `network` and `browser` markers and
-  does not collect `tests/e2e`.
+- The standard Python CI job excludes `live_gpu`, `network` and `browser`
+  markers.  The `release-e2e` job runs the real MCP stdio E2E; the opt-in
+  `browser` workflow_dispatch job installs Playwright Chromium + Firefox and
+  runs all four A13 cases.  A16 is never part of CI.

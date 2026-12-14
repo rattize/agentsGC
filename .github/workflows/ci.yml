@@ -5,6 +5,11 @@ on:
     branches: [main, "impl/**", "integration/**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      browser:
+        description: "Run the opt-in Playwright Chromium + Firefox A13 suite"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -86,3 +91,58 @@ jobs:
         run: uv sync --locked
       - name: MCP tests
         run: uv run pytest -q
+
+  release-e2e:
+    name: Release gate - real MCP stdio E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+      - name: Install Python and locked test dependencies
+        run: uv sync --locked --extra test
+      - name: Install the locked MCP package
+        run: uv sync --locked
+        working-directory: mcp
+      - name: Real stdio E2E (12 tools, schemas, error parity, waveform PNG, 512 KiB cap)
+        run: uv run --locked --no-sync pytest tests/e2e/test_mcp_stdio.py -q
+
+  browser:
+    name: Release gate - A13 Chromium + Firefox (opt-in)
+    # A16 is never run here.  This job is explicit workflow_dispatch only; the
+    # browser binary is an operator-installed tool, not a locked project
+    # dependency.
+    if: github.event_name == 'workflow_dispatch' && inputs.browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Python and locked test dependencies
+        run: uv sync --locked --extra test
+      - name: Install Playwright in the local venv (not uv.lock)
+        run: |
+          uv pip install playwright
+          uv run --no-sync playwright install --with-deps chromium firefox
+      - name: Install and build the frontend
+        run: |
+          npm ci
+          npm run build
+        working-directory: web
+      - name: Require both engines at 1280x900 and 480x800
+        env:
+          CREATION_BROWSER_TESTS: "1"
+        run: uv run --locked --no-sync pytest tests/e2e/test_browser_smoke.py -q
