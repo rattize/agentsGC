@@ -24,7 +24,8 @@ A **dedicated** instance of the same implementation, with:
 - a separate bearer token in a file readable only by the Studio service user
   (mode `0600`), never in YAML, environment dumps or logs;
 - a separate output directory and a separate SQLite database;
-- the model cache mounted **read-only**;
+- the model cache mounted **read-only**, containing the pinned repository and
+  revision;
 - a dedicated systemd unit (for example
   `creation-stable-audio.service`) that Runtime may stop when a cancellation
   cannot be confirmed;
@@ -36,7 +37,73 @@ A **dedicated** instance of the same implementation, with:
 Record the measured peak only after the dedicated instance has been observed on
 the target GPU.  The model is advertised as `ready` only when the configuration
 sets `availability: ready` **and** a positive `peak_vram_mib`.  Otherwise it is
-`unqualified` (or `disabled` when `enabled: false`).
+`unqualified` (or `disabled` when `enabled: false`).  `availability` is the
+operator qualification, not a live probe; use the `last_health` snapshot for
+the live result (see below).
+
+## Ownership binding (CS-04)
+
+Each **enabled** backend maps to exactly one dedicated unit, one GPU UUID and
+one loopback endpoint.  The existing Stable Audio service must never be that
+unit, and two enabled backends must not share a unit, a `device_uuid` or a
+`base_url`.
+
+The adapter exposes the binding without performing I/O:
+
+| Configuration key | Property / method | Value |
+|---|---|---|
+| `backends.<id>` | `adapter.backend_id` | backend slug |
+| `unit` | `adapter.unit` | dedicated systemd unit |
+| `device_uuid` | `adapter.device_uuid` | pinned GPU UUID |
+| `base_url` | `adapter.base_url` | dedicated loopback endpoint |
+| all four | `adapter.runtime_binding()` | one mapping with the four values |
+
+Runtime and Core must consume these values at startup:
+
+- reject an enabled backend whose `unit`, `device_uuid` or `base_url` is
+  missing, duplicated or shared with another backend (fail closed, do not fall
+  back to the primary worker unit);
+- route every start/stop for that backend to the dedicated `unit` only;
+- require the runtime GPU `device_uuid` to match the backend binding before
+  admitting GPU work;
+- keep the existing Stable Audio service out of the managed unit list.
+
+The example configuration sets all four keys.  The adapter factory itself does
+not start, stop or inspect the unit; that remains Runtime's responsibility.
+
+## Readiness, limits and health (CS-13)
+
+`health()` performs two authenticated reads and never starts inference:
+
+1. `GET /health` must be reachable.  For this GPU-lane model
+   `cuda_available` must be `true`; a missing or false flag is `degraded`.
+   The observed `service_max_duration` is recorded.
+2. `GET /models` must contain the configured `model_repo` with
+   `model_revision` and `cached: true`.  An empty list, a missing model, an
+   uncached model or a revision mismatch is `degraded`.  A transport failure is
+   `offline`.
+
+`load()` uses the same probe and fails closed with `MODEL_UNAVAILABLE` before
+`POST /models/load` when the catalogue is empty, the model is uncached or the
+revision differs.  `describe()` never performs I/O and advertises
+`duration.maximum = min(30, configured service_max_duration, observed
+service_max_duration)`; before health has run it uses the configured value.
+
+After `health()`/`load()`, `adapter.last_health` is a mapping (or `None`):
+
+| Key | Meaning |
+|---|---|
+| `status` | `ok`, `degraded` or `offline` |
+| `cuda_available` | observed CUDA flag, or `None` |
+| `cached` | observed cache flag, or `None` |
+| `revision` | observed (or configured) revision |
+| `max_duration` | observed `service_max_duration` |
+| `model` | matched upstream model name |
+| `repo` | matched upstream repository |
+
+Core should read `last_health` after the startup probe and downgrade an
+unhealthy model (for example to `unavailable`/`unqualified`) instead of
+treating the configured `availability: ready` as live readiness.
 
 ## Enabling
 
@@ -48,8 +115,10 @@ sets `availability: ready` **and** a positive `peak_vram_mib`.  Otherwise it is
 2. Write the dedicated token to `token_file` with mode `0600`.
 3. Set `enabled: true`.
 4. Set `installation` to `installed` only after the service is installed.
-5. Set `availability: ready` and `peak_vram_mib` only after the A16 measurement.
-6. Restart Studio so the composition root rebuilds the adapter.  The adapter
+5. Pin `model_repo` and `model_revision` to the repository and revision present
+   in the dedicated read-only cache.
+6. Set `availability: ready` and `peak_vram_mib` only after the A16 measurement.
+7. Restart Studio so the composition root rebuilds the adapter.  The adapter
    factory itself performs no network I/O.
 
 ## Adapter behaviour
@@ -57,8 +126,8 @@ sets `availability: ready` **and** a positive `peak_vram_mib`.  Otherwise it is
 | Studio action | Upstream calls |
 |---|---|
 | `describe` | none (configuration only; never starts inference) |
-| `health` | `GET /health`, `GET /models` with the bearer token |
-| `load` | `GET /health`, then `POST /models/load` |
+| `health` | `GET /health`, `GET /models` with the bearer token; verifies CUDA, cache, repo and revision |
+| `load` | `GET /health`, `GET /models`, then `POST /models/load` |
 | `run` | exactly one `POST /audio/generate`, then `GET /jobs/{id}` polling |
 | collect | `GET /artifacts/{id}/metadata`, then `GET /artifacts/{id}?format=wav` (and `ogg` when requested) |
 | `cancel` | `POST /jobs/{id}/cancel`, then `GET /jobs/{id}` confirmation |
@@ -70,17 +139,48 @@ Hardening rules implemented by the adapter:
   (configurable), and the whole run bounded by `plan.timeout_seconds`;
 - the request body is JSON with an explicit `Content-Length` and a 16 KiB cap;
 - a lost `POST /audio/generate` response maps to `UPSTREAM_UNKNOWN` and is
-  **never retried**;
-- `409`/`429` map to `UPSTREAM_ERROR`/`MODEL_UNAVAILABLE`;
-- upstream `interrupted` is surfaced as a failed job with `code=interrupted`;
+  **never retried**; the adapter still sends exactly one POST;
+- `409` maps to `UPSTREAM_ERROR`, `429` to `MODEL_UNAVAILABLE`, and upstream
+  `400`/`422` to `UPSTREAM_ERROR` (the adapter validates public parameters
+  itself, so an upstream rejection is a contract problem, not caller input);
+- a job that does not finish within `plan.timeout_seconds` maps to `TIMEOUT`;
+- upstream `interrupted` is surfaced as `UPSTREAM_ERROR` with the sanitised
+  message `The upstream job was interrupted` (see CS-21 below);
 - artifact downloads use only the fixed path and `format` query parameter;
   metadata `path`/`download_url` are ignored;
-- WAV and OGG headers, sizes and digests are validated before anything is
-  written below `plan.staging`;
+- WAV is validated as RIFF/WAVE PCM16 with a final `data` chunk whose declared
+  size equals the actual bytes; OGG is validated as real Ogg pages (capture
+  pattern, segment table, CRC, BOS/EOS and page sequencing), not a header stub;
+- the metadata entry must name the requested format, the exact byte count and
+  SHA-256, and a compatible media type; missing entries are rejected;
+- nothing is written below `plan.staging` until every requested artifact has
+  passed validation, so a broken OGG never leaves a partial WAV;
 - cancellation that cannot be confirmed raises `CLEANUP_UNVERIFIED` so Runtime
   can stop the dedicated unit and quarantine if recovery is uncertain;
 - the token, prompt text, upstream bodies and host paths never appear in logs
   or public error messages.
+
+## Error-code decision (CS-21)
+
+The public `ErrorCode` enum in `contracts/schemas/types.json` has no
+`interrupted` value.  The upstream `interrupted` state is therefore mapped to
+`UPSTREAM_ERROR` and the distinction is carried only in the sanitised public
+message.  Do not emit a lowercase or invented code: Core treats an unknown
+fault code as `INTERNAL`.
+
+Core's dispatch whitelist must include `MODEL_UNAVAILABLE` and `INVALID_INPUT`
+so an adapter readiness/validation fault reaches the public job error instead
+of being rewritten to `INTERNAL`.
+
+## Qualification is an operator gate
+
+The readiness checks above prove only that a configured fixture or service
+answers the documented HTTP contract.  Real Stable Audio qualification (A16)
+is a separate operator-authorized gate: use a dedicated unit and the existing
+read-only cache, record start/reuse/cancellation/failure/idle-unload/profile
+switch/cgroup/external-activity/VRAM measurements, and only then set
+`availability: ready` and a measured `peak_vram_mib`.  No model weights are
+downloaded or installed by this repository or its standard tests.
 
 ## Local fixture tests
 
