@@ -9,6 +9,7 @@ which keeps tests able to swap a fake clock or a fixture runtime.
 from __future__ import annotations
 
 import json
+import os
 import secrets
 from collections.abc import Mapping
 
@@ -23,6 +24,7 @@ from studio.core.jobs import JobRepository
 from studio.core.ratelimit import RateLimiter
 from studio.core.registry import ModelRegistry
 from studio.core.sessions import SessionStore
+from studio.core.storelock import StoreLock, ensure_private_directory
 from studio.runtime import build_runtime
 from studio.storage.objects import ObjectStore
 
@@ -61,16 +63,42 @@ class Container:
         self.runtime_degraded = False
         self.runtime_error: str | None = None
         self._cursor_secret: bytes | None = settings.cursor_secret
+        self._store_lock: StoreLock | None = None
         self._started = False
 
     # -- lifecycle ------------------------------------------------------
+    def acquire_store(self) -> None:
+        """Take the data-root lifetime lock before any store access.
+
+        The data root itself is created private (``0700``) first; the lock file
+        is created with ``0600``.  A concurrent Core on the same root raises
+        :class:`~studio.core.storelock.StoreLocked` without touching the
+        database, staging, objects or recovery state.
+        """
+        if self._store_lock is not None:
+            return
+        ensure_private_directory(self.settings.data_dir)
+        lock = StoreLock(self.settings.data_dir)
+        lock.acquire()
+        self._store_lock = lock
+
+    def release_store(self) -> None:
+        if self._store_lock is not None:
+            self._store_lock.release()
+            self._store_lock = None
+
     def start(self) -> None:
-        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
-        self.db.initialize()
-        self.objects.ensure_layout()
-        self._cursor_secret = self._cursor_secret or self._load_or_create_secret()
-        self.sync_catalog()
-        self.jobs.recover_after_restart()
+        self.acquire_store()
+        try:
+            self.db.initialize()
+            self.objects.ensure_layout()
+            self._cursor_secret = self._cursor_secret or self._load_or_create_secret()
+            self.sync_catalog()
+            self.jobs.recover_after_restart()
+        except BaseException:
+            # Failed startup must not leave a stale owner behind.
+            self.release_store()
+            raise
         self._started = True
 
     def mark_runtime_degraded(self, code: str) -> None:
@@ -79,10 +107,11 @@ class Container:
 
     async def aclose(self) -> None:
         await self.dispatcher.close()
-        self._started = False
+        self.close()
 
     def close(self) -> None:
         self._started = False
+        self.release_store()
 
     @property
     def started(self) -> bool:
@@ -91,11 +120,22 @@ class Container:
     # -- secrets --------------------------------------------------------
     def _load_or_create_secret(self) -> bytes:
         path = self.settings.data_dir / SECRET_FILE
-        if path.exists():
+        try:
+            descriptor = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+        except FileExistsError:
+            os.chmod(path, 0o600)
             return bytes.fromhex(path.read_text(encoding="utf-8").strip())
         secret = secrets.token_bytes(32)
-        path.write_text(secret.hex(), encoding="utf-8")
-        path.chmod(0o600)
+        try:
+            os.fchmod(descriptor, 0o600)
+            os.write(descriptor, secret.hex().encode("ascii"))
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
         return secret
 
     @property
