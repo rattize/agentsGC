@@ -15,6 +15,12 @@
 # and stop this unit, nothing else.  Never pass request data on the command
 # line; the worker reads its plan from its own loopback endpoint.
 #
+# Install one unit per GPU backend (for example creation-gpu-worker.service for
+# the mock profile and creation-stable-audio.service for Stable Audio) and bind
+# each backend to its own unit/device/endpoint in `runtime.units` and
+# `runtime.backends` (see README section 1).  The Runtime never falls back to a
+# "primary" unit when several backends are enabled.
+#
 # The [Install] section is intentionally absent: Studio starts the worker on
 # demand after admission and stops it when the GPU is released.  Enabling it at
 # boot would create an unmanaged resident process that Studio has to reclaim.

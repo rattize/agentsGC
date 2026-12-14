@@ -17,13 +17,31 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MODES = ("fake", "nvml")
 SCOPES = ("user", "system")
+LANES = ("gpu", "cpu", "remote")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 class ConfigError(ValueError):
     """The ``runtime:`` mapping cannot be interpreted."""
+
+
+@dataclass(frozen=True)
+class BackendBinding:
+    """A backend/profile is bound to exactly one unit, device and endpoint.
+
+    ``unit`` is ``None`` for a ``cpu``/``remote`` backend: such a profile never
+    touches the GPU and therefore has no managed unit to stop.
+    """
+
+    backend_id: str
+    unit: str | None
+    device_uuid: str | None
+    endpoint: str | None = None
+    lane: str = "gpu"
 
 
 @dataclass(frozen=True)
@@ -48,6 +66,7 @@ class RuntimeSettings:
     total_mib: int | None = None
     free_mib: int | None = None
     temperature_c: int | None = None
+    bindings: tuple[BackendBinding, ...] = ()
 
     @property
     def simulated(self) -> bool:
@@ -58,6 +77,12 @@ class RuntimeSettings:
     @property
     def primary_unit(self) -> str | None:
         return self.units[0] if self.units else None
+
+    def binding(self, backend_id: str) -> BackendBinding | None:
+        for item in self.bindings:
+            if item.backend_id == backend_id:
+                return item
+        return None
 
 
 def default_lock_path(mode: str) -> Path:
@@ -118,8 +143,11 @@ def _text(raw: Mapping[str, object], key: str, *, default: str | None = None) ->
 
 
 def _names(raw: Mapping[str, object]) -> tuple[str, ...]:
+    """Every operator-registered managed unit (the immutable allowlist)."""
+
     single = _text(raw, "unit")
     known = raw.get("known_units")
+    units = raw.get("units")
     names: list[str] = []
     if single is not None:
         names.append(single)
@@ -131,7 +159,149 @@ def _names(raw: Mapping[str, object]) -> tuple[str, ...]:
                 raise ConfigError("known_units")
             if item.strip() not in names:
                 names.append(item.strip())
+    if units is not None:
+        if isinstance(units, Mapping):
+            for backend_id, unit in units.items():
+                if not isinstance(backend_id, str) or not backend_id.strip():
+                    raise ConfigError("units")
+                if not isinstance(unit, str) or not unit.strip():
+                    raise ConfigError("units")
+                if unit.strip() not in names:
+                    names.append(unit.strip())
+        elif isinstance(units, (str, Sequence)):
+            for item in units:
+                if not isinstance(item, str) or not item.strip():
+                    raise ConfigError("units")
+                if item.strip() not in names:
+                    names.append(item.strip())
+        else:
+            raise ConfigError("units")
     return tuple(names)
+
+
+def _unit_map(raw: Mapping[str, object]) -> dict[str, str]:
+    """``units: {backend_id: unit_name}`` declares a backend → unit binding."""
+
+    units = raw.get("units")
+    if not isinstance(units, Mapping):
+        return {}
+    mapping: dict[str, str] = {}
+    for backend_id, unit in units.items():
+        if not isinstance(backend_id, str) or not backend_id.strip():
+            raise ConfigError("units")
+        if not isinstance(unit, str) or not unit.strip():
+            raise ConfigError("units")
+        mapping[backend_id.strip()] = unit.strip()
+    return mapping
+
+
+def _endpoint(value: object) -> str | None:
+    """A fixed loopback endpoint; anything else would leave the host."""
+
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError("endpoint")
+    text = value.strip()
+    parts = urlsplit(text)
+    if parts.scheme not in {"http", "https"}:
+        raise ConfigError("endpoint")
+    if parts.hostname not in LOOPBACK_HOSTS:
+        raise ConfigError("endpoint")
+    if parts.port is None:
+        raise ConfigError("endpoint")
+    if parts.username is not None or parts.password is not None:
+        raise ConfigError("endpoint")
+    return text
+
+
+def _backend_entries(raw: Mapping[str, object]) -> dict[str, dict[str, object]]:
+    value = raw.get("backends")
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ConfigError("backends")
+    entries: dict[str, dict[str, object]] = {}
+    for backend_id, entry in value.items():
+        if not isinstance(backend_id, str) or not backend_id.strip():
+            raise ConfigError("backends")
+        if not isinstance(entry, Mapping):
+            raise ConfigError("backends")
+        lane = entry.get("lane", "gpu")
+        if lane not in LANES:
+            raise ConfigError("backends")
+        unit = entry.get("unit")
+        if unit is not None and (not isinstance(unit, str) or not unit.strip()):
+            raise ConfigError("backends")
+        device = entry.get("device_uuid")
+        if device is not None and (not isinstance(device, str) or not device.strip()):
+            raise ConfigError("backends")
+        entries[backend_id.strip()] = {
+            "unit": unit.strip() if isinstance(unit, str) else None,
+            "device_uuid": device.strip() if isinstance(device, str) else None,
+            "endpoint": _endpoint(entry.get("endpoint")),
+            "lane": str(lane),
+        }
+    return entries
+
+
+def _bindings(
+    raw: Mapping[str, object], *, names: Sequence[str], device_uuid: str | None, mode: str
+) -> tuple[BackendBinding, ...]:
+    explicit = _unit_map(raw)
+    entries = _backend_entries(raw)
+    merged: dict[str, dict[str, object]] = {}
+    for backend_id, unit in explicit.items():
+        merged[backend_id] = {
+            "unit": unit,
+            "device_uuid": None,
+            "endpoint": None,
+            "lane": "gpu",
+        }
+    for backend_id, entry in entries.items():
+        current = merged.get(backend_id, {})
+        unit = entry["unit"] if entry["unit"] is not None else current.get("unit")
+        if entry["unit"] is not None and current.get("unit") not in (None, entry["unit"]):
+            # Two different units for one backend: ambiguous ownership.
+            raise ConfigError("backends")
+        merged[backend_id] = {
+            "unit": unit,
+            "device_uuid": entry["device_uuid"] or current.get("device_uuid"),
+            "endpoint": entry["endpoint"] or current.get("endpoint"),
+            "lane": entry["lane"],
+        }
+
+    known = list(names)
+    bindings: list[BackendBinding] = []
+    seen_units: dict[str, str] = {}
+    for backend_id, entry in merged.items():
+        lane = str(entry["lane"])
+        unit = entry["unit"]
+        if lane == "gpu":
+            if unit is None:
+                raise ConfigError("backends")
+            if known and unit not in known:
+                # An unregistered service must never become a stop target.
+                raise ConfigError("backends")
+            if unit in seen_units:
+                raise ConfigError("backends")
+            seen_units[unit] = backend_id
+            if mode == "nvml" and not (entry["device_uuid"] or device_uuid):
+                raise ConfigError("device_uuid")
+        else:
+            unit = None
+        if unit is not None and unit not in known:
+            known.append(unit)
+        bindings.append(
+            BackendBinding(
+                backend_id=backend_id,
+                unit=unit,
+                device_uuid=entry["device_uuid"] or device_uuid,
+                endpoint=entry["endpoint"],
+                lane=lane,
+            )
+        )
+    return tuple(bindings)
 
 
 def parse_settings(raw: Mapping[str, object]) -> RuntimeSettings:
@@ -158,6 +328,11 @@ def parse_settings(raw: Mapping[str, object]) -> RuntimeSettings:
         raise ConfigError("thermal_release_c")
 
     units = _names(raw)
+    device_uuid = _text(raw, "device_uuid")
+    bindings = _bindings(raw, names=units, device_uuid=device_uuid, mode=mode)
+    for binding in bindings:
+        if binding.unit is not None and binding.unit not in units:
+            units = (*units, binding.unit)
     if mode == "nvml" and not units:
         # A physical GPU is only releasable through a managed unit; refusing the
         # configuration is safer than silently keeping a worker warm forever.
@@ -165,7 +340,7 @@ def parse_settings(raw: Mapping[str, object]) -> RuntimeSettings:
 
     return RuntimeSettings(
         mode=mode,
-        device_uuid=_text(raw, "device_uuid"),
+        device_uuid=device_uuid,
         lock_path=lock_path,
         units=units,
         unit_scope=scope,
@@ -182,4 +357,5 @@ def parse_settings(raw: Mapping[str, object]) -> RuntimeSettings:
         total_mib=_optional_integer(raw, "total_mib"),
         free_mib=_optional_integer(raw, "free_mib"),
         temperature_c=_optional_integer(raw, "temperature_c"),
+        bindings=bindings,
     )

@@ -48,14 +48,20 @@ class Worker:
 
     reuse_key: str
     generation: int
+    unit_name: str = ""
     fence: str | None = None
     last_fence: str | None = None
     job_id: str | None = None
     idle_deadline: float | None = None
+    idle_confirmed: bool = False
     resident_mib: int | None = None
     pre_load_free_mib: int | None = None
     pids: frozenset[int] = field(default_factory=frozenset)
     healthy: bool = True
+    #: The start was requested but never acknowledged: the unit may be running.
+    uncertain: bool = False
+    #: A stop has been *verified* for this record; never signal it again.
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,8 +74,12 @@ class Transition:
 
 
 def external_compute_count(sample: Sample | None, managed_pids: frozenset[int]) -> int | None:
-    """Compute PIDs on the device that do not belong to our managed unit."""
+    """Compute PIDs on the device that do not belong to our managed unit.
 
-    if sample is None:
+    ``None`` means "unknown" (no sample, or the compute query failed) and must
+    never be read as zero external processes.
+    """
+
+    if sample is None or sample.compute_pids is None:
         return None
     return len(sample.compute_pids - managed_pids)

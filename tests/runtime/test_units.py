@@ -166,6 +166,83 @@ def test_systemd_unit_unknown_state_is_not_clean(monkeypatch) -> None:
         SystemdUnitController("worker.service").is_active()
 
 
+@pytest.mark.parametrize("state", ["deactivating", "unknown", "maintenance", "refreshing"])
+def test_systemd_unit_non_inactive_state_is_not_proof(monkeypatch, state: str) -> None:
+    """CS-02: only an explicit ``inactive``/``failed`` answer proves a stop."""
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout=state + "\n", stderr="")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+
+    with pytest.raises(UnitError):
+        SystemdUnitController("worker.service").is_active()
+
+
+@pytest.mark.parametrize("state", ["inactive", "failed"])
+def test_systemd_unit_stopped_states_are_confirmed(monkeypatch, state: str) -> None:
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout=state + "\n", stderr="")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+
+    assert SystemdUnitController("worker.service").is_active() is False
+
+
+def test_systemd_unit_failed_control_group_query_is_not_empty(monkeypatch) -> None:
+    """CS-02: a failed ``systemctl show`` must not look like an empty cgroup."""
+
+    def fake_run(argv, **kwargs):
+        if argv[2] == "show":
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="failed")
+        return subprocess.CompletedProcess(argv, 0, stdout="inactive\n", stderr="")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+
+    with pytest.raises(UnitError):
+        SystemdUnitController("worker.service").cgroup_pids()
+
+
+def test_systemd_unit_reads_nested_cgroups(monkeypatch, tmp_path: Path) -> None:
+    """CS-02: a process in a nested scope still belongs to the unit."""
+
+    root = tmp_path / "user.slice" / "worker.service"
+    child = root / "payload" / "nested.scope"
+    child.mkdir(parents=True)
+    (root / "cgroup.procs").write_text("101\n", encoding="utf-8")
+    (child / "cgroup.procs").write_text("202\n", encoding="utf-8")
+    monkeypatch.setattr(units, "CGROUP_ROOT", tmp_path)
+
+    def fake_run(argv, **kwargs):
+        if argv[2] == "show":
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="/user.slice/worker.service\n", stderr=""
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+
+    assert sorted(SystemdUnitController("worker.service").cgroup_pids()) == [101, 202]
+
+
+def test_systemd_unit_unreadable_cgroup_is_unknown(monkeypatch, tmp_path: Path) -> None:
+    # A control group that exists but cannot be read as a directory is unknown.
+    root = tmp_path / "user.slice" / "worker.service"
+    root.parent.mkdir(parents=True)
+    root.write_text("not a cgroup", encoding="utf-8")
+    monkeypatch.setattr(units, "CGROUP_ROOT", tmp_path)
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="/user.slice/worker.service\n", stderr=""
+        )
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+
+    with pytest.raises(UnitError):
+        SystemdUnitController("worker.service").cgroup_pids()
+
+
 def test_systemd_unit_raises_when_start_fails(monkeypatch) -> None:
     def fake_run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 1, stdout="", stderr="failed")
