@@ -1,0 +1,14 @@
+{
+  "list_projects": "listProjects",
+  "list_models": "listModels",
+  "get_model": "getModel",
+  "get_gpu_status": "getGpuStatus",
+  "submit_job": "submitJob",
+  "get_job": "getJob",
+  "list_jobs": "listJobs",
+  "cancel_job": "cancelJob",
+  "list_assets": "listAssets",
+  "get_asset": "getAsset",
+  "inspect_asset": "inspectAsset",
+  "export_asset": "exportAsset"
+}

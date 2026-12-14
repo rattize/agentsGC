@@ -1,0 +1,42 @@
+{
+  "QUEUED": [
+    "PREPARING",
+    "CANCELLED",
+    "FAILED"
+  ],
+  "PREPARING": [
+    "QUEUED",
+    "LOADING",
+    "RUNNING",
+    "CANCELLING",
+    "FAILED",
+    "INTERRUPTED"
+  ],
+  "LOADING": [
+    "RUNNING",
+    "CANCELLING",
+    "FAILED",
+    "INTERRUPTED"
+  ],
+  "RUNNING": [
+    "POST_PROCESSING",
+    "CANCELLING",
+    "FAILED",
+    "INTERRUPTED"
+  ],
+  "POST_PROCESSING": [
+    "SUCCEEDED",
+    "CANCELLING",
+    "FAILED",
+    "INTERRUPTED"
+  ],
+  "CANCELLING": [
+    "CANCELLED",
+    "FAILED",
+    "INTERRUPTED"
+  ],
+  "SUCCEEDED": [],
+  "FAILED": [],
+  "CANCELLED": [],
+  "INTERRUPTED": []
+}

@@ -1,0 +1,23 @@
+# 受入試験
+
+A01–A15 と A17 は重み、外部ネットワーク、物理 CUDA を使わない。各試験は独立した一時ストア、fixture token、固定 seed と制御可能な時計を使用する。テストコードは標準再現コマンドに組み込む。A16 は専用の実機受入。
+
+| ID | 操作と合格条件 |
+|---|---|
+| A01 契約 | OpenAPI 3.1 と外部 refs、JSON Schema 2020-12、状態遷移、MCP operationId を検証。実 API 応答の全種類を fixture で検証し、Job/Asset/Model のフィールドを比較。 |
+| A02 共有と認可 | operator と agent が同一プロジェクトの相互の job/asset を REST と MCP・GUI から取得。未認証 401、scope 不足 403、他プロジェクト 404、cookie Origin 拒否、token ローテーションでセッション失効。 |
+| A03 受付 | submit 同時再送は 1 レコード、別内容で 409、入力 schema の不一致は 422、actor を偽装できず、初回 202 は Location を返す。 |
+| A04 排他と優先 | 仮想 GPU に並列投入し、任意時点の GPU 実行は 1。interactive は active を中断せず、実行可能な normal が連続 interactive 3 件の次に進む。CPU 2 件は独立。 |
+| A05 取消 | QUEUED は即 CANCELLED。ロード、推論、配置と成功 CAS の各バリアで取消。取消が先なら素材 0。成功が先なら同じ終端を返す。古い fence の進捗と取消は別ジョブに影響しない。 |
+| A06 復旧 | PREPARING/LOADING/RUNNING/POST_PROCESSING/CANCELLING で強制終了、再起動で INTERRUPTED、QUEUED は再開、SUCCEEDED は保持。孤児は非公開・回収、回収不能で GPU 隔離。 |
+| A07 物理境界の模擬 | 外部 compute と不足 VRAM、熱、欠測を注入し入場せず CPU は継続。外部 PID に停止を送らない。期限と閾値回復を観測し、二重 Core の GPU 所有を拒否。 |
+| A08 Runtime 回復 | 同一 reuse_key のロードは 1 回、idle/別キーは停止後に起動。OOM・クラッシュ・停止不能・タイムアウトを注入し、回収前の次回起動は 0。停止不能で隔離、mock が回復した次回起動で復帰。 |
+| A09 素材コミット | 一つの asset の書込み、rename 後、DB commit の前後で故障を注入。部分公開 0。成功で metadata/bytes/hash/親を一致させる。使用中 input の削除は 409。 |
+| A10 安全な I/O | 不正な名前、非有限値、symlink/hardlink、範囲外 voxel、GLB 外部参照、サイズ超過、disk full を拒否し、他ファイルを更新しない。Range 206/416 のヘッダとバイトを照合。 |
+| A11 素材互換 | PNG/WAV/GLB/voxel-json を独立パーサーで確認し、同 seed/prompt が同 SHA を出す。mock 表示、派生の来歴、素材タグ、アップ/ダウンロード往復を確認。動画は任意構成。 |
+| A12 API 運用 | 不正 cursor、レート制限 429、待機理由の秘匿、inactive backend、再送で追加枠なし、タグ置換を確認。 |
+| A13 GUI | 1280px と狭いビューポートでログイン、フォーム検証、ジョブ完了・取消、operator の agent 生成物プレビュー、GLB orbit と voxel を確認。ブラウザー2系統の結果を記録。 |
+| A14 MCP | stdio 初期化、tool list、モデル詳細、submit 即時復帰、poll、cancel、inspect/取り出し、認証エラーと preview サイズ上限。固定版 OpenCode/Codex/Claude Code を実際に利用できた範囲で記録し、未接続クライアントを明示。 |
+| A15 音声 HTTP | 現行の非機密 OpenAPI 契約から fixture を作成し、load/queued/progress/cancel/unload/metadata/download と timeout、接続断を再現。上流 POST が一回であることを確認。 |
+| A16 実機 | 運用者が許可した専用 unit と既存キャッシュを利用。計測時に温度・free MiB・該当 cgroup を記録。短い WAV 一件、ウォーム再利用、cancel、故障からの確実な stop、外部 LLM 実行時の待機/解放を確認。既存単体サービスの正常性を GET で再確認。GPU プロファイルに上限の実測値と安全幅を記録。新規重み取得なし。 |
+| A17 モデルなし | CUDA 無し、空のモデルディレクトリ、ネットワーク無効状態で正規 API 起動と mock パイプラインを E2E 完走。Core の import に推論 SDK/PyTorch が入らないことを確認。 |

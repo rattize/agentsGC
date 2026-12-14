@@ -1,0 +1,343 @@
+[
+  {
+    "name": "submit mock",
+    "schema": "JobSubmit",
+    "valid": true,
+    "value": {
+      "project_id": "demo",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      }
+    }
+  },
+  {
+    "name": "submit lacks version",
+    "schema": "JobSubmit",
+    "valid": false,
+    "value": {
+      "project_id": "demo",
+      "model": {
+        "id": "mock-image"
+      },
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      }
+    }
+  },
+  {
+    "name": "queued",
+    "schema": "Job",
+    "valid": true,
+    "value": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "project_id": "demo",
+      "principal_id": "bot",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "modality": "image",
+      "revision": 0,
+      "state": "QUEUED",
+      "mock": true,
+      "priority": "normal",
+      "created_at": "2026-12-14T00:00:00Z",
+      "updated_at": "2026-12-14T00:00:00Z",
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      },
+      "input_asset_ids": [],
+      "artifact_ids": [],
+      "wait_reason": null,
+      "progress": {
+        "stage": "queued",
+        "percent": null
+      },
+      "error": null
+    }
+  },
+  {
+    "name": "succeeded",
+    "schema": "Job",
+    "valid": true,
+    "value": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "project_id": "demo",
+      "principal_id": "bot",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "modality": "image",
+      "revision": 5,
+      "state": "SUCCEEDED",
+      "mock": true,
+      "priority": "normal",
+      "created_at": "2026-12-14T00:00:00Z",
+      "updated_at": "2026-12-14T00:00:00Z",
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      },
+      "input_asset_ids": [],
+      "artifact_ids": [
+        "00000000-0000-4000-8000-000000000002"
+      ],
+      "wait_reason": null,
+      "progress": {
+        "stage": "queued",
+        "percent": null
+      },
+      "error": null
+    }
+  },
+  {
+    "name": "succeeded without artifacts",
+    "schema": "Job",
+    "valid": false,
+    "value": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "project_id": "demo",
+      "principal_id": "bot",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "modality": "image",
+      "revision": 0,
+      "state": "SUCCEEDED",
+      "mock": true,
+      "priority": "normal",
+      "created_at": "2026-12-14T00:00:00Z",
+      "updated_at": "2026-12-14T00:00:00Z",
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      },
+      "input_asset_ids": [],
+      "artifact_ids": [],
+      "wait_reason": null,
+      "progress": {
+        "stage": "queued",
+        "percent": null
+      },
+      "error": null
+    }
+  },
+  {
+    "name": "failed without code",
+    "schema": "Job",
+    "valid": false,
+    "value": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "project_id": "demo",
+      "principal_id": "bot",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "modality": "image",
+      "revision": 0,
+      "state": "FAILED",
+      "mock": true,
+      "priority": "normal",
+      "created_at": "2026-12-14T00:00:00Z",
+      "updated_at": "2026-12-14T00:00:00Z",
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      },
+      "input_asset_ids": [],
+      "artifact_ids": [],
+      "wait_reason": null,
+      "progress": {
+        "stage": "queued",
+        "percent": null
+      },
+      "error": null
+    }
+  },
+  {
+    "name": "interrupted",
+    "schema": "Job",
+    "valid": true,
+    "value": {
+      "id": "00000000-0000-4000-8000-000000000001",
+      "project_id": "demo",
+      "principal_id": "bot",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "modality": "image",
+      "revision": 0,
+      "state": "INTERRUPTED",
+      "mock": true,
+      "priority": "normal",
+      "created_at": "2026-12-14T00:00:00Z",
+      "updated_at": "2026-12-14T00:00:00Z",
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      },
+      "input_asset_ids": [],
+      "artifact_ids": [],
+      "wait_reason": null,
+      "progress": {
+        "stage": "queued",
+        "percent": null
+      },
+      "error": {
+        "code": "RESTARTED",
+        "message": "Interrupted"
+      }
+    }
+  },
+  {
+    "name": "mock asset",
+    "schema": "Asset",
+    "valid": true,
+    "value": {
+      "id": "00000000-0000-4000-8000-000000000002",
+      "project_id": "demo",
+      "job_id": "00000000-0000-4000-8000-000000000001",
+      "created_at": "2026-12-14T00:00:00Z",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "model_revision": "fixture-1",
+      "origin": "mock",
+      "mock": true,
+      "role": "source",
+      "modality": "image",
+      "prompt": "checkerboard",
+      "seed": 12,
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      },
+      "format": "png",
+      "media_type": "image/png",
+      "bytes": 512,
+      "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "parent_asset_ids": [],
+      "tags": [],
+      "filename": "fixture.png"
+    }
+  },
+  {
+    "name": "asset without uuidv4",
+    "schema": "Asset",
+    "valid": false,
+    "value": {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "project_id": "demo",
+      "job_id": "00000000-0000-4000-8000-000000000001",
+      "created_at": "2026-12-14T00:00:00Z",
+      "model": {
+        "id": "mock-image",
+        "version": "1"
+      },
+      "model_revision": "fixture-1",
+      "origin": "mock",
+      "mock": true,
+      "role": "source",
+      "modality": "image",
+      "prompt": "checkerboard",
+      "seed": 12,
+      "parameters": {
+        "prompt": "checkerboard",
+        "seed": 12
+      },
+      "format": "png",
+      "media_type": "image/png",
+      "bytes": 512,
+      "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "parent_asset_ids": [],
+      "tags": [],
+      "filename": "fixture.png"
+    }
+  },
+  {
+    "name": "fake gpu",
+    "schema": "Gpu",
+    "valid": true,
+    "value": {
+      "state": "IDLE",
+      "simulated": true,
+      "device_uuid": "fake",
+      "total_mib": 24576,
+      "free_mib": 24000,
+      "temperature_c": 50,
+      "external_compute_count": 0,
+      "observed_at": "2026-12-14T00:00:00Z",
+      "active_job_id": null,
+      "reason": null
+    }
+  },
+  {
+    "name": "voxel",
+    "schema": "Voxel",
+    "valid": true,
+    "value": {
+      "version": 1,
+      "unit": "m",
+      "representation": "surface",
+      "voxel_size": 0.01,
+      "origin": [
+        0,
+        0,
+        0
+      ],
+      "dimensions": [
+        2,
+        2,
+        2
+      ],
+      "palette": [
+        {
+          "rgba": [
+            255,
+            128,
+            0,
+            255
+          ]
+        }
+      ],
+      "cells": [
+        [
+          0,
+          1,
+          0,
+          0
+        ]
+      ]
+    }
+  },
+  {
+    "name": "stable duration invalid",
+    "schema": "StableAudioParameters",
+    "valid": false,
+    "value": {
+      "prompt": "chime",
+      "duration": 31
+    }
+  },
+  {
+    "name": "mock seed valid",
+    "schema": "MockParameters",
+    "valid": true,
+    "value": {
+      "prompt": "chime",
+      "seed": 4294967295
+    }
+  }
+]
