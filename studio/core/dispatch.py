@@ -25,6 +25,9 @@ logger = logging.getLogger("studio.dispatch")
 LANES = ("gpu", "cpu", "remote")
 KNOWN_FAULTS = frozenset(
     {
+        "MODEL_UNAVAILABLE",
+        "INVALID_INPUT",
+        "CONFLICT",
         "TIMEOUT",
         "GPU_OOM",
         "WORKER_CRASH",
@@ -58,6 +61,9 @@ class Dispatcher:
         self._wake = asyncio.Event()
         self._closed = False
         self._gpu_quarantined = False
+        # Jobs whose cleanup could not be verified keep their slot assigned
+        # until Runtime proves recovery.
+        self._quarantined_jobs: set[str] = set()
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
@@ -96,7 +102,8 @@ class Dispatcher:
             except asyncio.CancelledError:  # pragma: no cover - shutdown
                 raise
             except Exception:  # pragma: no cover - defensive
-                logger.exception("dispatch tick failed")
+                # Sanitised: never log the exception text, prompts or paths.
+                logger.error("dispatch tick failed code=INTERNAL")
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=self.tick_seconds)
             except TimeoutError:
@@ -137,6 +144,10 @@ class Dispatcher:
             self._gpu_quarantined = True
         elif self._gpu_quarantined and state in ("IDLE", "RESIDENT_IDLE"):
             self._gpu_quarantined = False
+            # Runtime has proved recovery, so quarantined slots can be freed.
+            for job_id in sorted(self._quarantined_jobs):
+                self.container.jobs.release_slot(job_id)
+            self._quarantined_jobs.clear()
             self.container.jobs.audit("gpu_recovered")
 
     async def _schedule_lane(self, lane: str) -> None:
@@ -145,29 +156,64 @@ class Dispatcher:
         for slot_id in self.container.jobs.free_slots(lane):
             if self._closed or (lane == "gpu" and self._gpu_quarantined):
                 return
-            claim = self.container.jobs.claim(
-                lane, slot_id, update_policy=(lane != "gpu")
+            claim = await asyncio.to_thread(
+                self.container.jobs.claim,
+                lane,
+                slot_id,
+                update_policy=(lane != "gpu"),
             )
             if claim is None:
                 return
+            await self._after_claim(claim)
+            if self._expired(claim):
+                await self._expire(claim, started=False)
+                return
             try:
-                plan = self.container.jobs.build_plan(claim)
+                plan = await asyncio.to_thread(self.container.jobs.build_plan, claim)
+            except RuntimeFault as fault:
+                self.container.objects.cleanup_staging(claim.fence)
+                code = fault.code if fault.code in KNOWN_FAULTS else "INTERNAL"
+                self.container.jobs.fail(
+                    claim.job_id,
+                    claim.fence,
+                    code,
+                    fault.public_message or "The job could not be prepared",
+                )
+                continue
             except Exception:
                 self.container.objects.cleanup_staging(claim.fence)
                 self.container.jobs.fail(
                     claim.job_id, claim.fence, "INTERNAL", "The job could not be prepared"
                 )
                 continue
+            await self._after_plan(claim, plan)
+            if self._expired(claim):
+                self.container.objects.cleanup_staging(claim.fence)
+                await self._expire(claim, started=False)
+                return
             if lane == "gpu":
                 try:
-                    reason = await self.container.runtime.admit(plan)
+                    reason = await asyncio.wait_for(
+                        self.container.runtime.admit(plan),
+                        timeout=self._remaining(claim),
+                    )
+                except TimeoutError:
+                    self.container.objects.cleanup_staging(claim.fence)
+                    await self._expire(claim, started=False)
+                    return
                 except RuntimeFault as fault:
                     self.container.objects.cleanup_staging(claim.fence)
                     if fault.code == "CLEANUP_UNVERIFIED":
                         self._enter_quarantine()
                         self.container.jobs.fail(
-                            claim.job_id, claim.fence, "CLEANUP_UNVERIFIED", fault.public_message
+                            claim.job_id,
+                            claim.fence,
+                            "CLEANUP_UNVERIFIED",
+                            fault.public_message,
+                            release_slot=False,
+                            allow_cancelling=True,
                         )
+                        self._quarantined_jobs.add(claim.job_id)
                     else:
                         self.container.jobs.requeue(claim.job_id, claim.fence, "gpu_offline")
                     return
@@ -182,6 +228,11 @@ class Dispatcher:
                         wait_reason = "gpu_offline"
                     self.container.jobs.requeue(claim.job_id, claim.fence, wait_reason)
                     return
+                await self._after_admit(claim, plan)
+                if self._expired(claim):
+                    self.container.objects.cleanup_staging(claim.fence)
+                    await self._expire(claim, started=False)
+                    return
                 self.container.jobs.note_claim(claim.job_id, lane)
             task = asyncio.create_task(
                 self._execute(claim, plan), name=f"job-{claim.job_id}"
@@ -191,6 +242,30 @@ class Dispatcher:
             if lane == "gpu":
                 return
 
+    # -- deadline helpers ----------------------------------------------
+    def _remaining(self, claim: Claim) -> float:
+        remaining = claim.remaining(self.container.clock.monotonic())
+        return max(0.001, remaining)
+
+    def _expired(self, claim: Claim) -> bool:
+        return claim.expired(self.container.clock.monotonic())
+
+    # -- test seams -----------------------------------------------------
+    async def _after_claim(self, claim: Claim) -> None:
+        """Barrier after the claim transaction, before preparation."""
+
+    async def _after_plan(self, claim: Claim, plan) -> None:
+        """Barrier after preparation, before admission."""
+
+    async def _after_admit(self, claim: Claim, plan) -> None:
+        """Barrier after admission, before execution starts."""
+
+    async def _after_execute(self, claim: Claim, result: Result) -> None:
+        """Barrier after inference, before post-processing."""
+
+    async def _after_placement(self, claim: Claim, collected) -> None:
+        """Barrier after artifact placement, before the success CAS."""
+
     def _forget(self, fence: str):
         def callback(_: asyncio.Task[Any]) -> None:
             self._tasks.pop(fence, None)
@@ -199,12 +274,18 @@ class Dispatcher:
 
     # -- execution ------------------------------------------------------
     async def _execute(self, claim: Claim, plan) -> None:
+        started = self.container.clock.monotonic()
         try:
             await self._execute_inner(claim, plan)
         except asyncio.CancelledError:  # pragma: no cover - shutdown
             raise
         except Exception:  # pragma: no cover - defensive
-            logger.exception("job %s execution failed", claim.job_id)
+            # Sanitised: no exception text, prompts, credentials or paths.
+            logger.error(
+                "job execution failed job_id=%s code=INTERNAL elapsed=%.3f",
+                claim.job_id,
+                max(0.0, self.container.clock.monotonic() - started),
+            )
             self.container.jobs.fail(
                 claim.job_id, claim.fence, "INTERNAL", "The job failed unexpectedly"
             )
@@ -213,13 +294,16 @@ class Dispatcher:
 
     async def _execute_inner(self, claim: Claim, plan) -> None:
         jobs = self.container.jobs
+        if self._expired(claim):
+            await self._expire(claim, started=False)
+            return
         try:
-            async with asyncio.timeout(plan.timeout_seconds):
+            async with asyncio.timeout(self._remaining(claim)):
                 result: Result = await self.container.runtime.execute(
                     plan, self._emitter(claim.job_id, claim.fence)
                 )
         except TimeoutError:
-            await self._abort(claim, "TIMEOUT", "The job timed out")
+            await self._expire(claim, started=True)
             return
         except RuntimeFault as fault:
             await self._fault(claim, fault)
@@ -228,30 +312,62 @@ class Dispatcher:
             await self._fault(claim, RuntimeFault("INTERNAL", "The job failed"))
             return
 
-        if jobs.state_of(claim.job_id) == "CANCELLING":
+        await self._after_execute(claim, result)
+        if self._expired(claim):
+            await self._expire(claim, started=True)
+            return
+        if await asyncio.to_thread(jobs.state_of, claim.job_id) == "CANCELLING":
             await self._finish_cancel(claim, already_stopped=True)
             return
         try:
-            await self.container.runtime.finish(claim.fence, keep_warm=True)
+            await asyncio.wait_for(
+                self.container.runtime.finish(claim.fence, keep_warm=True),
+                timeout=self._remaining(claim),
+            )
+        except TimeoutError:
+            await self._expire(claim, started=True)
+            return
         except Exception:
             await self._fault(
                 claim, RuntimeFault("CLEANUP_UNVERIFIED", "The worker could not be released")
             )
             return
-        if not jobs.mark_post_processing(claim.job_id, claim.fence):
-            if jobs.state_of(claim.job_id) == "CANCELLING":
+        if not await asyncio.to_thread(
+            jobs.mark_post_processing, claim.job_id, claim.fence
+        ):
+            if await asyncio.to_thread(jobs.state_of, claim.job_id) == "CANCELLING":
                 await self._finish_cancel(claim, already_stopped=True)
             return
+        if self._expired(claim):
+            await self._expire(claim, started=True)
+            return
         try:
-            collected = self.container.objects.collect(
-                result.artifacts, plan.staging, job_id=claim.job_id
+            # Collection and validation touch the filesystem; keep them off the
+            # event loop so other lanes and cancellation are not stalled.
+            collected = await asyncio.to_thread(
+                self.container.objects.collect,
+                result.artifacts,
+                plan.staging,
+                job_id=claim.job_id,
             )
         except StorageError as exc:
             await self._fault(claim, RuntimeFault(exc.code, exc.public_message))
             return
+        await self._after_placement(claim, collected)
+        if self._expired(claim):
+            self.container.objects.discard(collected)
+            await self._expire(claim, started=True)
+            return
         try:
             await self._before_commit(claim.job_id, claim.fence)
-            self.container.assets.publish_success(
+            # The deadline guards the success CAS: nothing may publish after
+            # cancellation or expiry wins.
+            if self._expired(claim):
+                self.container.objects.discard(collected)
+                await self._expire(claim, started=True)
+                return
+            await asyncio.to_thread(
+                self.container.assets.publish_success,
                 job_id=claim.job_id,
                 fence=claim.fence,
                 result=result,
@@ -273,30 +389,96 @@ class Dispatcher:
 
     def _emitter(self, job_id: str, fence: str):
         async def emit(progress: Progress) -> None:
-            self.container.jobs.record_progress(job_id, fence, progress)
+            await asyncio.to_thread(
+                self.container.jobs.record_progress, job_id, fence, progress
+            )
 
         return emit
 
     # -- failure and cancellation --------------------------------------
-    async def _abort(self, claim: Claim, code: str, message: str) -> None:
+    async def _expire(self, claim: Claim, *, started: bool) -> None:
+        """Stop a job whose claim deadline elapsed, then settle one terminal state."""
+        jobs = self.container.jobs
+        timeout_won = jobs.begin_timeout(claim.job_id, claim.fence)
         try:
             await self.container.runtime.cancel(claim.fence)
         except Exception:
             pass
-        await self._fault(claim, RuntimeFault(code, message))
+        try:
+            await asyncio.wait_for(
+                self.container.runtime.finish(claim.fence, keep_warm=False),
+                timeout=self.cancel_grace_seconds,
+            )
+        except Exception:
+            self._enter_quarantine()
+            jobs.fail(
+                claim.job_id,
+                claim.fence,
+                "CLEANUP_UNVERIFIED",
+                "The worker could not be stopped",
+                release_slot=False,
+                allow_cancelling=True,
+            )
+            self._quarantined_jobs.add(claim.job_id)
+            return
+        if timeout_won:
+            jobs.fail_timeout(claim.job_id, claim.fence)
+        else:
+            # A user cancel was already persisted; it wins over the deadline.
+            jobs.finish_cancelled(claim.job_id, claim.fence)
 
     async def _fault(self, claim: Claim, fault: RuntimeFault) -> None:
+        jobs = self.container.jobs
         code = fault.code if fault.code in KNOWN_FAULTS else "INTERNAL"
         if code == "CANCELLED":
+            jobs.begin_cancelling(claim.job_id, claim.fence)
             await self._finish_cancel(claim, already_stopped=True)
             return
         if code == "CLEANUP_UNVERIFIED":
             self._enter_quarantine()
+            try:
+                await self.container.runtime.finish(claim.fence, keep_warm=False)
+            except Exception:
+                pass
+            jobs.fail(
+                claim.job_id,
+                claim.fence,
+                code,
+                fault.public_message or "The job failed",
+                release_slot=False,
+                allow_cancelling=True,
+            )
+            self._quarantined_jobs.add(claim.job_id)
+            return
         try:
-            await self.container.runtime.finish(claim.fence, keep_warm=False)
+            await asyncio.wait_for(
+                self.container.runtime.finish(claim.fence, keep_warm=False),
+                timeout=self.cancel_grace_seconds,
+            )
         except Exception:
-            pass
-        self.container.jobs.fail(
+            self._enter_quarantine()
+            jobs.fail(
+                claim.job_id,
+                claim.fence,
+                "CLEANUP_UNVERIFIED",
+                "The worker could not be released",
+                release_slot=False,
+                allow_cancelling=True,
+            )
+            self._quarantined_jobs.add(claim.job_id)
+            return
+        if await asyncio.to_thread(jobs.state_of, claim.job_id) == "CANCELLING":
+            # A user cancel that was persisted before this fault wins; only
+            # CLEANUP_UNVERIFIED may override it.
+            jobs.finish_cancelled(claim.job_id, claim.fence)
+            return
+        logger.error(
+            "job failed job_id=%s code=%s elapsed=%.3f",
+            claim.job_id,
+            code,
+            max(0.0, self.container.clock.monotonic() - claim.claimed_monotonic),
+        )
+        jobs.fail(
             claim.job_id,
             claim.fence,
             code,
@@ -310,7 +492,10 @@ class Dispatcher:
             except Exception:
                 pass
         try:
-            await self.container.runtime.finish(claim.fence, keep_warm=False)
+            await asyncio.wait_for(
+                self.container.runtime.finish(claim.fence, keep_warm=False),
+                timeout=self.cancel_grace_seconds,
+            )
         except Exception:
             self._enter_quarantine()
             self.container.jobs.fail(
@@ -318,7 +503,10 @@ class Dispatcher:
                 claim.fence,
                 "CLEANUP_UNVERIFIED",
                 "The worker could not be stopped",
+                release_slot=False,
+                allow_cancelling=True,
             )
+            self._quarantined_jobs.add(claim.job_id)
             return
         self.container.jobs.finish_cancelled(claim.job_id, claim.fence)
 
@@ -340,18 +528,33 @@ class Dispatcher:
                     task.cancel()
                     self._enter_quarantine()
                     self.container.jobs.fail(
-                        job_id, fence, "CLEANUP_UNVERIFIED", "The worker did not stop"
+                        job_id,
+                        fence,
+                        "CLEANUP_UNVERIFIED",
+                        "The worker did not stop",
+                        release_slot=False,
+                        allow_cancelling=True,
                     )
+                    self._quarantined_jobs.add(job_id)
                     continue
                 except Exception:
                     pass
             try:
-                await self.container.runtime.finish(fence, keep_warm=False)
+                await asyncio.wait_for(
+                    self.container.runtime.finish(fence, keep_warm=False),
+                    timeout=self.cancel_grace_seconds,
+                )
             except Exception:
                 self._enter_quarantine()
                 self.container.jobs.fail(
-                    job_id, fence, "CLEANUP_UNVERIFIED", "The worker could not be stopped"
+                    job_id,
+                    fence,
+                    "CLEANUP_UNVERIFIED",
+                    "The worker could not be stopped",
+                    release_slot=False,
+                    allow_cancelling=True,
                 )
+                self._quarantined_jobs.add(job_id)
                 continue
             self.container.jobs.finish_cancelled(job_id, fence)
 

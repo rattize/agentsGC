@@ -20,7 +20,8 @@ from typing import Any
 from jsonschema import Draft202012Validator
 
 from studio.api.errors import ApiError
-from studio.contracts.runtime import Plan, Progress
+from studio.contracts.runtime import Plan, Progress, RuntimeFault
+from studio.core import resources
 from studio.core.clock import Clock, format_timestamp, parse_timestamp
 from studio.core.config import Principal, Settings
 from studio.core.db import Database
@@ -28,9 +29,7 @@ from studio.core.ratelimit import RateLimiter
 from studio.core.registry import ModelDefinition, ModelRegistry
 from studio.storage.objects import ObjectStore
 
-TRANSITIONS_PATH = (
-    Path(__file__).resolve().parents[2] / "contracts" / "interfaces" / "job-transitions.json"
-)
+TRANSITIONS_PATH = resources.contract_path("interfaces", "job-transitions.json")
 
 NON_TERMINAL = (
     "QUEUED",
@@ -155,6 +154,14 @@ class Claim:
     slot_id: str
     lane: str
     claimed_monotonic: float
+    timeout_seconds: int
+    deadline_monotonic: float
+
+    def remaining(self, monotonic: float) -> float:
+        return self.deadline_monotonic - monotonic
+
+    def expired(self, monotonic: float) -> bool:
+        return monotonic >= self.deadline_monotonic
 
 
 class _NoSlot(Exception):
@@ -211,6 +218,9 @@ class JobRepository:
         if backend is None or backend.get("enabled", True) is False:
             raise ApiError(503, "MODEL_UNAVAILABLE", "The requested model is unavailable")
 
+        snapshot = self._execution_snapshot(model)
+        snapshot_fingerprint = json_sha256(snapshot)
+
         request, request_sha = self._canonical_request(principal, payload, model)
         parameters = dict(request["parameters"])
         priority = str(request["priority"])
@@ -247,11 +257,12 @@ class JobRepository:
             connection.execute(
                 "INSERT INTO jobs("
                 " id, project_id, principal_id, accept_seq, model_id, model_version,"
-                " model_digest, model_json, backend_id, modality, mock, lane, state,"
+                " model_digest, model_json, execution_snapshot_json, snapshot_fingerprint,"
+                " backend_id, modality, mock, lane, state,"
                 " priority, priority_rank, revision, wait_reason, progress_json,"
                 " error_json, parameters_json, request_json, input_count, fence,"
                 " timeout_seconds, wait_deadline_at, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, 0,"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, 0,"
                 " NULL, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)",
                 (
                     job_id,
@@ -262,6 +273,8 @@ class JobRepository:
                     model.version,
                     model.digest(),
                     canonical_json(model.to_public()),
+                    canonical_json(snapshot),
+                    snapshot_fingerprint,
                     model.backend_id,
                     model.modality,
                     1 if model.mock else 0,
@@ -311,6 +324,71 @@ class JobRepository:
             "priority": priority,
         }
         return request, json_sha256(request)
+
+    # -- immutable execution snapshot -----------------------------------
+    def _runtime_identity(self) -> dict[str, Any]:
+        runtime = self._settings.runtime
+        return {
+            "mode": runtime.get("mode"),
+            "simulated": runtime.get("simulated"),
+            "device_uuid": runtime.get("device_uuid"),
+        }
+
+    def _execution_snapshot(self, model: ModelDefinition) -> dict[str, Any]:
+        """Everything that affects execution, stored as digests only.
+
+        Backend settings may contain credentials, so only their digest is
+        persisted.  An unrelated backend or model change leaves this document
+        untouched.
+        """
+        return {
+            "model_digest": model.digest(),
+            "backend_id": model.backend_id,
+            "backend_digest": json_sha256(
+                self._settings.backends.get(model.backend_id, {})
+            ),
+            "runtime_identity": self._runtime_identity(),
+        }
+
+    def _snapshot_error(self, row) -> str | None:
+        """Return a public error code when the queued snapshot cannot run."""
+        model = self._registry.get(str(row["model_id"]), str(row["model_version"]))
+        if model is None or not model.reusable():
+            return "MODEL_UNAVAILABLE"
+        backend = self._settings.backends.get(str(row["backend_id"]))
+        if backend is None or backend.get("enabled", True) is False:
+            return "MODEL_UNAVAILABLE"
+        stored = row["snapshot_fingerprint"]
+        if stored is None:
+            # A row accepted before the fingerprint migration adopts the
+            # current configuration at claim time (see _backfill_snapshot).
+            return None
+        if str(row["model_digest"]) != model.digest():
+            return "MODEL_UNAVAILABLE"
+        if stored != json_sha256(self._execution_snapshot(model)):
+            return "MODEL_UNAVAILABLE"
+        return None
+
+    def _backfill_snapshot(self, row) -> None:
+        """Persist a fingerprint for a legacy (pre-migration) queued row."""
+        if row["snapshot_fingerprint"] is not None:
+            return
+        model = self._registry.get(str(row["model_id"]), str(row["model_version"]))
+        if model is None:
+            return
+        snapshot = self._execution_snapshot(model)
+        with self._db.transaction() as connection:
+            connection.execute(
+                "UPDATE jobs SET execution_snapshot_json = ?, snapshot_fingerprint = ?,"
+                " model_digest = ?"
+                " WHERE id = ? AND snapshot_fingerprint IS NULL",
+                (
+                    canonical_json(snapshot),
+                    json_sha256(snapshot),
+                    model.digest(),
+                    row["id"],
+                ),
+            )
 
     def _idempotency_row(self, connection, principal_id: str, key: str):
         return connection.execute(
@@ -400,14 +478,19 @@ class JobRepository:
                 (row["id"],),
             )
         ]
-        artifact_ids = [
-            item["id"]
-            for item in connection.execute(
-                "SELECT id FROM assets WHERE job_id = ? AND role <> 'preview'"
-                " ORDER BY ordinal",
-                (row["id"],),
-            )
-        ]
+        artifact_ids: list[str] = []
+        if row["state"] == "SUCCEEDED":
+            # Assets become visible in the same transaction as the SUCCEEDED
+            # state.  Reading them for any other state would expose a
+            # half-published job when the row and the asset query race.
+            artifact_ids = [
+                item["id"]
+                for item in connection.execute(
+                    "SELECT id FROM assets WHERE job_id = ? AND role <> 'preview'"
+                    " ORDER BY ordinal",
+                    (row["id"],),
+                )
+            ]
         return {
             "id": row["id"],
             "project_id": row["project_id"],
@@ -547,14 +630,49 @@ class JobRepository:
             query += " AND fence = ?"
             values.append(fence)
         result = connection.execute(query, values)
+        if result.rowcount == 1 and new_state in TERMINAL:
+            self._clear_progress_marks(job_id)
         return result.rowcount == 1
+
+    def _clear_progress_marks(self, job_id: str) -> None:
+        for key in [key for key in self._progress_marks if key[0] == job_id]:
+            self._progress_marks.pop(key, None)
 
     def _release_slot(self, connection, job_id: str) -> None:
         connection.execute(
             "UPDATE slots SET job_id = NULL, fence = NULL WHERE job_id = ?", (job_id,)
         )
 
+    def release_slot(self, job_id: str) -> None:
+        """Release a slot after cleanup was verified outside the terminal CAS."""
+        with self._db.transaction() as connection:
+            self._release_slot(connection, job_id)
+
     # -- cancellation ---------------------------------------------------
+    def begin_cancelling(self, job_id: str, fence: str) -> bool:
+        """Persist cancel intent for a running fence (idempotent).
+
+        Returns ``True`` only when this call performed the transition, so the
+        caller can distinguish "cancellation already persisted" (for example a
+        user cancel that beat the deadline) from a timeout that won.
+        """
+        with self._db.transaction() as connection:
+            row = connection.execute(
+                "SELECT state FROM jobs WHERE id = ? AND fence = ?", (job_id, fence)
+            ).fetchone()
+            if row is None:
+                return False
+            state = str(row["state"])
+            if state == "CANCELLING" or state not in RUNNING_STATES:
+                return False
+            return self._transition(
+                connection, job_id, (state,), "CANCELLING", fence=fence
+            )
+
+    def begin_timeout(self, job_id: str, fence: str) -> bool:
+        """Persist timeout cancel intent unless a user cancel already won."""
+        return self.begin_cancelling(job_id, fence)
+
     def request_cancel(self, principal: Principal, job_id: str) -> dict[str, Any]:
         with self._db.transaction() as connection:
             row = self._visible(connection, principal, job_id)
@@ -589,7 +707,8 @@ class JobRepository:
         try:
             with self._db.transaction() as connection:
                 candidates = connection.execute(
-                    "SELECT id, priority, accept_seq FROM jobs WHERE lane = ? AND state = 'QUEUED'"
+                    "SELECT id, priority, accept_seq, timeout_seconds FROM jobs"
+                    " WHERE lane = ? AND state = 'QUEUED'"
                     " ORDER BY priority_rank, accept_seq",
                     (lane,),
                 ).fetchall()
@@ -633,12 +752,16 @@ class JobRepository:
                         "UPDATE lane_policy SET interactive_streak = ? WHERE lane = ?",
                         (streak, lane),
                     )
+                claimed = self._clock.monotonic()
+                timeout_seconds = int(selected["timeout_seconds"])
                 return Claim(
                     job_id=str(selected["id"]),
                     fence=fence,
                     slot_id=slot_id,
                     lane=lane,
-                    claimed_monotonic=self._clock.monotonic(),
+                    claimed_monotonic=claimed,
+                    timeout_seconds=timeout_seconds,
+                    deadline_monotonic=claimed + timeout_seconds,
                 )
         except _NoSlot:
             return None
@@ -669,6 +792,10 @@ class JobRepository:
             ).fetchone()
             if row is None:  # pragma: no cover - claimed rows exist
                 raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+            code = self._snapshot_error(row)
+            if code is not None:
+                raise RuntimeFault(code, "The requested model is unavailable")
+            self._backfill_snapshot(row)
             inputs: dict[str, Path] = {}
             for item in connection.execute(
                 "SELECT ji.asset_id, a.storage_key FROM job_inputs ji"
@@ -678,6 +805,9 @@ class JobRepository:
             ):
                 if self._objects is not None:
                     inputs[str(item["asset_id"])] = self._objects.object_path(item["storage_key"])
+        # Resources, schema and timeout come from the frozen model snapshot;
+        # current backend settings only contribute the routing/reuse key after
+        # the fingerprint check above.
         model_document = json.loads(row["model_json"])
         resources = model_document.get("resources") or {}
         peak = resources.get("peak_vram_mib")
@@ -691,6 +821,9 @@ class JobRepository:
             "peak_vram_mib": peak,
             "load_settings": load_settings,
         }
+        remaining = max(
+            1, math.ceil(claim.deadline_monotonic - self._clock.monotonic())
+        )
         staging = (
             self._objects.new_staging(claim.fence)
             if self._objects is not None
@@ -705,7 +838,7 @@ class JobRepository:
             reuse_key=json_sha256(reuse_payload),
             lane=row["lane"],
             peak_vram_mib=int(peak) if peak is not None else None,
-            timeout_seconds=int(row["timeout_seconds"]),
+            timeout_seconds=remaining,
             parameters=json.loads(row["parameters_json"]),
             inputs=inputs,
             staging=staging,
@@ -744,15 +877,44 @@ class JobRepository:
                 connection, job_id, ("RUNNING",), "POST_PROCESSING", fence=fence
             )
 
-    def fail(self, job_id: str, fence: str | None, code: str, message: str) -> bool:
+    def fail(
+        self,
+        job_id: str,
+        fence: str | None,
+        code: str,
+        message: str,
+        *,
+        release_slot: bool = True,
+        allow_cancelling: bool = False,
+    ) -> bool:
+        expected = NON_TERMINAL if allow_cancelling else tuple(
+            state for state in NON_TERMINAL if state != "CANCELLING"
+        )
         with self._db.transaction() as connection:
             changed = self._transition(
                 connection,
                 job_id,
-                NON_TERMINAL,
+                expected,
                 "FAILED",
                 fence=fence,
                 error={"code": code, "message": message},
+                clear_fence=True,
+            )
+            if changed and release_slot:
+                self._release_slot(connection, job_id)
+            return changed
+
+    def fail_timeout(self, job_id: str, fence: str | None) -> bool:
+        """Terminal TIMEOUT after a persisted timeout intent and verified stop."""
+        with self._db.transaction() as connection:
+            changed = self._transition(
+                connection,
+                job_id,
+                ("CANCELLING",),
+                "FAILED",
+                fence=fence,
+                error={"code": "TIMEOUT", "message": "The job timed out"},
+                progress={"stage": "timed_out", "percent": None},
                 clear_fence=True,
             )
             if changed:
@@ -815,11 +977,23 @@ class JobRepository:
             if row is None or row["fence"] != fence:
                 return False
             state = str(row["state"])
-            if state in TERMINAL:
+            if state in TERMINAL or state == "CANCELLING":
+                # Progress after cancel intent or a terminal state is ignored.
                 return False
             current = json.loads(row["progress_json"])
             changed_state = False
-            if progress.phase == "RUNNING" and state in ("PREPARING", "LOADING"):
+            if progress.phase == "LOADING":
+                if state == "PREPARING":
+                    if not self._transition(
+                        connection, job_id, ("PREPARING",), "LOADING", fence=fence
+                    ):
+                        return False
+                    state = "LOADING"
+                    changed_state = True
+                elif state != "LOADING":
+                    # A warm run (or a stale emit) never rewinds to LOADING.
+                    return False
+            elif progress.phase == "RUNNING" and state in ("PREPARING", "LOADING"):
                 if not self._transition(connection, job_id, (state,), "RUNNING", fence=fence):
                     return False
                 state = "RUNNING"
