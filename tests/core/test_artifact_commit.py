@@ -95,6 +95,25 @@ async def test_failure_inside_db_transaction(tmp_path, monkeypatch) -> None:
     _assert_clean(container, job, "INTERNAL")
 
 
+async def test_non_success_state_never_exposes_artifacts(tmp_path) -> None:
+    runtime = FakeRuntime()
+    container = build_container(
+        tmp_path, runtime=runtime, adapter=FakeAdapter(), clock=FakeClock()
+    )
+    job = _submit(container, "race-key-0001")
+    await _run(container)
+    assert container.jobs.public(job)["state"] == "SUCCEEDED"
+    # A reader that sees the pre-commit state must not see committed assets.
+    with container.db.transaction() as connection:
+        connection.execute(
+            "UPDATE jobs SET state = 'POST_PROCESSING' WHERE id = ?", (job,)
+        )
+    document = container.jobs.public(job)
+    assert document["state"] == "POST_PROCESSING"
+    assert document["artifact_ids"] == []
+    assert len(container.assets.artifacts_for_job(job)) == 2
+
+
 async def test_success_publishes_consistent_metadata(tmp_path) -> None:
     runtime = FakeRuntime()
     container = build_container(

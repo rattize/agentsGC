@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,6 +23,9 @@ from studio.api.fake import build_fake_router
 from studio.contracts.runtime import RuntimeFault
 from studio.core.config import Settings, load_settings
 from studio.core.container import Container
+from studio.core.storelock import StoreLocked
+
+logger = logging.getLogger("studio.app")
 
 
 def _web_dist() -> Path:
@@ -73,18 +77,35 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        # Startup order from docs/GPU_LIFECYCLE.md: acquire the host lock and
-        # verify/reclaim managed workers first, then reconcile staging and mark
-        # interrupted jobs, then release slots and start dispatching.
-        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        # Startup order from docs/GPU_LIFECYCLE.md: acquire the data-root
+        # lifetime lock before migrations, workers or recovery, then verify and
+        # reclaim managed workers, then reconcile staging and mark interrupted
+        # jobs, then release slots and start dispatching.
         try:
-            await container.runtime.start()
-        except RuntimeFault as fault:
-            container.mark_runtime_degraded(fault.code)
-        except Exception:
-            container.mark_runtime_degraded("INTERNAL")
-        container.start()
-        container.dispatcher.start()
+            container.acquire_store()
+        except StoreLocked:
+            # A second Core on the same data root must not touch the store.
+            # Log only a sanitised code: no host path, config or credentials.
+            logger.warning("startup refused code=STORE_LOCKED")
+            raise
+        try:
+            try:
+                await container.runtime.start()
+            except RuntimeFault as fault:
+                container.mark_runtime_degraded(fault.code)
+            except Exception:
+                container.mark_runtime_degraded("INTERNAL")
+            container.start()
+            container.dispatcher.start()
+        except BaseException:
+            # Failed startup releases the store lock and any runtime resources
+            # so an operator can retry immediately.
+            try:
+                await container.runtime.close()
+            except Exception:
+                pass
+            container.close()
+            raise
         try:
             yield
         finally:

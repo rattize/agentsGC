@@ -428,14 +428,24 @@ def load_settings(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Small operator helper: ``python -m studio.core.config digest TOKEN``."""
+    """Operator helper: read a token from stdin and print its digest.
+
+    ``printf '%s' "$TOKEN" | python -m studio.core.config digest``
+    """
     import sys
 
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) == 2 and args[0] == "digest":
-        print(token_digest(args[1]))
+    if args == ["digest"]:
+        token = sys.stdin.read().strip()
+        if not token:
+            print("digest requires a token on stdin", file=sys.stderr)
+            return 2
+        print(token_digest(token))
         return 0
-    print("usage: python -m studio.core.config digest <token>", file=sys.stderr)
+    print(
+        "usage: printf '%s' \"$TOKEN\" | python -m studio.core.config digest",
+        file=sys.stderr,
+    )
     return 2
 
 
