@@ -122,7 +122,11 @@ export function usePolling<T>(
     };
 
     document.addEventListener("visibilitychange", onVisibility);
-    void run();
+    // A hidden tab does not poll at all; the visibility handler starts the
+    // first request when the tab becomes visible.
+    if (!visibilityHidden()) {
+      void run();
+    }
 
     return () => {
       cancelled = true;

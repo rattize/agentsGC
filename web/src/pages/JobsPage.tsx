@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
-import type { Job, Progress } from "../api/types";
+import type { Job, JobState, Progress } from "../api/types";
 import { isActiveJob, isTerminalJob } from "../api/types";
 import { usePolling } from "../api/polling";
 import { useApp } from "../app/AppState";
@@ -9,20 +9,33 @@ import { EmptyState, ErrorBanner, LoadingBlock } from "../components/ErrorBanner
 import { JobStateBadge, MetaBadge } from "../components/StatusBadge";
 import { formatDateTime, waitReasonLabel } from "../lib/format";
 
-function JobProgress({ progress }: { progress: Progress }) {
-  if (progress.percent === null) {
+function JobProgress({
+  progress,
+  state,
+}: {
+  progress: Progress;
+  state: JobState;
+}) {
+  // LOADING has no measurable percentage even if an adapter reports one; it is
+  // always shown as an indeterminate bar (UI_SPEC: unknown progress).
+  const percent = progress.percent;
+  if (state === "LOADING" || percent === null) {
+    const valueText =
+      state === "LOADING"
+        ? "Loading; percentage unknown"
+        : "In progress; percentage unknown";
     return (
       <div
         className="progress progress--indeterminate"
         role="progressbar"
         aria-label={`${progress.stage} progress`}
-        aria-valuetext="In progress; percentage unknown"
+        aria-valuetext={valueText}
       >
         <div className="progress__bar" />
       </div>
     );
   }
-  const percent = Math.round(progress.percent);
+  const rounded = Math.round(percent);
   return (
     <div
       className="progress"
@@ -30,10 +43,10 @@ function JobProgress({ progress }: { progress: Progress }) {
       aria-label={`${progress.stage} progress`}
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-valuenow={percent}
-      aria-valuetext={`${percent}%`}
+      aria-valuenow={rounded}
+      aria-valuetext={`${rounded}%`}
     >
-      <div className="progress__bar" style={{ width: `${percent}%` }} />
+      <div className="progress__bar" style={{ width: `${rounded}%` }} />
     </div>
   );
 }
@@ -88,9 +101,16 @@ function JobCard({
 
       <p className="progress-label">
         {job.progress.stage}
-        {job.progress.percent === null ? " · percentage unknown" : ""}
+        {job.state === "LOADING" || job.progress.percent === null
+          ? " · percentage unknown"
+          : ""}
       </p>
-      <JobProgress progress={job.progress} />
+      <JobProgress progress={job.progress} state={job.state} />
+      {job.state === "LOADING" ? (
+        <p className="meta" role="status">
+          The model is loading into memory; no percentage is reported yet.
+        </p>
+      ) : null}
 
       {job.wait_reason !== null ? (
         <p className="notice notice--warning" role="status">

@@ -30,6 +30,7 @@ from conftest import (
     json_response,
     model_document,
     page,
+    png_of_size,
     preview_document,
 )
 
@@ -81,6 +82,60 @@ def test_submit_job_schema_requires_the_contract_fields() -> None:
     # Flat aliases remain accepted for older callers.
     assert {"model_id", "model_version"} <= set(properties)
     assert properties["priority"]["default"] == "normal"
+
+
+def test_submit_job_schema_expresses_the_model_reference_alternatives() -> None:
+    tool = next(item for item in TOOLS if item.name == "submit_job")
+    choice = tool.input_schema["oneOf"]
+    assert isinstance(choice, list) and len(choice) == 2
+    object_shape, alias_shape = choice
+    assert object_shape["required"] == ["model"]
+    assert object_shape["not"] == {
+        "anyOf": [{"required": ["model_id"]}, {"required": ["model_version"]}]
+    }
+    assert alias_shape["required"] == ["model_id", "model_version"]
+    assert alias_shape["not"] == {"required": ["model"]}
+    # The alternatives are published on the same object schema, which still
+    # rejects unknown properties.
+    assert tool.input_schema["additionalProperties"] is False
+    assert "oneOf" not in next(
+        item.input_schema for item in TOOLS if item.name != "submit_job"
+    )
+
+
+def test_submit_job_schema_matches_the_documented_decision() -> None:
+    """D23: exactly one model reference is required and they are exclusive."""
+
+    from jsonschema import Draft202012Validator
+
+    tool = next(item for item in TOOLS if item.name == "submit_job")
+    validator = Draft202012Validator(tool.input_schema)
+    base = {
+        "project_id": "demo",
+        "parameters": {"prompt": "a quiet test"},
+        "idempotency_key": "submit-key-0001",
+    }
+    valid = [
+        {**base, "model": {"id": "mock-image", "version": "1"}},
+        {**base, "model_id": "mock-image", "model_version": "1"},
+    ]
+    invalid = [
+        base,
+        {**base, "model": {"id": "mock-image", "version": "1"}, "model_id": "mock-image"},
+        {**base, "model": {"id": "mock-image", "version": "1"}, "model_version": "1"},
+        {**base, "model_id": "mock-image"},
+        {**base, "model_version": "1"},
+        {
+            **base,
+            "model": {"id": "mock-image", "version": "1"},
+            "model_id": "mock-image",
+            "model_version": "1",
+        },
+    ]
+    for arguments in valid:
+        assert validator.is_valid(arguments), arguments
+    for arguments in invalid:
+        assert not validator.is_valid(arguments), arguments
 
 
 def test_export_asset_accepts_no_destination() -> None:
@@ -201,6 +256,28 @@ async def test_submit_job_omits_optional_fields_when_absent(run_tool) -> None:
     result, _ = await run_tool(handler, "submit_job", MINIMAL_ARGS["submit_job"])
     assert result.is_error is False
     assert set(captured["body"]) == {"project_id", "model", "parameters"}
+
+
+@pytest.mark.asyncio
+async def test_submit_job_accepts_the_model_object_reference(run_tool) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return json_response(202, job_document())
+
+    result, _ = await run_tool(
+        handler,
+        "submit_job",
+        {
+            "project_id": "demo",
+            "model": {"id": "mock-image", "version": "1"},
+            "parameters": {"prompt": "a quiet test"},
+            "idempotency_key": "submit-key-0001",
+        },
+    )
+    assert result.is_error is False
+    assert captured["body"]["model"] == {"id": "mock-image", "version": "1"}
 
 
 @pytest.mark.asyncio
@@ -406,8 +483,123 @@ async def test_inspect_asset_skips_previews_above_the_size_cap(run_tool) -> None
 
 
 @pytest.mark.asyncio
+async def test_inspect_asset_attaches_a_png_at_the_exact_byte_cap(run_tool) -> None:
+    payload = inspection_document()
+    exact_cap = png_of_size(MAX_INLINE_IMAGE_BYTES)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/assets/{ASSET_ID}/inspection":
+            return json_response(200, payload)
+        if request.url.path == f"/v1/assets/{PREVIEW_ID}":
+            return json_response(
+                200,
+                asset_document(
+                    id=PREVIEW_ID, role="preview", bytes=len(exact_cap)
+                ),
+            )
+        if request.url.path == f"/v1/assets/{PREVIEW_ID}/content":
+            return httpx.Response(
+                200, content=exact_cap, headers={"Content-Type": "image/png"}
+            )
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    result, _ = await run_tool(
+        handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
+    )
+    # Success with attachment, not a sanitised INTERNAL failure.
+    assert result.is_error is False
+    assert len(image_blocks(result)) == 1
+    assert decoded_image(result) == exact_cap
+    assert "attached" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_inspect_asset_inlines_a_waveform_png_preview(run_tool) -> None:
+    """D23: the preview kind is irrelevant; PNG content/MIME decides."""
+
+    payload = inspection_document([preview_document(kind="waveform")])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/assets/{ASSET_ID}/inspection":
+            return json_response(200, payload)
+        if request.url.path == f"/v1/assets/{PREVIEW_ID}":
+            return json_response(
+                200,
+                asset_document(
+                    id=PREVIEW_ID,
+                    role="preview",
+                    media_type="image/png",
+                    bytes=len(PNG_BYTES),
+                ),
+            )
+        if request.url.path == f"/v1/assets/{PREVIEW_ID}/content":
+            return httpx.Response(
+                200, content=PNG_BYTES, headers={"Content-Type": "image/png"}
+            )
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    result, recorder = await run_tool(
+        handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
+    )
+    assert result.is_error is False
+    assert len(image_blocks(result)) == 1
+    assert decoded_image(result) == PNG_BYTES
+    assert len(recorder.requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_inspect_asset_inlines_a_generic_preview_by_content(run_tool) -> None:
+    """A preview without a concrete PNG MIME is confirmed from its bytes."""
+
+    payload = inspection_document()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/assets/{ASSET_ID}/inspection":
+            return json_response(200, payload)
+        if request.url.path == f"/v1/assets/{PREVIEW_ID}":
+            return json_response(
+                200,
+                asset_document(
+                    id=PREVIEW_ID,
+                    role="preview",
+                    media_type="application/octet-stream",
+                    bytes=len(PNG_BYTES),
+                ),
+            )
+        if request.url.path == f"/v1/assets/{PREVIEW_ID}/content":
+            return httpx.Response(
+                200, content=PNG_BYTES, headers={"Content-Type": "image/png"}
+            )
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    result, _ = await run_tool(
+        handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
+    )
+    assert result.is_error is False
+    assert decoded_image(result) == PNG_BYTES
+
+
+@pytest.mark.asyncio
+async def test_inspect_asset_without_inline_never_fetches_previews(run_tool) -> None:
+    payload = inspection_document()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/assets/{ASSET_ID}/inspection":
+            return json_response(200, payload)
+        raise AssertionError(f"previews must not be fetched: {request.url.path}")
+
+    result, recorder = await run_tool(
+        handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": False}
+    )
+    assert result.is_error is False
+    assert image_blocks(result) == []
+    assert len(recorder.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_inspect_asset_enforces_the_cap_on_the_actual_body(run_tool) -> None:
     payload = inspection_document()
+    oversized = png_of_size(MAX_INLINE_IMAGE_BYTES + 1)
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == f"/v1/assets/{ASSET_ID}/inspection":
@@ -419,15 +611,30 @@ async def test_inspect_asset_enforces_the_cap_on_the_actual_body(run_tool) -> No
             )
         if request.url.path == f"/v1/assets/{PREVIEW_ID}/content":
             return httpx.Response(
-                200,
-                content=PNG_MAGIC + b"\x00" * MAX_INLINE_IMAGE_BYTES,
-                headers={"Content-Type": "image/png"},
+                200, content=oversized, headers={"Content-Type": "image/png"}
             )
         raise AssertionError(f"unexpected path {request.url.path}")
 
     result, _ = await run_tool(
         handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
     )
+    # The tool still succeeds and reports that nothing was inlined.
+    assert result.is_error is False
+    assert image_blocks(result) == []
+    assert "512 KiB" in result.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_inspect_asset_reports_a_tool_error_distinctly(run_tool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/v1/assets/{ASSET_ID}/inspection"
+        return error_response(404, "NOT_FOUND")
+
+    result, _ = await run_tool(
+        handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
+    )
+    assert result.is_error is True
+    assert result.structured_content["code"] == "NOT_FOUND"
     assert image_blocks(result) == []
 
 
@@ -453,6 +660,7 @@ async def test_inspect_asset_does_not_inline_non_png_previews(run_tool) -> None:
     result, recorder = await run_tool(
         handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
     )
+    assert result.is_error is False
     assert image_blocks(result) == []
     assert len(recorder.requests) == 2
 
@@ -480,6 +688,7 @@ async def test_inspect_asset_never_dereferences_an_absolute_preview_url(run_tool
     result, recorder = await run_tool(
         handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
     )
+    assert result.is_error is False
     assert len(image_blocks(result)) == 1
     assert all(request.url.host == "127.0.0.1" for request in recorder.requests)
     assert all(str(request.url).startswith(BASE_URL) for request in recorder.requests)
@@ -505,6 +714,7 @@ async def test_inspect_asset_rejects_a_body_that_is_not_a_png(run_tool) -> None:
     result, _ = await run_tool(
         handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
     )
+    assert result.is_error is False
     assert image_blocks(result) == []
 
 
@@ -528,6 +738,7 @@ async def test_inspect_asset_rejects_a_mislabelled_content_type(run_tool) -> Non
     result, _ = await run_tool(
         handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
     )
+    assert result.is_error is False
     assert image_blocks(result) == []
 
 
@@ -564,7 +775,9 @@ async def test_inspect_asset_finds_a_png_after_a_non_png_preview(run_tool) -> No
     result, _ = await run_tool(
         handler, "inspect_asset", {"asset_id": ASSET_ID, "inline_image": True}
     )
+    assert result.is_error is False
     assert len(image_blocks(result)) == 1
+    assert decoded_image(result) == PNG_BYTES
 
 
 @pytest.mark.asyncio
@@ -707,6 +920,38 @@ async def test_submit_job_timeout_mentions_idempotency_reuse(run_tool, monkeypat
         ("submit_job", {**MINIMAL_ARGS["submit_job"], "idempotency_key": "short"}),
         ("submit_job", {**MINIMAL_ARGS["submit_job"], "parameters": []}),
         ("submit_job", {**MINIMAL_ARGS["submit_job"], "input_asset_ids": [ASSET_ID, ASSET_ID]}),
+        (
+            "submit_job",
+            {
+                key: value
+                for key, value in MINIMAL_ARGS["submit_job"].items()
+                if key not in {"model_id", "model_version"}
+            },
+        ),
+        (
+            "submit_job",
+            {
+                **MINIMAL_ARGS["submit_job"],
+                "model": {"id": "mock-image", "version": "1"},
+            },
+        ),
+        (
+            "submit_job",
+            {
+                key: value
+                for key, value in MINIMAL_ARGS["submit_job"].items()
+                if key != "model_version"
+            },
+        ),
+        (
+            "submit_job",
+            {
+                key: value
+                for key, value in MINIMAL_ARGS["submit_job"].items()
+                if key != "model_id"
+            },
+        ),
+        ("submit_job", {**MINIMAL_ARGS["submit_job"], "model": "mock-image"}),
         ("inspect_asset", {"asset_id": ASSET_ID, "inline_image": "yes"}),
     ],
 )
@@ -716,6 +961,34 @@ async def test_invalid_arguments_fail_locally(run_tool, name: str, arguments: di
     assert result.structured_content["code"] == "INVALID_INPUT"
     assert result.structured_content["request_id"] == "local"
     assert result.structured_content["details"]["errors"]
+    assert recorder.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {
+            key: value
+            for key, value in MINIMAL_ARGS["submit_job"].items()
+            if key not in {"model_id", "model_version"}
+        },
+        {
+            **MINIMAL_ARGS["submit_job"],
+            "model": {"id": "mock-image", "version": "1"},
+        },
+    ],
+    ids=["missing-model-reference", "both-model-shapes"],
+)
+async def test_submit_job_model_reference_errors_are_explicit(
+    run_tool, arguments: dict[str, Any]
+) -> None:
+    result, recorder = await run_tool(_explode, "submit_job", arguments)
+    assert result.is_error is True
+    assert result.structured_content["code"] == "INVALID_INPUT"
+    errors = result.structured_content["details"]["errors"]
+    assert errors[0]["path"] == "model"
+    assert "model_id" in errors[0]["reason"]
     assert recorder.requests == []
 
 

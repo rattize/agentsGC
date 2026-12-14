@@ -143,4 +143,93 @@ describe("JobsPage", () => {
       screen.getAllByRole("button", { name: /cancel job/i }),
     ).toHaveLength(1);
   });
+
+  it("shows LOADING as a distinct state with indeterminate progress", async () => {
+    server.use(
+      http.get("/v1/jobs", () =>
+        HttpResponse.json(
+          jobPage([
+            job({
+              state: "LOADING",
+              // Even a reported percentage is not shown while loading.
+              progress: { stage: "loading", percent: 40 },
+            }),
+          ]),
+        ),
+      ),
+    );
+
+    renderWithProviders(<JobsPage />, { route: "/jobs" });
+
+    expect(await screen.findByText("LOADING")).toBeInTheDocument();
+    const progress = screen.getByRole("progressbar");
+    expect(progress).toHaveClass("progress--indeterminate");
+    expect(progress).not.toHaveAttribute("aria-valuenow");
+    expect(progress).toHaveAttribute(
+      "aria-valuetext",
+      "Loading; percentage unknown",
+    );
+    expect(
+      screen.getByText(/model is loading into memory/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /cancel job/i }),
+    ).toBeEnabled();
+  });
+
+  it.each<JobState>([
+    "PREPARING",
+    "LOADING",
+    "RUNNING",
+    "POST_PROCESSING",
+    "CANCELLING",
+  ])("offers cancel while the job is %s", async (state) => {
+    server.use(
+      http.get("/v1/jobs", () =>
+        HttpResponse.json(
+          jobPage([
+            job({
+              state,
+              progress: { stage: "working", percent: null },
+            }),
+          ]),
+        ),
+      ),
+    );
+
+    renderWithProviders(<JobsPage />, { route: "/jobs" });
+
+    expect(await screen.findByText(state)).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /cancel job/i }),
+    ).toBeEnabled();
+  });
+
+  it.each<JobState>([
+    "SUCCEEDED",
+    "FAILED",
+    "CANCELLED",
+    "INTERRUPTED",
+  ])("does not offer cancel for the terminal state %s", async (state) => {
+    server.use(
+      http.get("/v1/jobs", () =>
+        HttpResponse.json(
+          jobPage([
+            job({
+              state,
+              progress: { stage: "done", percent: 100 },
+            }),
+          ]),
+        ),
+      ),
+    );
+
+    renderWithProviders(<JobsPage />, { route: "/jobs" });
+
+    expect(await screen.findByText(state)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /cancel job/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/job is finished/i)).toBeInTheDocument();
+  });
 });

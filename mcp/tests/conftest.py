@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from creation_mcp.client import ClientConfig, CreationClient
-from creation_mcp.tools import ToolRunner
+from creation_mcp.tools import PNG_MAGIC, ToolRunner
 
 TOKEN = "test-token-0123456789abcdef-0001"
 BASE_URL = "http://127.0.0.1:8767"
@@ -24,7 +24,15 @@ JOB_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 ASSET_ID = "11111111-1111-4111-8111-111111111111"
 PREVIEW_ID = "22222222-2222-4222-8222-222222222222"
 SHA256 = "a" * 64
-PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+PNG_BYTES = PNG_MAGIC + b"\x00" * 32
+
+
+def png_of_size(size: int) -> bytes:
+    """Build a body with the real PNG signature and an exact byte length."""
+
+    if size < len(PNG_MAGIC):
+        raise ValueError("a PNG fixture must include the signature")
+    return PNG_MAGIC + b"\x00" * (size - len(PNG_MAGIC))
 
 
 def job_document(state: str = "QUEUED", **overrides: Any) -> dict[str, Any]:
