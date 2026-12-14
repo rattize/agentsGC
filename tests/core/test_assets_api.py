@@ -285,7 +285,7 @@ def test_upload_limit_and_disk_full(tmp_path, monkeypatch) -> None:
         assert response.json()["code"] == "DISK_FULL"
         with container.db.connect() as connection:
             assert connection.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 0
-        assert list(container.objects.objects_dir.rglob("*")) == []
+        assert [p for p in container.objects.objects_dir.rglob("*") if p.is_file()] == []
 
 
 def test_asset_list_keyset_pagination(tmp_path) -> None:

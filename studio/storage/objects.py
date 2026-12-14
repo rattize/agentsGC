@@ -3,33 +3,53 @@
 Layout under the data directory::
 
     objects/<key[:2]>/<key>   published content, one file per asset
+    objects/.pending/<key>    deletion markers retried after a restart
+    objects/incoming/         bounded upload staging (never public)
     staging/<fence>/          per-job scratch directory owned by the runtime
     quarantine/<name>         unregistered objects found during recovery
 
-Every published file is copied through a Core-owned temporary file, hashed while
-copying, fsynced and atomically renamed.  Runtime output is never trusted:
-symlinks, hardlinks, absolute paths and ``..`` escapes are rejected before a
-single byte reaches the store.
+Every published file is copied through a Core-owned temporary file, validated
+from that private copy, hashed while copying, fsynced and atomically renamed.
+Runtime output is never trusted: symlinks, hardlinks, absolute paths and ``..``
+escapes are rejected before a single byte reaches the store.  Collection walks
+the staging tree with directory file descriptors so a path swap cannot redirect
+the copy to another file.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import re
 import shutil
 import stat
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Mapping, Sequence
 
 from studio.contracts.runtime import ArtifactCandidate
+from studio.core import media
 from studio.core.config import LimitsSettings
 
 CHUNK_BYTES = 1024 * 1024
 TEMP_PREFIX = ".tmp-"
 FENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+KEY_PATTERN = re.compile(r"^[0-9a-f-]{36}$")
+PENDING_DIR = ".pending"
+INCOMING_DIR = "incoming"
+
+#: Quarantine is bounded so a stream of corrupt or orphaned files cannot fill
+#: the store.  Oldest entries are reclaimed first.
+QUARANTINE_MAX_BYTES = 1024 * 1024 * 1024
+QUARANTINE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
+
+#: Uploads stream to disk through this many concurrent slots.  The limit is a
+#: memory/IO budget, not a per-principal quota.
+UPLOAD_CONCURRENCY = 4
 
 STORAGE_CODES = frozenset(
     {"ARTIFACT_INVALID", "DISK_FULL", "CLEANUP_UNVERIFIED", "INTERNAL"}
@@ -95,17 +115,39 @@ def _fsync_dir(path: Path) -> None:
         os.close(descriptor)
 
 
+def _write_all(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
 class ObjectStore:
     def __init__(
         self,
         root: Path,
         limits: LimitsSettings,
+        *,
+        upload_concurrency: int = UPLOAD_CONCURRENCY,
+        quarantine_max_bytes: int = QUARANTINE_MAX_BYTES,
+        quarantine_max_age_seconds: int = QUARANTINE_MAX_AGE_SECONDS,
     ) -> None:
         self.root = Path(root)
         self.limits = limits
         self.objects_dir = self.root / "objects"
         self.staging_dir = self.root / "staging"
         self.quarantine_dir = self.root / "quarantine"
+        self.pending_dir = self.objects_dir / PENDING_DIR
+        self.incoming_dir = self.objects_dir / INCOMING_DIR
+        self.upload_concurrency = max(1, int(upload_concurrency))
+        self.quarantine_max_bytes = max(0, int(quarantine_max_bytes))
+        self.quarantine_max_age_seconds = max(0, int(quarantine_max_age_seconds))
+        self._upload_semaphore: asyncio.Semaphore | None = None
+        self._readers: dict[str, int] = {}
+        self._pending: set[str] = set()
+        self._lock = threading.Lock()
 
     # -- layout ---------------------------------------------------------
     def ensure_layout(self) -> None:
@@ -114,11 +156,13 @@ class ObjectStore:
             self.objects_dir,
             self.staging_dir,
             self.quarantine_dir,
+            self.pending_dir,
+            self.incoming_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def object_path(self, key: str) -> Path:
-        if not re.fullmatch(r"[0-9a-f-]{36}", key):
+        if not KEY_PATTERN.fullmatch(key):
             raise StorageError("INTERNAL", "The object key is not valid")
         return self.objects_dir / key[:2] / key
 
@@ -133,17 +177,54 @@ class ObjectStore:
     def staging_path(self, fence: str) -> Path:
         return self.staging_dir / fence
 
+    # -- bounded upload intake -----------------------------------------
+    def upload_semaphore(self) -> asyncio.Semaphore:
+        if self._upload_semaphore is None:
+            self._upload_semaphore = asyncio.Semaphore(self.upload_concurrency)
+        return self._upload_semaphore
+
+    def new_upload_temp(self) -> tuple[Path, int]:
+        self.incoming_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = self.incoming_dir / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+        descriptor = os.open(
+            path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        try:
+            os.fchmod(descriptor, 0o600)
+        except OSError:
+            os.close(descriptor)
+            _unlink(path)
+            raise
+        return path, descriptor
+
+    def discard_upload(self, path: Path) -> None:
+        _unlink(path)
+
+    def cleanup_incoming(self) -> int:
+        if not self.incoming_dir.exists():
+            return 0
+        removed = 0
+        for entry in self.incoming_dir.iterdir():
+            if entry.is_file() and not entry.is_symlink():
+                _unlink(entry)
+                removed += 1
+        return removed
+
     # -- capacity -------------------------------------------------------
     def usage(self) -> int:
         total = 0
-        if not self.objects_dir.exists():
-            return 0
-        for directory, _, files in os.walk(self.objects_dir):
-            for name in files:
-                try:
-                    total += os.lstat(os.path.join(directory, name)).st_size
-                except OSError:
-                    continue
+        for base in (self.objects_dir, self.quarantine_dir):
+            if not base.exists():
+                continue
+            for directory, dirnames, files in os.walk(base):
+                dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+                for name in files:
+                    try:
+                        total += os.lstat(os.path.join(directory, name)).st_size
+                    except OSError:
+                        continue
         return total
 
     def _check_capacity(self, additional: int) -> None:
@@ -171,97 +252,191 @@ class ObjectStore:
                 removed += 1
         return removed
 
-    # -- validation -----------------------------------------------------
+    # -- stable staging access -----------------------------------------
     @staticmethod
-    def _validate_relative(staging: Path, relative: str) -> tuple[Path, os.stat_result]:
+    def _parts(relative: str) -> tuple[str, ...]:
         if not relative or "\x00" in relative or "\\" in relative:
             raise StorageError("ARTIFACT_INVALID", "An artifact path is not valid")
         pure = PurePosixPath(relative)
-        if pure.is_absolute() or any(part in ("..", "") for part in pure.parts):
+        if pure.is_absolute() or any(part in ("..", "", ".") for part in pure.parts):
             raise StorageError("ARTIFACT_INVALID", "An artifact path is not valid")
-        candidate = staging / relative
+        return tuple(pure.parts)
+
+    @classmethod
+    def _open_stable(cls, staging: Path, relative: str) -> tuple[int, os.stat_result]:
+        """Open ``relative`` below ``staging`` through directory descriptors."""
+        parts = cls._parts(relative)
+        flags_dir = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        flags_file = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
-            info = os.lstat(candidate)
+            current = os.open(staging, flags_dir)
         except OSError:
+            raise StorageError("ARTIFACT_INVALID", "The staging area is unavailable") from None
+        try:
+            for part in parts[:-1]:
+                try:
+                    following = os.open(part, flags_dir, dir_fd=current)
+                except OSError:
+                    raise StorageError(
+                        "ARTIFACT_INVALID", "An artifact path is not valid"
+                    ) from None
+                os.close(current)
+                current = following
+            try:
+                descriptor = os.open(parts[-1], flags_file, dir_fd=current)
+            except OSError:
+                raise StorageError("ARTIFACT_INVALID", "An artifact is missing") from None
+        except BaseException:
+            os.close(current)
+            raise
+        try:
+            info = os.fstat(descriptor)
+        except OSError:
+            os.close(descriptor)
             raise StorageError("ARTIFACT_INVALID", "An artifact is missing") from None
         if not stat.S_ISREG(info.st_mode):
+            os.close(descriptor)
             raise StorageError("ARTIFACT_INVALID", "An artifact is not a regular file")
         if info.st_nlink != 1:
+            os.close(descriptor)
             raise StorageError("ARTIFACT_INVALID", "A linked artifact was rejected")
+        if info.st_uid != os.geteuid():
+            os.close(descriptor)
+            raise StorageError("ARTIFACT_INVALID", "An artifact has an unexpected owner")
+        if info.st_mode & 0o002:
+            os.close(descriptor)
+            raise StorageError("ARTIFACT_INVALID", "An artifact has unsafe permissions")
         if info.st_size <= 0:
+            os.close(descriptor)
             raise StorageError("ARTIFACT_INVALID", "An artifact is empty")
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError:
-            raise StorageError("ARTIFACT_INVALID", "An artifact is missing") from None
-        staging_root = staging.resolve()
-        if resolved != staging_root and staging_root not in resolved.parents:
-            raise StorageError("ARTIFACT_INVALID", "An artifact escapes the staging area")
-        return candidate, info
+        return descriptor, info
 
     # -- placement ------------------------------------------------------
-    def _place_file(self, source: Path, expected_bytes: int) -> StoredObject:
+    def _copy_fd_to_temp(
+        self, source_fd: int, expected_bytes: int
+    ) -> tuple[str, Path, Path, int, str]:
         key = str(uuid.uuid4())
         target = self.object_path(key)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temp = target.parent / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
         digest = hashlib.sha256()
         written = 0
+        descriptor = os.open(
+            temp,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
         try:
-            descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(descriptor, "rb") as reader, open(temp, "xb") as writer:
-                while chunk := reader.read(CHUNK_BYTES):
-                    written += len(chunk)
-                    if written > expected_bytes:
-                        raise StorageError(
-                            "ARTIFACT_INVALID", "An artifact changed while being copied"
-                        )
-                    digest.update(chunk)
-                    writer.write(chunk)
-                writer.flush()
-                os.fsync(writer.fileno())
-            if written != expected_bytes:
-                raise StorageError("ARTIFACT_INVALID", "An artifact changed while being copied")
-            os.replace(temp, target)
-            _fsync_dir(target.parent)
+            os.lseek(source_fd, 0, os.SEEK_SET)
+            while True:
+                chunk = os.read(source_fd, CHUNK_BYTES)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > expected_bytes:
+                    raise StorageError("ARTIFACT_INVALID", "An artifact changed while being copied")
+                digest.update(chunk)
+                _write_all(descriptor, chunk)
+            os.fsync(descriptor)
         except StorageError:
+            os.close(descriptor)
             _unlink(temp)
             _rmdir_if_empty(target.parent)
             raise
         except OSError as exc:
+            os.close(descriptor)
             _unlink(temp)
             _rmdir_if_empty(target.parent)
-            if exc.errno in (28, 122):  # ENOSPC / EDQUOT
+            if exc.errno in (28, 122):
                 raise StorageError("DISK_FULL", "The data filesystem is full") from None
             raise StorageError("ARTIFACT_INVALID", "An artifact could not be stored") from None
-        return StoredObject(key=key, path=target, bytes=written, sha256=digest.hexdigest())
+        else:
+            os.close(descriptor)
+        if written != expected_bytes:
+            _unlink(temp)
+            _rmdir_if_empty(target.parent)
+            raise StorageError("ARTIFACT_INVALID", "An artifact changed while being copied")
+        return key, target, temp, written, digest.hexdigest()
+
+    def _finalise_temp(self, temp: Path, target: Path) -> None:
+        try:
+            os.replace(temp, target)
+            _fsync_dir(target.parent)
+        except OSError as exc:
+            _unlink(temp)
+            # A successful rename followed by a failed directory fsync leaves an
+            # unregistered target.  Remove it so recovery never has to guess.
+            _unlink(target)
+            _rmdir_if_empty(target.parent)
+            if exc.errno in (28, 122):
+                raise StorageError("DISK_FULL", "The data filesystem is full") from None
+            raise StorageError("ARTIFACT_INVALID", "An artifact could not be stored") from None
+
+    def _place_fd(self, source_fd: int, expected_bytes: int) -> StoredObject:
+        key, target, temp, written, sha256 = self._copy_fd_to_temp(source_fd, expected_bytes)
+        try:
+            self._finalise_temp(temp, target)
+        except BaseException:
+            _unlink(temp)
+            raise
+        return StoredObject(key=key, path=target, bytes=written, sha256=sha256)
+
+    def _place_file(self, source: Path, expected_bytes: int) -> StoredObject:
+        descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            return self._place_fd(descriptor, expected_bytes)
+        finally:
+            os.close(descriptor)
 
     def put_bytes(self, data: bytes) -> StoredObject:
         """Store already-validated bytes (used by asset import)."""
         if not data:
             raise StorageError("ARTIFACT_INVALID", "The uploaded file is empty")
         self._check_capacity(len(data))
-        temp_dir = self.objects_dir / "incoming"
-        temp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temp = temp_dir / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
-        digest = hashlib.sha256(data)
         key = str(uuid.uuid4())
         target = self.object_path(key)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temp = target.parent / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+        digest = hashlib.sha256(data).hexdigest()
+        descriptor = os.open(
+            temp,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
         try:
-            with open(temp, "xb") as writer:
-                writer.write(data)
-                writer.flush()
-                os.fsync(writer.fileno())
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.replace(temp, target)
-            _fsync_dir(target.parent)
+            _write_all(descriptor, data)
+            os.fsync(descriptor)
         except OSError as exc:
+            os.close(descriptor)
             _unlink(temp)
             _rmdir_if_empty(target.parent)
             if exc.errno in (28, 122):
                 raise StorageError("DISK_FULL", "The data filesystem is full") from None
             raise StorageError("INTERNAL", "The file could not be stored") from None
-        return StoredObject(key=key, path=target, bytes=len(data), sha256=digest.hexdigest())
+        else:
+            os.close(descriptor)
+        try:
+            self._finalise_temp(temp, target)
+        except BaseException:
+            _unlink(temp)
+            raise
+        return StoredObject(key=key, path=target, bytes=len(data), sha256=digest)
+
+    def put_file(self, source: Path) -> StoredObject:
+        """Copy a Core-owned upload file into the object store."""
+        try:
+            info = os.stat(source)
+        except OSError:
+            raise StorageError("ARTIFACT_INVALID", "The uploaded file is missing") from None
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            raise StorageError("ARTIFACT_INVALID", "The uploaded file is empty")
+        self._check_capacity(int(info.st_size))
+        return self._place_file(source, int(info.st_size))
 
     def collect(
         self,
@@ -275,41 +450,87 @@ class ObjectStore:
         if len(candidates) > self.limits.max_artifacts:
             raise StorageError("ARTIFACT_INVALID", "Too many artifacts were produced")
         seen: set[str] = set()
-        validated: list[tuple[ArtifactCandidate, Path, int]] = []
+        opened: list[tuple[ArtifactCandidate, int, int]] = []
         total = 0
-        for candidate in candidates:
-            relative = str(candidate.relative_path)
-            if relative in seen:
-                raise StorageError("ARTIFACT_INVALID", "An artifact path was reused")
-            seen.add(relative)
-            path, info = self._validate_relative(staging, relative)
-            total += int(info.st_size)
-            if total > self.limits.max_job_bytes:
-                raise StorageError("ARTIFACT_INVALID", "The job output is too large")
-            validated.append((candidate, path, int(info.st_size)))
-        self._check_capacity(total)
-        collected: list[CollectedArtifact] = []
         try:
-            for candidate, path, size in validated:
-                stored = self._place_file(path, size)
-                collected.append(
-                    CollectedArtifact(
-                        key=stored.key,
-                        relative_path=str(candidate.relative_path),
-                        path=stored.path,
-                        bytes=stored.bytes,
-                        sha256=stored.sha256,
-                        format=str(candidate.format),
-                        media_type=str(candidate.media_type),
-                        role=str(candidate.role),
-                        preview_kind=candidate.preview_kind,
-                        parents=tuple(str(parent) for parent in candidate.parent_paths),
-                        metadata=dict(candidate.metadata),
+            for candidate in candidates:
+                relative = str(candidate.relative_path)
+                if relative in seen:
+                    raise StorageError("ARTIFACT_INVALID", "An artifact path was reused")
+                seen.add(relative)
+                descriptor, info = self._open_stable(staging, relative)
+                opened.append((candidate, descriptor, int(info.st_size)))
+                total += int(info.st_size)
+                if total > self.limits.max_job_bytes:
+                    raise StorageError("ARTIFACT_INVALID", "The job output is too large")
+            self._check_capacity(total)
+            collected: list[CollectedArtifact] = []
+            try:
+                for candidate, descriptor, size in opened:
+                    key, target, temp, written, sha256 = self._copy_fd_to_temp(descriptor, size)
+                    try:
+                        after = os.fstat(descriptor)
+                        if after.st_size != size or after.st_nlink != 1:
+                            raise StorageError(
+                                "ARTIFACT_INVALID", "An artifact changed while being copied"
+                            )
+                        try:
+                            format_name, media_type = media.detect_path(temp)
+                        except media.UnsupportedMedia:
+                            raise StorageError(
+                                "ARTIFACT_INVALID", "The artifact format is not supported"
+                            ) from None
+                        if str(candidate.format) != format_name:
+                            raise StorageError(
+                                "ARTIFACT_INVALID", "The artifact format does not match its bytes"
+                            )
+                        if str(candidate.media_type) != media_type:
+                            raise StorageError(
+                                "ARTIFACT_INVALID", "The artifact media type does not match its bytes"
+                            )
+                        try:
+                            metadata = media.inspect_path(format_name, temp, written)
+                        except (media.InvalidMedia, media.UnsupportedMedia):
+                            raise StorageError(
+                                "ARTIFACT_INVALID", "The artifact bytes are not valid"
+                            ) from None
+                        # Core-owned inspection values come only from the
+                        # validated copy.  Adapter keys that collide are
+                        # rejected (dropped), never merged over the derived
+                        # values; non-colliding extras are retained.
+                        for key_name, value in candidate.metadata.items():
+                            if str(key_name) not in media.CORE_METADATA_KEYS:
+                                metadata[str(key_name)] = value
+                        self._finalise_temp(temp, target)
+                    except BaseException:
+                        _unlink(temp)
+                        _unlink(target)
+                        _rmdir_if_empty(target.parent)
+                        raise
+                    collected.append(
+                        CollectedArtifact(
+                            key=key,
+                            relative_path=str(candidate.relative_path),
+                            path=target,
+                            bytes=written,
+                            sha256=sha256,
+                            format=format_name,
+                            media_type=media_type,
+                            role=str(candidate.role),
+                            preview_kind=candidate.preview_kind,
+                            parents=tuple(str(parent) for parent in candidate.parent_paths),
+                            metadata=metadata,
+                        )
                     )
-                )
-        except BaseException:
-            self.discard(collected)
-            raise
+            except BaseException:
+                self.discard(collected)
+                raise
+        finally:
+            for _, descriptor, _ in opened:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
         return collected
 
     def discard(self, collected: Sequence[CollectedArtifact | StoredObject]) -> None:
@@ -323,35 +544,251 @@ class ObjectStore:
             except OSError:
                 continue
 
+    # -- private worker inputs -----------------------------------------
+    def private_inputs(self, fence: str, inputs: Mapping[str, Path]) -> dict[str, Path]:
+        """Copy originals into a private, read-only per-job input directory."""
+        base = self.staging_path(fence) / "inputs"
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+        copies: dict[str, Path] = {}
+        for asset_id, source in inputs.items():
+            if not KEY_PATTERN.fullmatch(str(asset_id)):
+                raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
+            descriptor = os.open(
+                source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            )
+            try:
+                info = os.fstat(descriptor)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
+                target = base / str(asset_id)
+                temp = base / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+                writer = os.open(
+                    temp,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                    0o400,
+                )
+                try:
+                    os.lseek(descriptor, 0, os.SEEK_SET)
+                    while chunk := os.read(descriptor, CHUNK_BYTES):
+                        _write_all(writer, chunk)
+                    os.fsync(writer)
+                except BaseException:
+                    _unlink(temp)
+                    raise
+                finally:
+                    os.close(writer)
+                try:
+                    os.replace(temp, target)
+                except BaseException:
+                    _unlink(temp)
+                    raise
+                copies[str(asset_id)] = target
+            finally:
+                os.close(descriptor)
+        _fsync_dir(base)
+        return copies
+
+    def cleanup_inputs(self, fence: str) -> None:
+        if not FENCE_PATTERN.match(fence):
+            return
+        shutil.rmtree(self.staging_path(fence) / "inputs", ignore_errors=True)
+
+    # -- delivery and reclamation --------------------------------------
+    def open_object(
+        self,
+        key: str,
+        *,
+        expected_bytes: int | None = None,
+        expected_sha256: str | None = None,
+        format_name: str | None = None,
+    ) -> int:
+        """Open, validate and pin an object, returning a tracked descriptor."""
+        path = self.object_path(key)
+        try:
+            descriptor = os.open(
+                path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            )
+        except FileNotFoundError:
+            raise StorageError("ARTIFACT_MISSING", "The object is missing") from None
+        except OSError:
+            raise StorageError("ARTIFACT_INVALID", "The object is unavailable") from None
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StorageError("ARTIFACT_INVALID", "The object is not valid")
+            if expected_bytes is not None and int(info.st_size) != int(expected_bytes):
+                raise StorageError("ARTIFACT_INVALID", "The object length does not match")
+            digest = hashlib.sha256()
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            while chunk := os.read(descriptor, CHUNK_BYTES):
+                digest.update(chunk)
+            if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
+                raise StorageError("ARTIFACT_INVALID", "The object content does not match")
+            if format_name is not None:
+                duplicate = os.dup(descriptor)
+                try:
+                    with os.fdopen(duplicate, "rb") as handle:
+                        media.inspect_stream(format_name, handle, int(info.st_size))
+                except (media.InvalidMedia, media.UnsupportedMedia):
+                    raise StorageError("ARTIFACT_INVALID", "The object bytes are not valid") from None
+            os.lseek(descriptor, 0, os.SEEK_SET)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with self._lock:
+            self._readers[key] = self._readers.get(key, 0) + 1
+        return descriptor
+
+    def release_object(self, key: str, descriptor: int) -> None:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        with self._lock:
+            remaining = self._readers.get(key, 0) - 1
+            if remaining > 0:
+                self._readers[key] = remaining
+                return
+            self._readers.pop(key, None)
+            pending = key in self._pending
+        if pending:
+            self._reclaim_now(key)
+
+    def reclaim(self, key: str) -> None:
+        """Record a tombstoned object and unlink it when no reader is active."""
+        try:
+            self.object_path(key)
+        except StorageError:
+            return
+        try:
+            self.pending_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            pass
+        marker = self.pending_dir / key
+        try:
+            descriptor = os.open(
+                marker,
+                os.O_CREAT | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            os.close(descriptor)
+        except OSError:
+            pass
+        with self._lock:
+            active = self._readers.get(key, 0) > 0
+            if active:
+                self._pending.add(key)
+                return
+        self._reclaim_now(key)
+
+    def _reclaim_now(self, key: str) -> None:
+        path = self.object_path(key)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            with self._lock:
+                self._pending.add(key)
+            return
+        _unlink(self.pending_dir / key)
+        with self._lock:
+            self._pending.discard(key)
+        _rmdir_if_empty(path.parent)
+
     # -- recovery -------------------------------------------------------
     def recover_orphans(self, known_keys: Iterable[str]) -> dict[str, int]:
         known = set(known_keys)
         self.quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        scanned = kept = quarantined = 0
-        if not self.objects_dir.exists():
-            return {"scanned": 0, "kept": 0, "quarantined": 0}
-        for directory, _, files in os.walk(self.objects_dir):
-            for name in files:
-                scanned += 1
-                if not name.startswith(TEMP_PREFIX) and name in known:
-                    kept += 1
+        self.pending_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        summary = {
+            "scanned": 0,
+            "kept": 0,
+            "quarantined": 0,
+            "reclaimed": 0,
+            "quarantine_removed": 0,
+            "incoming_removed": self.cleanup_incoming(),
+        }
+        if self.pending_dir.exists():
+            for entry in list(self.pending_dir.iterdir()):
+                if not entry.is_file():
                     continue
-                source = Path(directory) / name
-                target = self.quarantine_dir / name
+                key = entry.name
+                if not KEY_PATTERN.fullmatch(key):
+                    _unlink(entry)
+                    continue
+                self._reclaim_now(key)
+                summary["reclaimed"] += 1
+        if not self.objects_dir.exists():
+            summary["quarantine_removed"] = self._enforce_quarantine()
+            return summary
+        for directory, dirnames, files in os.walk(self.objects_dir):
+            dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+            for name in files:
+                scanned_name = name
+                summary["scanned"] += 1
+                if not scanned_name.startswith(TEMP_PREFIX) and scanned_name in known:
+                    summary["kept"] += 1
+                    continue
+                source = Path(directory) / scanned_name
+                target = self.quarantine_dir / scanned_name
                 if target.exists():
-                    target = self.quarantine_dir / f"{name}.{uuid.uuid4().hex[:8]}"
+                    target = self.quarantine_dir / f"{scanned_name}.{uuid.uuid4().hex[:8]}"
                 try:
                     os.replace(source, target)
-                    quarantined += 1
+                    summary["quarantined"] += 1
                 except OSError:
                     continue
-        return {"scanned": scanned, "kept": kept, "quarantined": quarantined}
+        summary["quarantine_removed"] = self._enforce_quarantine()
+        return summary
+
+    def _enforce_quarantine(self) -> int:
+        if not self.quarantine_dir.exists():
+            return 0
+        entries: list[tuple[float, int, Path]] = []
+        total = 0
+        now = time.time()
+        for entry in self.quarantine_dir.iterdir():
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            try:
+                info = entry.stat()
+            except OSError:
+                continue
+            entries.append((info.st_mtime, int(info.st_size), entry))
+            total += int(info.st_size)
+        entries.sort(key=lambda item: item[0])
+        removed = 0
+        for modified, size, entry in entries:
+            too_old = (
+                self.quarantine_max_age_seconds > 0
+                and now - modified > self.quarantine_max_age_seconds
+            )
+            too_large = total > self.quarantine_max_bytes
+            if not too_old and not too_large:
+                continue
+            _unlink(entry)
+            total -= size
+            removed += 1
+        return removed
 
     # -- delivery -------------------------------------------------------
     @staticmethod
     def read_range(path: Path, range_header: str | None) -> RangeResult:
         try:
-            total = os.stat(path).st_size
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError:
+            raise StorageError("INTERNAL", "The object is unavailable") from None
+        try:
+            return ObjectStore.read_range_fd(descriptor, range_header)
+        finally:
+            os.close(descriptor)
+
+    @staticmethod
+    def read_range_fd(descriptor: int, range_header: str | None) -> RangeResult:
+        try:
+            total = int(os.fstat(descriptor).st_size)
         except OSError:
             raise StorageError("INTERNAL", "The object is unavailable") from None
         if total <= 0:

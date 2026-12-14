@@ -204,7 +204,7 @@ async def test_cancel_at_post_processing_barrier(tmp_path) -> None:
     assert final["state"] == "CANCELLED"
     assert final["artifact_ids"] == []
     assert container.assets.artifacts_for_job(job) == []
-    assert list(container.objects.objects_dir.rglob("*")) == []
+    assert [p for p in container.objects.objects_dir.rglob("*") if p.is_file()] == []
     await dispatcher.close()
 
 

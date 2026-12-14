@@ -10,6 +10,7 @@ import pytest
 
 from studio.contracts.runtime import ArtifactCandidate
 from studio.core.config import LimitsSettings
+from studio.api import fixtures
 from studio.storage import objects as objects_module
 from studio.storage.objects import ObjectStore, StorageError
 
@@ -43,8 +44,12 @@ def store(tmp_path: Path) -> ObjectStore:
 
 def _stage(store: ObjectStore, fence: str = "fence-0001") -> Path:
     staging = store.new_staging(fence)
-    (staging / "out.png").write_bytes(b"payload-bytes")
+    (staging / "out.png").write_bytes(fixtures.png_checkerboard())
     return staging
+
+
+def _stored_files(store: ObjectStore) -> list[Path]:
+    return [path for path in store.objects_dir.rglob("*") if path.is_file()]
 
 
 def test_new_staging_is_private_and_exclusive(store: ObjectStore) -> None:
@@ -59,12 +64,13 @@ def test_new_staging_is_private_and_exclusive(store: ObjectStore) -> None:
 
 def test_collect_places_hashed_file(store: ObjectStore) -> None:
     staging = _stage(store)
+    payload = fixtures.png_checkerboard()
     collected = store.collect([_candidate("out.png")], staging)
     assert len(collected) == 1
     item = collected[0]
-    assert item.bytes == len(b"payload-bytes")
-    assert item.sha256 == hashlib.sha256(b"payload-bytes").hexdigest()
-    assert item.path.read_bytes() == b"payload-bytes"
+    assert item.bytes == len(payload)
+    assert item.sha256 == hashlib.sha256(payload).hexdigest()
+    assert item.path.read_bytes() == payload
     assert item.path.parent.name == item.key[:2]
     assert store.object_path(item.key) == item.path
     store.discard(collected)
@@ -79,7 +85,7 @@ def test_rejects_symlink(store: ObjectStore) -> None:
     with pytest.raises(StorageError) as excinfo:
         store.collect([_candidate("link.png")], staging)
     assert excinfo.value.code == "ARTIFACT_INVALID"
-    assert list(store.objects_dir.rglob("*")) == []
+    assert _stored_files(store) == []
 
 
 def test_rejects_hardlink(store: ObjectStore) -> None:
@@ -133,7 +139,7 @@ def test_disk_full_probe_blocks_placement(store: ObjectStore, monkeypatch) -> No
     with pytest.raises(StorageError) as excinfo:
         store.collect([_candidate("out.png")], staging)
     assert excinfo.value.code == "DISK_FULL"
-    assert list(store.objects_dir.rglob("*")) == []
+    assert _stored_files(store) == []
 
 
 def test_failure_before_rename_leaves_no_object(store: ObjectStore, monkeypatch) -> None:
@@ -145,7 +151,7 @@ def test_failure_before_rename_leaves_no_object(store: ObjectStore, monkeypatch)
     monkeypatch.setattr(objects_module.os, "replace", broken_replace)
     with pytest.raises(StorageError):
         store.collect([_candidate("out.png")], staging)
-    assert list(store.objects_dir.rglob("*")) == []
+    assert _stored_files(store) == []
 
 
 def test_fsync_failure_leaves_no_object(store: ObjectStore, monkeypatch) -> None:
@@ -162,7 +168,7 @@ def test_fsync_failure_leaves_no_object(store: ObjectStore, monkeypatch) -> None
     monkeypatch.setattr(objects_module.os, "fsync", failing_fsync)
     with pytest.raises(StorageError):
         store.collect([_candidate("out.png")], staging)
-    assert list(store.objects_dir.rglob("*")) == []
+    assert _stored_files(store) == []
 
 
 def test_discard_after_rename(store: ObjectStore) -> None:
@@ -170,7 +176,7 @@ def test_discard_after_rename(store: ObjectStore) -> None:
     collected = store.collect([_candidate("out.png")], staging)
     store.discard(collected)
     assert not collected[0].path.exists()
-    assert list(store.objects_dir.rglob("*")) == []
+    assert _stored_files(store) == []
 
 
 def test_put_bytes_and_capacity(store: ObjectStore, monkeypatch) -> None:

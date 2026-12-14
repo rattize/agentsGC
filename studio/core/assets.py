@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 import unicodedata
 import uuid
@@ -34,6 +35,8 @@ class ContentInfo:
     media_type: str
     filename: str
     size: int
+    fd: int | None = None
+    key: str | None = None
 
 
 class CommitConflict(Exception):
@@ -135,18 +138,10 @@ class AssetRepository:
         data: bytes,
         idempotency_key: str,
     ) -> dict[str, Any]:
-        settings = self._settings
-        if project_id not in principal.projects or settings.project(project_id) is None:
-            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
-        if "asset:write" not in principal.scopes:
-            raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
-        name = normalise_filename(filename)
-        if not valid_filename(name):
-            raise ApiError(422, "INVALID_INPUT", "filename is not valid")
-        if not data:
-            raise ApiError(422, "INVALID_INPUT", "The uploaded file is empty")
-        if len(data) > settings.limits.upload_bytes:
-            raise ApiError(413, "TOO_LARGE", "The request body is too large")
+        name = self._import_preconditions(principal, project_id, filename, len(data))
+        replay = self._import_replay(principal, idempotency_key)
+        if replay is None:
+            self._check_import_limit(principal)
         try:
             format_name, media_type = media.detect_media(data)
         except media.UnsupportedMedia:
@@ -155,20 +150,99 @@ class AssetRepository:
             ) from None
         try:
             metadata = media.inspect(format_name, data)
-        except media.InvalidMedia as exc:
+        except (media.InvalidMedia, media.UnsupportedMedia) as exc:
             raise ApiError(422, "INVALID_INPUT", str(exc)) from None
         digest = hashlib.sha256(data).hexdigest()
-        request_sha = hashlib.sha256(
-            f"{project_id}\x00{name}\x00{digest}".encode("utf-8")
-        ).hexdigest()
+        if replay is not None:
+            return self._finish_replay(principal, idempotency_key, project_id, name, digest)
+        try:
+            stored = self._objects.put_bytes(data)
+        except StorageError as exc:
+            raise self._storage_error(exc) from None
+        return self._persist_import(
+            principal,
+            project_id,
+            name,
+            format_name,
+            media_type,
+            len(data),
+            digest,
+            metadata,
+            idempotency_key,
+            stored,
+        )
 
+    def import_asset_file(
+        self,
+        principal: Principal,
+        project_id: str,
+        filename: str,
+        path: Path,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Validate a Core-owned upload file and register it as an asset."""
+        try:
+            size = int(os.stat(path).st_size)
+        except OSError:
+            raise ApiError(422, "INVALID_INPUT", "The uploaded file is empty") from None
+        name = self._import_preconditions(principal, project_id, filename, size)
+        replay = self._import_replay(principal, idempotency_key)
+        if replay is None:
+            self._check_import_limit(principal)
+        try:
+            format_name, media_type = media.detect_path(path)
+        except media.UnsupportedMedia:
+            raise ApiError(
+                415, "UNSUPPORTED_MEDIA", "The uploaded format is not supported"
+            ) from None
+        try:
+            metadata = media.inspect_path(format_name, path, size)
+        except (media.InvalidMedia, media.UnsupportedMedia) as exc:
+            raise ApiError(422, "INVALID_INPUT", str(exc)) from None
+        digest = _sha256_file(path)
+        if replay is not None:
+            return self._finish_replay(principal, idempotency_key, project_id, name, digest)
+        try:
+            stored = self._objects.put_file(path)
+        except StorageError as exc:
+            raise self._storage_error(exc) from None
+        return self._persist_import(
+            principal,
+            project_id,
+            name,
+            format_name,
+            media_type,
+            size,
+            digest,
+            metadata,
+            idempotency_key,
+            stored,
+        )
+
+    def _import_preconditions(
+        self, principal: Principal, project_id: str, filename: str, size: int
+    ) -> str:
+        settings = self._settings
+        if project_id not in principal.projects or settings.project(project_id) is None:
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        if "asset:write" not in principal.scopes:
+            raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
+        name = normalise_filename(filename)
+        if not valid_filename(name):
+            raise ApiError(422, "INVALID_INPUT", "filename is not valid")
+        if size <= 0:
+            raise ApiError(422, "INVALID_INPUT", "The uploaded file is empty")
+        if size > settings.limits.upload_bytes:
+            raise ApiError(413, "TOO_LARGE", "The request body is too large")
+        return name
+
+    def _import_replay(self, principal: Principal, idempotency_key: str):
         with self._db.connect() as connection:
-            replay = self._idempotency_row(connection, principal.id, idempotency_key)
-            if replay is not None:
-                return self._replay(connection, replay, request_sha)
+            return self._idempotency_row(connection, principal.id, idempotency_key)
 
+    def _check_import_limit(self, principal: Principal) -> None:
         retry_after = self._limiter.check(
-            "import", principal.id, settings.limits.import_per_minute
+            "import", principal.id, self._settings.limits.import_per_minute
         )
         if retry_after is not None:
             raise ApiError(
@@ -178,17 +252,47 @@ class AssetRepository:
                 headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
             )
 
-        try:
-            stored = self._objects.put_bytes(data)
-        except StorageError as exc:
-            raise self._storage_error(exc) from None
+    def _finish_replay(
+        self,
+        principal: Principal,
+        idempotency_key: str,
+        project_id: str,
+        name: str,
+        digest: str,
+    ) -> dict[str, Any]:
+        request_sha = hashlib.sha256(
+            f"{project_id}\x00{name}\x00{digest}".encode("utf-8")
+        ).hexdigest()
+        with self._db.connect() as connection:
+            replay = self._idempotency_row(connection, principal.id, idempotency_key)
+            if replay is None:
+                # The row disappeared between the pre-check and validation; the
+                # caller cannot safely store without a fresh admission decision.
+                raise ApiError(409, "IDEMPOTENCY_CONFLICT", "The idempotency key changed")
+            return self._replay(connection, replay, request_sha)
 
+    def _persist_import(
+        self,
+        principal: Principal,
+        project_id: str,
+        name: str,
+        format_name: str,
+        media_type: str,
+        size: int,
+        digest: str,
+        metadata: dict[str, Any],
+        idempotency_key: str,
+        stored,
+    ) -> dict[str, Any]:
+        request_sha = hashlib.sha256(
+            f"{project_id}\x00{name}\x00{digest}".encode("utf-8")
+        ).hexdigest()
         now = format_timestamp(self._clock.now())
         modality = media.modality_for(format_name) or "image"
         inspection = {
             "format": format_name,
             "media_type": media_type,
-            "bytes": len(data),
+            "bytes": size,
             "sha256": digest,
             **metadata,
         }
@@ -215,7 +319,7 @@ class AssetRepository:
                             modality,
                             format_name,
                             media_type,
-                            len(data),
+                            size,
                             digest,
                             name,
                             stored.key,
@@ -334,26 +438,66 @@ class AssetRepository:
         return {"items": items, "next_cursor": next_cursor}
 
     def content(self, principal: Principal, asset_id: str) -> ContentInfo:
+        """Validate and return a content description without keeping an FD."""
+        info = self.open_content(principal, asset_id)
+        self.release_content(info)
+        return ContentInfo(
+            path=info.path,
+            media_type=info.media_type,
+            filename=info.filename,
+            size=info.size,
+        )
+
+    def open_content(self, principal: Principal, asset_id: str) -> ContentInfo:
+        """Open, validate and pin the registered object for one response."""
         with self._db.connect() as connection:
             row = self._visible(connection, principal, asset_id)
-            path = self._objects.object_path(row["storage_key"])
-            if not path.is_file():
-                self._audit_missing(asset_id)
-                raise ApiError(500, "INTERNAL", "The asset content is unavailable")
-            return ContentInfo(
-                path=path,
-                media_type=str(row["media_type"]),
-                filename=_safe_header_name(str(row["filename"])),
-                size=int(row["bytes"]),
+            key = str(row["storage_key"])
+            expected_bytes = int(row["bytes"])
+            expected_sha = str(row["sha256"])
+            format_name = str(row["format"])
+            media_type = str(row["media_type"])
+            filename = _safe_header_name(str(row["filename"]))
+        try:
+            descriptor = self._objects.open_object(
+                key,
+                expected_bytes=expected_bytes,
+                expected_sha256=expected_sha,
+                format_name=format_name,
             )
+        except StorageError as exc:
+            kind = "asset_corrupt"
+            if exc.code == "ARTIFACT_MISSING":
+                kind = "asset_missing"
+            self._audit_asset(asset_id, kind)
+            raise ApiError(500, "INTERNAL", "The asset content is unavailable") from None
+        return ContentInfo(
+            path=self._objects.object_path(key),
+            media_type=media_type,
+            filename=filename,
+            size=expected_bytes,
+            fd=descriptor,
+            key=key,
+        )
 
-    def _audit_missing(self, asset_id: str) -> None:
+    def release_content(self, info: ContentInfo) -> None:
+        if info.fd is not None and info.key is not None:
+            self._objects.release_object(info.key, info.fd)
+
+    def _audit_asset(self, asset_id: str, kind: str) -> None:
         with self._db.transaction() as connection:
             connection.execute(
                 "INSERT INTO audit_log(at, principal_id, kind, detail_json)"
-                " VALUES (?, NULL, 'asset_missing', ?)",
-                (format_timestamp(self._clock.now()), canonical_json({"asset_id": asset_id})),
+                " VALUES (?, NULL, ?, ?)",
+                (
+                    format_timestamp(self._clock.now()),
+                    kind,
+                    canonical_json({"asset_id": asset_id}),
+                ),
             )
+
+    def _audit_missing(self, asset_id: str) -> None:
+        self._audit_asset(asset_id, "asset_missing")
 
     def inspection(self, principal: Principal, asset_id: str) -> dict[str, Any]:
         with self._db.connect() as connection:
@@ -364,7 +508,20 @@ class AssetRepository:
             ).fetchone()
             metadata = json.loads(inspection["metadata_json"]) if inspection else {}
             previews = list(json.loads(inspection["previews_json"])) if inspection else []
-            seen = {str(item.get("asset_id")) for item in previews}
+            seen: set[str] = set()
+            filtered: list[dict[str, Any]] = []
+            for item in previews:
+                preview_id = str(item.get("asset_id"))
+                if preview_id in seen:
+                    continue
+                preview_row = connection.execute(
+                    "SELECT tombstone_at FROM assets WHERE id = ?", (preview_id,)
+                ).fetchone()
+                if preview_row is None or preview_row["tombstone_at"] is not None:
+                    continue
+                filtered.append(item)
+                seen.add(preview_id)
+            previews = filtered
             for child in connection.execute(
                 "SELECT a.id, a.media_type FROM assets a"
                 " JOIN asset_parents p ON p.asset_id = a.id"
@@ -427,32 +584,63 @@ class AssetRepository:
     def delete(self, principal: Principal, asset_id: str) -> None:
         if principal.role != "operator" or "asset:delete" not in principal.scopes:
             raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
+        storage_key: str | None = None
         with self._db.transaction() as connection:
             row = connection.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
             if row is None or not self._settings.may_read(principal, row["project_id"]):
                 raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
-            if row["tombstone_at"] is not None:
-                return
-            active_states = (
-                "QUEUED",
-                "PREPARING",
-                "LOADING",
-                "RUNNING",
-                "POST_PROCESSING",
-                "CANCELLING",
-            )
-            placeholders = ",".join("?" for _ in active_states)
-            active = connection.execute(
-                "SELECT 1 FROM job_inputs ji JOIN jobs j ON j.id = ji.job_id"
-                f" WHERE ji.asset_id = ? AND j.state IN ({placeholders}) LIMIT 1",
-                (asset_id, *active_states),
-            ).fetchone()
-            if active is not None:
-                raise ApiError(409, "CONFLICT", "The asset is in use by an active job")
-            connection.execute(
-                "UPDATE assets SET tombstone_at = ? WHERE id = ?",
-                (format_timestamp(self._clock.now()), asset_id),
-            )
+            storage_key = str(row["storage_key"])
+            if row["tombstone_at"] is None:
+                active_states = (
+                    "QUEUED",
+                    "PREPARING",
+                    "LOADING",
+                    "RUNNING",
+                    "POST_PROCESSING",
+                    "CANCELLING",
+                )
+                placeholders = ",".join("?" for _ in active_states)
+                active = connection.execute(
+                    "SELECT 1 FROM job_inputs ji JOIN jobs j ON j.id = ji.job_id"
+                    f" WHERE ji.asset_id = ? AND j.state IN ({placeholders}) LIMIT 1",
+                    (asset_id, *active_states),
+                ).fetchone()
+                if active is not None:
+                    raise ApiError(409, "CONFLICT", "The asset is in use by an active job")
+                connection.execute(
+                    "UPDATE assets SET tombstone_at = ? WHERE id = ?",
+                    (format_timestamp(self._clock.now()), asset_id),
+                )
+            self._remove_preview_references(connection, asset_id)
+        # The DB tombstone is durable before the file is reclaimed.  An open
+        # reader keeps the old inode alive; otherwise the object is unlinked
+        # now and retried from the pending marker after a restart.
+        self._objects.reclaim(storage_key)
+
+    @staticmethod
+    def _remove_preview_references(connection, asset_id: str) -> None:
+        needle = f'%"{asset_id}"%'
+        for row in connection.execute(
+            "SELECT asset_id, previews_json FROM asset_inspections"
+            " WHERE previews_json LIKE ?",
+            (needle,),
+        ).fetchall():
+            try:
+                items = json.loads(row["previews_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(items, list):
+                continue
+            kept = [
+                item
+                for item in items
+                if not (isinstance(item, dict) and str(item.get("asset_id")) == asset_id)
+            ]
+            if len(kept) != len(items):
+                connection.execute(
+                    "UPDATE asset_inspections SET previews_json = ? WHERE asset_id = ?",
+                    (canonical_json(kept), row["asset_id"]),
+                )
 
     # -- generated publication -----------------------------------------
     def publish_success(
@@ -502,6 +690,38 @@ class AssetRepository:
             if isinstance(raw_seed, int) and not isinstance(raw_seed, bool):
                 seed = int(raw_seed)
         effective = dict(result.effective_parameters or parameters)
+        input_parents: list[str] = []
+        input_mock = False
+        for item in connection.execute(
+            "SELECT ji.asset_id, a.project_id, a.mock, a.tombstone_at FROM job_inputs ji"
+            " LEFT JOIN assets a ON a.id = ji.asset_id"
+            " WHERE ji.job_id = ? ORDER BY ji.ordinal",
+            (job["id"],),
+        ):
+            if (
+                item["project_id"] is None
+                or item["project_id"] != job["project_id"]
+                or item["tombstone_at"] is not None
+            ):
+                connection.execute(
+                    "INSERT INTO audit_log(at, principal_id, kind, detail_json)"
+                    " VALUES (?, NULL, 'provenance_ignored', ?)",
+                    (
+                        now,
+                        canonical_json(
+                            {
+                                "job_id": job["id"],
+                                "asset_id": item["asset_id"],
+                                "reason": "unknown_or_cross_project_input",
+                            }
+                        ),
+                    ),
+                )
+                continue
+            input_parents.append(str(item["asset_id"]))
+            if item["mock"]:
+                input_mock = True
+        effective_mock = bool(job["mock"]) or input_mock
         by_path = {artifact.relative_path: str(uuid.uuid4()) for artifact in collected}
         previews: dict[str, list[dict[str, Any]]] = {
             asset_id: [] for asset_id in by_path.values()
@@ -533,7 +753,7 @@ class AssetRepository:
                     job["model_version"],
                     result.actual_model_revision,
                     origin,
-                    1 if job["mock"] else 0,
+                    1 if effective_mock else 0,
                     role,
                     modality,
                     None if is_preview else prompt,
@@ -563,6 +783,29 @@ class AssetRepository:
             for parent_path in artifact.parents:
                 parent_id = by_path.get(parent_path)
                 if parent_id is not None and parent_id != asset_id:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO asset_parents(asset_id, parent_asset_id)"
+                        " VALUES (?, ?)",
+                        (asset_id, parent_id),
+                    )
+                elif parent_path not in by_path:
+                    connection.execute(
+                        "INSERT INTO audit_log(at, principal_id, kind, detail_json)"
+                        " VALUES (?, NULL, 'provenance_ignored', ?)",
+                        (
+                            now,
+                            canonical_json(
+                                {
+                                    "job_id": job["id"],
+                                    "asset_id": asset_id,
+                                    "parent_path": str(parent_path),
+                                    "reason": "unknown_parent_path",
+                                }
+                            ),
+                        ),
+                    )
+            for parent_id in input_parents:
+                if parent_id != asset_id:
                     connection.execute(
                         "INSERT OR IGNORE INTO asset_parents(asset_id, parent_asset_id)"
                         " VALUES (?, ?)",
@@ -601,3 +844,11 @@ class AssetRepository:
             )
             for artifact in collected
         ]
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()

@@ -41,7 +41,7 @@ def _slot_owner(container, slot_id: str = "cpu:0"):
 def _assert_no_publication(container, job_id: str) -> None:
     assert container.jobs.public(job_id)["artifact_ids"] == []
     assert container.assets.artifacts_for_job(job_id) == []
-    assert list(container.objects.objects_dir.rglob("*")) == []
+    assert [p for p in container.objects.objects_dir.rglob("*") if p.is_file()] == []
 
 
 class AdvanceAt(Dispatcher):
