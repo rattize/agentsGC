@@ -7,12 +7,17 @@ transaction so that claim/CAS decisions are serialised.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-MIGRATIONS_DIR = Path(__file__).resolve().parents[2] / "migrations"
+from studio.core import resources
+
+MIGRATIONS_DIR = resources.migrations_root()
+DIRECTORY_MODE = 0o700
+FILE_MODE = 0o600
 
 DESTRUCTIVE_MARKERS = ("DROP TABLE", "DROP COLUMN", "ALTER TABLE")
 
@@ -48,10 +53,29 @@ class Database:
     def ensure_layout(self) -> None:
         for directory in (self.root, self.objects_dir, self.staging_dir, self.backups_dir):
             directory.mkdir(parents=True, exist_ok=True)
+            os.chmod(directory, DIRECTORY_MODE)
 
     # -- connections ----------------------------------------------------
+    def _secure_files(self) -> None:
+        """Force ``0600`` on the database and its WAL/SHM siblings."""
+        for path in (self.path, Path(f"{self.path}-wal"), Path(f"{self.path}-shm")):
+            try:
+                os.chmod(path, FILE_MODE)
+            except FileNotFoundError:
+                continue
+
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.path.parent, DIRECTORY_MODE)
+        if not self.path.exists():
+            # Create the database file private before SQLite opens it so a
+            # permissive umask cannot expose it even for an instant.
+            descriptor = os.open(
+                self.path,
+                os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0),
+                FILE_MODE,
+            )
+            os.close(descriptor)
         connection = sqlite3.connect(
             self.path, timeout=5.0, isolation_level=None, check_same_thread=False
         )
@@ -60,6 +84,7 @@ class Database:
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute("PRAGMA synchronous = FULL")
         connection.execute("PRAGMA journal_mode = WAL")
+        self._secure_files()
         return connection
 
     @contextmanager
@@ -107,9 +132,21 @@ class Database:
     def backup(self, label: str) -> Path:
         """Copy the live database with the SQLite backup API."""
         self.backups_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.backups_dir, DIRECTORY_MODE)
         target = self.backups_dir / f"{self.path.stem}-{label}.db"
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+        descriptor = os.open(
+            target,
+            os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_CLOEXEC", 0),
+            FILE_MODE,
+        )
+        os.close(descriptor)
         with self.connect() as source, sqlite3.connect(target) as destination:
             source.backup(destination)
+        os.chmod(target, FILE_MODE)
         return target
 
     def initialize(self) -> int:

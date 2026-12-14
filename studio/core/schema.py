@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import functools
 import json
-from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-CONTRACTS_DIR = Path(__file__).resolve().parents[2] / "contracts"
+from studio.core import resources
+
+CONTRACTS_DIR = resources.contracts_root()
 
 
 @functools.lru_cache(maxsize=1)

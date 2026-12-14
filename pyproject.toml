@@ -30,6 +30,16 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["studio"]
 
+# Runtime assets are generated from the repository originals at build time and
+# installed under ``studio/_assets`` (resolved by studio/core/resources.py).
+# No contract or migration file is ever hand-copied into the package tree.
+[tool.hatch.build.targets.wheel.force-include]
+"migrations" = "studio/_assets/migrations"
+"contracts" = "studio/_assets/contracts"
+# Compatibility for the frozen backends schema reader, which still resolves
+# ``<site-packages>/contracts``.  Backends should switch to studio.core.resources.
+"contracts/schemas" = "contracts/schemas"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
