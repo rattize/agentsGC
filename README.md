@@ -67,8 +67,12 @@ CREATION_DATA_DIR=var CREATION_CONFIG=config/studio.yaml CREATION_PROFILE=mock \
 - `CREATION_PROFILE=managed`: 運用者設定。[config/managed.example.yaml](config/managed.example.yaml)。
 
 開発用の固定トークンは [config/tokens.example](config/tokens.example) にあり、
-設定ファイルには SHA-256 digest だけを置く。`python -m studio.core.config digest <token>`
-で digest を生成できる。
+設定ファイルには SHA-256 digest だけを置く。digest は平文を argv に残さず
+stdin から生成する:
+
+```sh
+printf '%s' "$CREATION_TOKEN" | python -m studio.core.config digest
+```
 
 ### GUI
 
