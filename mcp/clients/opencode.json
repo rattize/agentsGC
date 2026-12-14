@@ -1,0 +1,14 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "creation-studio": {
+      "type": "local",
+      "command": ["creation-mcp"],
+      "protocol": "legacy",
+      "environment": {
+        "CREATION_API_BASE": "http://127.0.0.1:8765",
+        "CREATION_TOKEN_FILE": "/home/you/.config/creation-studio/token"
+      }
+    }
+  }
+}

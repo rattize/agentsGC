@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "creation-studio": {
+      "type": "stdio",
+      "command": "creation-mcp",
+      "args": [],
+      "env": {
+        "CREATION_API_BASE": "http://127.0.0.1:8765",
+        "CREATION_TOKEN_FILE": "/home/you/.config/creation-studio/token"
+      }
+    }
+  }
+}
