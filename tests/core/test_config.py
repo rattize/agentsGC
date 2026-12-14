@@ -121,3 +121,22 @@ def test_explicit_cursor_secret(tmp_path: Path) -> None:
     )
     settings = load_settings(config_path=path, profile="mock", data_dir=tmp_path)
     assert settings.cursor_secret == bytes.fromhex(secret)
+
+
+def test_shipped_configuration_examples_load(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    for profile in ("mock", "fake-api"):
+        settings = load_settings(
+            config_path=repo_root / "config" / "studio.yaml",
+            profile=profile,
+            data_dir=tmp_path / profile,
+        )
+        assert settings.profile == profile
+        assert settings.projects
+    managed = load_settings(
+        config_path=repo_root / "config" / "managed.example.yaml",
+        profile="managed",
+        data_dir=tmp_path / "managed",
+    )
+    assert managed.runtime["mode"] == "nvml"
+    assert set(managed.backends) == {"mock", "stable-audio"}

@@ -28,7 +28,7 @@ auth:
     - id: operator
       role: operator
       scopes: [read, generate, asset:write, asset:delete, session]
-      token_sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      token_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
       projects: [demo]
 
 backends:
