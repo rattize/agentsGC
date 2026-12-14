@@ -41,6 +41,10 @@ backends:
     base_url: http://127.0.0.1:8321
     token_file: /etc/creation-studio/stable-audio.token
     unit: creation-stable-audio.service
+    device_uuid: GPU-00000000-0000-0000-0000-000000000000
+    model: medium
+    model_repo: stabilityai/stable-audio-3-medium
+    model_revision: REPLACE_WITH_PINNED_REVISION
     request_timeout_seconds: 5
     service_max_duration: 30
 
@@ -51,7 +55,17 @@ runtime:
   idle_seconds: 60
   thermal_limit_c: 80
   thermal_release_c: 75
-  unit: creation-gpu-worker.service
+  # Ownership binding: exactly one dedicated unit and loopback endpoint per
+  # enabled GPU backend.  Runtime refuses missing/duplicate/shared bindings and
+  # never stops an unassigned unit.
+  units:
+    stable-audio: creation-stable-audio.service
+  backends:
+    stable-audio:
+      unit: creation-stable-audio.service
+      device_uuid: GPU-00000000-0000-0000-0000-000000000000
+      endpoint: http://127.0.0.1:8321
+      lane: gpu
   stop_grace_seconds: 15
   recovery_grace_seconds: 10
 

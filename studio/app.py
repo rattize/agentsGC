@@ -21,7 +21,7 @@ from studio.api import build_router
 from studio.api.errors import ApiError, install_error_handlers, install_middleware
 from studio.api.fake import build_fake_router
 from studio.contracts.runtime import RuntimeFault
-from studio.core.config import Settings, load_settings
+from studio.core.config import ConfigError, Settings, load_settings
 from studio.core.container import Container
 from studio.core.storelock import StoreLocked
 
@@ -90,12 +90,19 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
             raise
         try:
             try:
+                container.validate_backend_bindings()
+            except ConfigError:
+                # Invalid ownership bindings must fail closed for GPU work but
+                # keep CPU/mock service available for the operator to diagnose.
+                container.mark_runtime_degraded("INTERNAL")
+            try:
                 await container.runtime.start()
             except RuntimeFault as fault:
                 container.mark_runtime_degraded(fault.code)
             except Exception:
                 container.mark_runtime_degraded("INTERNAL")
             container.start()
+            await container.refresh_availability()
             container.dispatcher.start()
         except BaseException:
             # Failed startup releases the store lock and any runtime resources

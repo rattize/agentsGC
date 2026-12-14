@@ -101,7 +101,15 @@ class ModelDefinition:
         return dict(self.document)
 
     def digest(self) -> str:
-        canonical = json.dumps(self.document, sort_keys=True, separators=(",", ":"))
+        """Stable execution identity.
+
+        Health/installation diagnostics change at runtime and must not
+        invalidate an already accepted queued job, so they are normalised out.
+        """
+        document = dict(self.document)
+        document["availability"] = "normalised"
+        document["installation"] = "normalised"
+        canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     def reusable(self) -> bool:
@@ -153,6 +161,21 @@ class ModelRegistry:
 
     def get(self, model_id: str, version: str) -> ModelDefinition | None:
         return self._models.get((model_id, version))
+
+    def apply_backend_health(self, health: Mapping[str, str]) -> None:
+        """Downgrade ready models whose backend is not healthy.
+
+        Only runtime diagnostics change; the execution digest is unaffected.
+        Disabled/unqualified declarations keep their explicit state.
+        """
+        for key, model in list(self._models.items()):
+            status = health.get(model.backend_id, "offline")
+            document = dict(model.document)
+            if status != "ok" and document.get("availability") == "ready":
+                document["availability"] = "unhealthy"
+            elif status == "ok" and document.get("availability") == "unhealthy":
+                document["availability"] = "ready"
+            self._models[key] = ModelDefinition(document=document)
 
     def all(self) -> tuple[ModelDefinition, ...]:
         return tuple(

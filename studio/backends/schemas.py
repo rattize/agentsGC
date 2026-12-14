@@ -13,7 +13,13 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-CONTRACTS_DIR = Path(__file__).resolve().parents[2] / "contracts"
+# An editable checkout keeps the canonical files at the repository root; an
+# installed wheel carries them under ``studio/_assets`` (see pyproject.toml).
+_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+_INSTALLED = _PACKAGE_ROOT / "_assets" / "contracts"
+CONTRACTS_DIR = (
+    _INSTALLED if (_INSTALLED / "schemas").is_dir() else _PACKAGE_ROOT.parent / "contracts"
+)
 
 
 @functools.lru_cache(maxsize=1)

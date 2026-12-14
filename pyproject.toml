@@ -36,9 +36,6 @@ packages = ["studio"]
 [tool.hatch.build.targets.wheel.force-include]
 "migrations" = "studio/_assets/migrations"
 "contracts" = "studio/_assets/contracts"
-# Compatibility for the frozen backends schema reader, which still resolves
-# ``<site-packages>/contracts``.  Backends should switch to studio.core.resources.
-"contracts/schemas" = "contracts/schemas"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

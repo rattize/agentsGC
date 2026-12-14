@@ -339,8 +339,17 @@ class JobRepository:
 
         Backend settings may contain credentials, so only their digest is
         persisted.  An unrelated backend or model change leaves this document
-        untouched.
+        untouched.  The runtime binding (unit/device/endpoint) is included so a
+        profile switch cannot silently reuse a queued job on another worker.
         """
+        runtime = self._settings.runtime
+        units = runtime.get("units") if isinstance(runtime.get("units"), Mapping) else {}
+        backends = (
+            runtime.get("backends") if isinstance(runtime.get("backends"), Mapping) else {}
+        )
+        binding = dict(backends.get(model.backend_id) or {})
+        if model.backend_id in units:
+            binding.setdefault("unit", units[model.backend_id])
         return {
             "model_digest": model.digest(),
             "backend_id": model.backend_id,
@@ -348,6 +357,7 @@ class JobRepository:
                 self._settings.backends.get(model.backend_id, {})
             ),
             "runtime_identity": self._runtime_identity(),
+            "runtime_binding_digest": json_sha256(binding),
         }
 
     def _snapshot_error(self, row) -> str | None:

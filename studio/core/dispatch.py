@@ -384,6 +384,16 @@ class Dispatcher:
             )
             return
 
+        # Confirm the durable commit so the warm worker's idle deadline starts
+        # after publication rather than before it (GPU_LIFECYCLE idle rule).
+        try:
+            await self.container.runtime.finish(claim.fence, keep_warm=True)
+        except RuntimeFault as fault:
+            if fault.code == "CLEANUP_UNVERIFIED":
+                self._enter_quarantine()
+        except Exception:
+            pass
+
     async def _before_commit(self, job_id: str, fence: str) -> None:
         """Test seam between artifact placement and the success CAS."""
 

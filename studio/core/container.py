@@ -101,6 +101,60 @@ class Container:
             raise
         self._started = True
 
+    async def refresh_availability(self) -> None:
+        """Apply backend health to the advertised model availability."""
+        health: dict[str, str] = {}
+        for backend_id, adapter in self.adapters.items():
+            try:
+                health[backend_id] = await adapter.health()
+            except Exception:
+                health[backend_id] = "offline"
+        self.registry.apply_backend_health(health)
+
+    def validate_backend_bindings(self) -> None:
+        """Reject enabled backends without a unique dedicated unit/endpoint.
+
+        Runtime validates its own map; this cross-checks the adapter's declared
+        ownership so a backend cannot be routed to another profile's worker.
+        """
+        from studio.core.config import ConfigError
+
+        runtime = self.settings.runtime
+        units = runtime.get("units") if isinstance(runtime.get("units"), Mapping) else {}
+        backends = (
+            runtime.get("backends") if isinstance(runtime.get("backends"), Mapping) else {}
+        )
+        seen: dict[str, str] = {}
+        for backend_id, adapter in self.adapters.items():
+            binding = getattr(adapter, "runtime_binding", None)
+            if not callable(binding):
+                continue
+            info = binding()
+            enabled = bool(self.settings.backends.get(backend_id, {}).get("enabled", True))
+            configured = dict(backends.get(backend_id) or {})
+            unit = configured.get("unit") or units.get(backend_id)
+            if not enabled:
+                continue
+            if not unit:
+                raise ConfigError(f"backend {backend_id} has no dedicated unit")
+            if unit in seen:
+                raise ConfigError(
+                    f"backends {seen[unit]} and {backend_id} share unit {unit}"
+                )
+            seen[unit] = backend_id
+            for field, adapter_field in (
+                ("device_uuid", "device_uuid"),
+                ("endpoint", "base_url"),
+            ):
+                expected = configured.get(field)
+                actual = info.get(adapter_field)
+                if not expected:
+                    raise ConfigError(f"backend {backend_id} has no {field} binding")
+                if actual is not None and str(actual) != str(expected):
+                    raise ConfigError(
+                        f"backend {backend_id} {field} does not match its adapter"
+                    )
+
     def mark_runtime_degraded(self, code: str) -> None:
         self.runtime_degraded = True
         self.runtime_error = code
