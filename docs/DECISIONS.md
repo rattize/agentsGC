@@ -118,3 +118,18 @@ Audio adapter, but `ErrorCode` in `contracts/schemas/types.json` does not define
 `RuntimeFault("UPSTREAM_ERROR", "The upstream job was interrupted")` so the job
 record stays schema-valid and the distinction survives in the sanitised
 message.  Adding the code requires the contract change procedure.
+
+## D16 — MCP `submit_job` argument shape
+
+`docs/MCP_SPEC.md` says `submit_job` accepts the `JobSubmit` fields, so the
+canonical argument is `model: {id, version}`.  The tool also accepts the flat
+`model_id`/`model_version` aliases for compatibility, rejects mixing both, and
+still requires `project_id`, `parameters` and `idempotency_key`.
+
+## D17 — Same-origin web serving
+
+`create_app` serves the built client from `web/dist` when present (override:
+`CREATION_WEB_DIST`).  API routes are registered first, `/v1` never falls back
+to the SPA and keeps the JSON error envelope, and unknown static paths fall back
+to `index.html` for client-side routing.  In production the same origin is
+either this process or a static reverse proxy in front of it.

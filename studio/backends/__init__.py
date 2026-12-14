@@ -34,8 +34,9 @@ def build_adapters(settings: Mapping[str, Mapping[str, object]]) -> Mapping[str,
             continue
         backend_type = raw.get("type")
         if backend_type == "mock":
-            if raw.get("enabled", True) is False:
-                continue
+            # A disabled backend stays registered so its models remain visible
+            # as "disabled" and submission returns 503 MODEL_UNAVAILABLE
+            # instead of pretending the model never existed (A12).
             adapters[backend_id] = MockAdapter(backend_id, raw)
             continue
         if backend_type in ("http", "stable-audio"):

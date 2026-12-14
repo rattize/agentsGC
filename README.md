@@ -1,14 +1,94 @@
-# Creation Studio — 設計ベースライン
+# Creation Studio
 
-単一 RTX 3090 上のクリエイティブ制作サービスを設計する。ブラウザー、MCP、CLI/SDK は共通の Creation REST API を介してジョブと素材にアクセスする。アプリの実装は次の工程。
+単一 RTX 3090 上のクリエイティブ制作サービス。ブラウザー、MCP、CLI/SDK は共通の
+Creation REST API を介してジョブと素材にアクセスする。ComfyUI・Stable Audio・
+FFmpeg/Blender は再利用し、Studio はジョブ、GPU 所有、来歴、アクセス権を一元管理する。
 
 - [設計と再利用候補](docs/ARCHITECTURE.md) ・ [調査根拠](docs/RESEARCH.md) ・ [MVP](docs/MVP_SCOPE.md)
 - [OpenAPI](contracts/openapi.yaml) ・ [共有型](contracts/schemas/types.json) ・ [内部インターフェース](contracts/interfaces/README.md)
-- [実装計画](docs/IMPLEMENTATION_PLAN.md) ・ [作業割当](docs/TASKS.md) ・ [受入試験](docs/ACCEPTANCE_TESTS.md) ・ [実装プロンプト](prompts/) ・ [Codex 監査プロンプト](prompts/codex-audit.md)
+- [実装計画](docs/IMPLEMENTATION_PLAN.md) ・ [作業割当](docs/TASKS.md) ・ [受入試験](docs/ACCEPTANCE_TESTS.md)
+- [進捗](docs/PROGRESS.md) ・ [実装判断](docs/DECISIONS.md) ・ [統合手順](docs/INTEGRATION.md) ・ [引渡し](docs/HANDOFF.md)
+
+## 現在の実装状態（モデルなし段階）
+
+実装済み:
+
+- **Core**: FastAPI、SQLite（WAL・バージョン付きマイグレーション）、Cookie/Bearer
+  認証、scope とプロジェクト認可、Idempotency-Key、永続ジョブキュー、
+  interactive fairness、取消、再起動回復、素材の原子的配置・Range 配信・検査、
+  署名付きカーソル、レート制限。
+- **Runtime**: ホスト `flock`、管理 unit の回収と隔離、fake/`nvidia-smi` 観測、
+  入場判定（外部 compute・VRAM・温度・欠測）、フェンス、warm 再利用、idle 停止、
+  OOM/クラッシュ/タイムアウト/取消の回収。
+- **Backends**: 決定的な PNG/WAV/GLB/voxel mock（同一 seed/prompt → 同一 SHA）、
+  `simulate=ok|failure|crash|oom|stall`、波形プレビュー、無効化既定の
+  Stable Audio HTTP アダプター（`httpx.MockTransport` fixture で検証）。
+- **Web**: React/Vite/TypeScript の GUI（ログイン、Generate、Jobs、Assets、
+  Models & Backends、GPU、Settings、PNG/WAV/GLB/voxel ビューアー）。
+- **MCP**: 公式 Python SDK の stdio サーバー `creation-mcp`（12 ツール）。
+- **Tests**: 受入 A01–A15・A17 の追跡表、mock E2E、故障・競合・再起動、
+  MCP stdio、CI。
+
+未実施（別工程）:
+
+- **A16 実機**: 実 GPU / NVML / systemd / Stable Audio の受入。手順は
+  [GPU](docs/GPU_LIFECYCLE.md)、[受入](docs/ACCEPTANCE_TESTS.md)、
+  `ops/runtime/README.md`、`ops/stable-audio/README.md` に記載。実機検証は主張しない。
+- 実 Stable Audio 生成（運用者が用意する専用インスタンスが必要。既存サービスは変更しない）。
+- ブラウザー実機の A13 記録（Playwright は任意導入）。
+- 物理ファイル GC（tombstone 後の回収）と、契約改訂が必要な
+  `interrupted` エラーコード。
+
+## セットアップと標準コマンド
+
+Python 3.12 と [uv](https://docs.astral.sh/uv/) を使用する。標準テストは
+CUDA・モデル重み・外部ネットワーク・既存サービスを使わない。
+
+```sh
+uv sync --locked --extra test
+
+# Core / Runtime / Backends / 統合試験
+uv run pytest tests/core tests/runtime tests/backends tests/integration
+
+# 全試験（MCP stdio E2E を含む。ブラウザー試験は opt-in）
+uv run pytest
+```
+
+### サーバー起動
+
+```sh
+CREATION_DATA_DIR=var CREATION_CONFIG=config/studio.yaml CREATION_PROFILE=mock \
+  uv run uvicorn studio.app:app --host 127.0.0.1 --port 8765
+```
+
+- `CREATION_PROFILE=mock`: 実制御面 + 決定的 mock バックエンド + 仮想 GPU。
+- `CREATION_PROFILE=fake-api`: クライアント開発用の契約準拠 fixture API（DB/推論なし）。
+- `CREATION_PROFILE=managed`: 運用者設定。[config/managed.example.yaml](config/managed.example.yaml)。
+
+開発用の固定トークンは [config/tokens.example](config/tokens.example) にあり、
+設定ファイルには SHA-256 digest だけを置く。`python -m studio.core.config digest <token>`
+で digest を生成できる。
+
+### GUI
+
+```sh
+cd web && npm ci && npm run build && npm test
+```
+
+`web/dist` が存在すれば Core が同一オリジンで配信する（`/v1` は常に API が優先）。
+開発時は `npm run dev`（Vite の `/v1` プロキシ、ポート 5173）を使う。
+
+### MCP
+
+```sh
+cd mcp && uv sync --locked && uv run pytest
+```
+
+`creation-mcp` は `CREATION_API_BASE` と `CREATION_TOKEN_FILE`（トークンを書いた
+0600 ファイルのパス）だけを受け取る。クライアント設定例は
+[mcp/clients/](mcp/clients/) にある。
 
 ## 仕様の静的検証
-
-Python 3.12 以上。軽量の検証ツールのみを一時 venv に導入して実行する。
 
 ```sh
 uv venv /tmp/creation-studio-spec
@@ -17,4 +97,16 @@ uv pip install --python /tmp/creation-studio-spec/bin/python \
 /tmp/creation-studio-spec/bin/python contracts/validate.py
 ```
 
-実施済みの確認は OpenAPI 3.1 と参照解決、JSON Schema と例、状態グラフ、MCP 対応表、Python 3.12 用 stub 構文、既設 Stable Audio の公開 GET。アプリの E2E と実機試験は [受入試験](docs/ACCEPTANCE_TESTS.md) で定義する。
+## リポジトリ構成
+
+```
+studio/          Core（api, core, storage, contracts）と Runtime / Backends の境界
+migrations/      バージョン付き SQL マイグレーション
+config/          開発・運用の設定例
+contracts/       公開 API と内部境界の正本（変更手順あり）
+web/             React/Vite GUI（独立した npm ロック）
+mcp/             stdio MCP サーバー（独立した uv ロック）
+tests/           core / runtime / backends / integration / e2e
+ops/             systemd unit と Stable Audio の運用例
+docs/            仕様、進捗、判断、統合・引渡し記録
+```

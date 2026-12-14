@@ -74,14 +74,13 @@ def test_tool_manifest_matches_the_contract() -> None:
 def test_submit_job_schema_requires_the_contract_fields() -> None:
     tool = next(item for item in TOOLS if item.name == "submit_job")
     required = set(tool.input_schema["required"])
-    assert required == {
-        "project_id",
-        "model_id",
-        "model_version",
-        "parameters",
-        "idempotency_key",
-    }
-    assert tool.input_schema["properties"]["priority"]["default"] == "normal"
+    assert required == {"project_id", "parameters", "idempotency_key"}
+    properties = tool.input_schema["properties"]
+    assert properties["model"]["required"] == ["id", "version"]
+    assert {"id", "version"} <= set(properties["model"]["properties"])
+    # Flat aliases remain accepted for older callers.
+    assert {"model_id", "model_version"} <= set(properties)
+    assert properties["priority"]["default"] == "normal"
 
 
 def test_export_asset_accepts_no_destination() -> None:

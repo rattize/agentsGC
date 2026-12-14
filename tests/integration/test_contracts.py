@@ -90,6 +90,10 @@ def _route_table(app) -> set[tuple[str, str]]:
         methods = getattr(route, "methods", None) or ()
         if path is None:
             return
+        # Only the public API surface is contract-bound.  The optional SPA
+        # fallback for web/dist and framework routes are not part of OpenAPI.
+        if not path.startswith("/v1"):
+            return
         for method in methods:
             if method.lower() in HTTP_METHODS:
                 routes.add((path, method.lower()))

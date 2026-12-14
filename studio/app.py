@@ -13,13 +13,50 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from studio.api import build_router
-from studio.api.errors import install_error_handlers, install_middleware
+from studio.api.errors import ApiError, install_error_handlers, install_middleware
 from studio.api.fake import build_fake_router
 from studio.contracts.runtime import RuntimeFault
 from studio.core.config import Settings, load_settings
 from studio.core.container import Container
+
+
+def _web_dist() -> Path:
+    override = os.environ.get("CREATION_WEB_DIST")
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[1] / "web" / "dist"
+
+
+def _install_web(application: FastAPI, dist: Path) -> None:
+    """Serve the built browser client from the same origin as ``/v1``.
+
+    The API routes are registered first, so ``/v1`` is never shadowed.  Unknown
+    API paths keep the JSON error envelope; everything else falls back to the
+    SPA entry point.
+    """
+    if not dist.is_dir():
+        return
+    assets = dist / "assets"
+    if assets.is_dir():
+        application.mount("/assets", StaticFiles(directory=assets), name="web-assets")
+    index = dist / "index.html"
+    root = dist.resolve()
+
+    @application.get("/{path:path}", include_in_schema=False)
+    async def spa(path: str) -> FileResponse:
+        if path == "v1" or path.startswith("v1/"):
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        if path:
+            candidate = (dist / path).resolve()
+            if root in candidate.parents and candidate.is_file():
+                return FileResponse(candidate)
+        if index.is_file():
+            return FileResponse(index)
+        raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
 
 
 def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
@@ -77,6 +114,7 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
     application.include_router(
         build_fake_router() if profile == "fake-api" else build_router()
     )
+    _install_web(application, _web_dist())
     return application
 
 

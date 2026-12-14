@@ -1,7 +1,7 @@
 # Implementation progress log
 
-This file is the persistent hand-off record for the implementation waves.  It is
-updated by the lead implementation agent after every verified phase.
+Persistent hand-off record for the implementation waves, updated by the lead
+implementation agent after every verified phase.
 
 Baseline: `08ef632` (Codex specification baseline; `4656e7c` plus the idle-VRAM
 clarification).
@@ -10,15 +10,24 @@ clarification).
 
 | Wave | Scope | State | Evidence |
 |---|---|---|---|
-| 0 | Shared foundation (package, contracts, config, DB schema, fake API, dev commands) | **done** | `uv run pytest tests/core` → 44 passed |
-| 1 | Core engine, Runtime ownership, Backends mocks | **done** | `uv run pytest` → 321 passed (core 112, runtime 117, backends 92) |
-| 2 | Frontend, MCP, Integration tests | in progress | — |
-| 3 | Stable Audio HTTP fixture integration | adapter + fixtures landed in wave 1; wiring review pending | `tests/backends/test_stable_audio_http.py` |
+| 0 | Shared foundation (package, contracts, config, DB schema, fake API, dev commands) | **done** | `uv run pytest tests/core` → 44 passed at the time |
+| 1 | Core engine, Runtime ownership, Backends mocks | **done** | merged; 321 passed before wave 2 |
+| 2 | Frontend, MCP, Integration tests | **done** | `uv run pytest` → **374 passed, 1 skipped** (browser opt-in); `web` 34 tests; `mcp` 101 tests |
+| 3 | Stable Audio HTTP fixture integration | **adapter + fixtures done**; real instance is an operator gate | `tests/backends/test_stable_audio_http.py` (92 backends tests) |
 | 4 | Codex audit (separate phase) | not started | — |
+
+Final model-free verification command:
+
+```sh
+uv sync --locked --extra test
+uv run pytest                     # 374 passed, 1 skipped (A13 browser opt-in)
+(cd web && npm ci && npm run build && npm test)
+(cd mcp && uv sync --locked && uv run pytest)
+```
 
 ## Wave 0 — shared foundation
 
-Delivered on `main` at `8e4ee8e`:
+Commit `8e4ee8e`:
 
 - `pyproject.toml`, `uv.lock`, `.gitignore`; Python 3.12 via uv, test extra with
   `pytest`, `pytest-asyncio`, `openapi-spec-validator`.
@@ -43,14 +52,13 @@ Delivered on `main` at `8e4ee8e`:
 
 ## Wave 1 — engine, ownership and mocks
 
-Branches and merge commits:
-
 | Role | Branch HEAD | Merge |
 |---|---|---|
 | Core | `e2feb2b` | `e6c669c` |
 | Runtime | `cc7033f` | `580ba3c` |
 | Backends | `796c2d9` | `f458acf` |
 | Startup-order fix | `3d7e053` | direct on `main` |
+| Upstream `interrupted` mapping | `188bd84` | direct on `main` |
 
 Core (`studio/core/{jobs,assets,dispatch,media}.py`, `studio/storage/objects.py`,
 `studio/api/{jobs,assets}.py`, 68 new tests):
@@ -89,16 +97,16 @@ Backends (`studio/backends/*`, `ops/stable-audio/*`, 92 tests):
   `reuse_key`;
 - Stable Audio HTTP adapter behind a disabled-by-default feature flag with an
   `httpx.MockTransport` fixture suite (load, poll, cancel, metadata, download,
-  409/429, timeout, disconnect, lost POST → `UPSTREAM_UNKNOWN`,
-  exactly one POST, token never logged);
+  409/429, timeout, disconnect, lost POST → `UPSTREAM_UNKNOWN`, exactly one
+  POST, token never logged);
 - `ops/stable-audio/` fixture OpenAPI, configuration example and README.
 
 Integration evidence (real Core + real Runtime fake mode + real mock adapters,
 offline, via `TestClient`):
 
 - image/audio/mesh/voxel jobs reach `SUCCEEDED` with contract-valid assets;
-- WAV job registers a waveform preview; PNG inspection returns an image preview;
-- GPU-lane jobs succeed with `RESIDENT_IDLE` warm state afterwards;
+- WAV jobs register a waveform preview; PNG inspection returns an image preview;
+- GPU-lane jobs succeed and leave `RESIDENT_IDLE`;
 - `simulate=failure|oom|crash` terminate `FAILED` with `UPSTREAM_ERROR`,
   `GPU_OOM`, `WORKER_CRASH`;
 - cancel during `RUNNING` ends `CANCELLED` with zero artifacts;
@@ -107,26 +115,85 @@ offline, via `TestClient`):
 
 Startup order was corrected to `runtime.start()` (host lock, worker reclaim)
 → `container.start()` (migrations, staging reconcile, `INTERRUPTED`, slot
-release) → dispatcher, per `docs/GPU_LIFECYCLE.md` (see `docs/DECISIONS.md` D13).
+release) → dispatcher, per `docs/GPU_LIFECYCLE.md` (`docs/DECISIONS.md` D13).
 
-## Open issues
+## Wave 2 — clients and acceptance
 
-- **Contract conflict — upstream `interrupted`**: `docs/BACKEND_SPEC.md` asks
-  for `error.code=interrupted`, but `ErrorCode` in
-  `contracts/schemas/types.json` has no such value.  The adapter maps the
-  upstream state to `UPSTREAM_ERROR` with the message "The upstream job was
-  interrupted".  A future contract revision may add the code; until then the
-  contract is authoritative.
-- **Idempotent replay versus model availability**: `JobRepository.submit`
-  validates the model before checking the idempotency row, so replaying an
-  accepted job after its model was disabled returns 503 instead of the original
-  job.  Low impact; flagged for the audit.
-- **Physical asset GC**: tombstoned assets keep their files; only orphan and
-  staging cleanup is implemented (allowed by `docs/ASSET_SPEC.md`).
-- **Hardware**: A16 (real GPU/NVML/systemd/Stable Audio) is not executed and is
-  not claimed.  See `ops/runtime/README.md` and `ops/stable-audio/README.md`.
+| Role | Branch HEAD | Merge |
+|---|---|---|
+| Frontend | `7a79acd` | `e465a57` |
+| MCP | `05240b0` | `31e2805` |
+| Integration QA | `c641ba0` | `5093836` |
+| Integration fixes | `92e0afc`, `c45a838`, later commits on `main` | direct on `main` |
+
+Frontend (`web/`, 34 Vitest tests):
+
+- Vite + React + TypeScript, strict types generated from `contracts/openapi.yaml`;
+- screens: Login, Dashboard, Generate, Jobs, Assets, Models & Backends, GPU,
+  Settings; schema-driven forms with JSON fallback; polling with backoff;
+- PNG/WAV/OGG/video viewers, `model-viewer` GLB, instanced voxel view capped at
+  4096 cells with a visible thinning notice;
+- cookie session, no token in `localStorage`; exact-Origin behaviour left to the
+  server; accessibility labels, `aria-live` errors, indeterminate progress.
+
+MCP (`mcp/`, 101 tests, own `uv.lock`):
+
+- official Python MCP SDK stdio server `creation-mcp`, 12 tools matching
+  `contracts/interfaces/mcp-tools.json`;
+- `submit_job` accepts the JobSubmit-shaped `model` object (flat
+  `model_id`/`model_version` aliases retained) and returns the Job immediately;
+- `export_asset` returns a relative URL and metadata, never writes files;
+- `inspect_asset(inline_image=true)` inlines only the first PNG preview
+  ≤ 512 KiB; token read from `CREATION_TOKEN_FILE`, never logged; stdout is
+  protocol-only;
+- client examples and recorded connections for OpenCode 2.5.1, Codex 0.177.3
+  (tool call verified) and Claude Code 2.1.345.
+
+Integration QA (`tests/integration`, `tests/e2e`, `.github/workflows`, 45
+integration tests + 2 MCP stdio E2E tests):
+
+- `ACCEPTANCE_MATRIX.md` maps A01–A17 to executed tests or explicit skips;
+- contract validation, route-table comparison, all response kinds;
+- real app E2E: auth matrix, idempotency races, GPU exclusivity, CPU
+  parallelism, interactive fairness, cancellation at every barrier, restart
+  recovery, artifact commit failures, Range, imports, previews, 429/503;
+- MCP stdio round trip and error parity; browser smoke is opt-in.
+
+Integration fixes made on `main` during review:
+
+1. `92e0afc` — sessions are bound to the credential digest, so token rotation
+   invalidates existing sessions (A02, `SECURITY.md`); migration 0002.
+2. `c45a838` — the managed example's all-digit digest must be quoted for YAML;
+   a test loads every shipped configuration.
+3. `studio/app.py` — same-origin serving of `web/dist` with SPA fallback while
+   keeping `/v1` JSON errors.
+4. KI-1 (A12) — a disabled mock backend now advertises `availability:
+   "disabled"` and submission returns `503 MODEL_UNAVAILABLE` instead of 404.
+5. KI-2 (A03) — idempotent replay is checked before model availability and is
+   re-normalised against the stored model snapshot, so a known key still
+   returns the original job after the model is disabled/removed.
+6. MCP `submit_job` now accepts the contract's `model` object, matching
+   `docs/MCP_SPEC.md`; the integration E2E test passes.
+
+Both QA defects were fixed and their strict-xfail markers removed; see
+`tests/integration/KNOWN_ISSUES.md`.
+
+## Open issues / limitations
+
+- **A16 real hardware**: not executed and not claimed.  Conditions are recorded
+  in `tests/integration/ACCEPTANCE_MATRIX.md`, `ops/runtime/README.md` and
+  `ops/stable-audio/README.md`.
 - **Real Stable Audio**: adapter is fixture-tested only, disabled by default,
   and requires an operator-provisioned dedicated instance.
+- **A13 browser record**: the Vitest suite passes; Playwright browser runs in
+  two browsers were not executed here.
+- **Contract conflict — upstream `interrupted`**: `docs/BACKEND_SPEC.md` asks
+  for `error.code=interrupted`, but `ErrorCode` has no such value; mapped to
+  `UPSTREAM_ERROR` with a sanitised message (`docs/DECISIONS.md` D15).
+- **Physical asset GC**: tombstoned assets keep their files; only orphan and
+  staging cleanup is implemented (allowed by `docs/ASSET_SPEC.md`).
+- **CI**: `.github/workflows/ci.yml` is committed but was not executed on
+  GitHub in this environment; the same commands were run locally.
 
 ## Integration order
 

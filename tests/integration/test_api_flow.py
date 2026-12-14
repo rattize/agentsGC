@@ -1063,14 +1063,6 @@ def test_inactive_backend_returns_503(make_client) -> None:
         assert_error(response, status=503, code="MODEL_UNAVAILABLE")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Integration defect: build_adapters drops a disabled mock backend, so its "
-        "models are unregistered and submit returns 404 instead of the configured "
-        "but unavailable 503 required by docs/API_SPEC.md (A12)."
-    ),
-)
 def test_disabled_mock_backend_is_503_not_404(make_client) -> None:
     config = base_config(backend_enabled=False)
     with make_client(config=config) as (client, _container):

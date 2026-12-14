@@ -242,17 +242,9 @@ def test_missing_object_content_is_reported_and_audited(make_client) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Known idempotency ordering issue (inherited from the Core hand-off)
+# Idempotent replay across model availability changes
 # ---------------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known Core issue: JobRepository.submit validates the model before the "
-        "idempotency row, so replaying an accepted key after the model was "
-        "disabled/removed returns 404/503 instead of the original job."
-    ),
-)
-def test_known_idempotency_replay_after_model_removal(
+def test_idempotency_replay_after_model_removal(
     tmp_path: Path, make_client
 ) -> None:
     config_path = write_config(tmp_path / "studio.yaml", base_config())

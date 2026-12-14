@@ -135,6 +135,13 @@ TOOLS: tuple[types.Tool, ...] = (
         "required: reuse the same key when retrying an uncertain submit.",
         {
             "project_id": _PROJECT_ID,
+            "model": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "version"],
+                "properties": {"id": _MODEL_ID, "version": _VERSION},
+                "description": "Model reference, same shape as JobSubmit.model.",
+            },
             "model_id": _MODEL_ID,
             "model_version": _VERSION,
             "parameters": {"type": "object"},
@@ -153,8 +160,6 @@ TOOLS: tuple[types.Tool, ...] = (
         },
         (
             "project_id",
-            "model_id",
-            "model_version",
             "parameters",
             "idempotency_key",
         ),
@@ -461,16 +466,7 @@ class ToolRunner:
         project_id = _require(
             args.string("project_id", required=True, pattern=PROJECT_ID_PATTERN)
         )
-        model_id = _require(args.string("model_id", required=True, pattern=MODEL_ID_PATTERN))
-        model_version = _require(
-            args.string(
-                "model_version",
-                required=True,
-                min_length=1,
-                max_length=128,
-                pattern=VERSION_PATTERN,
-            )
-        )
+        model_id, model_version = _model_reference(args)
         parameters = _require(args.object("parameters", required=True))
         input_asset_ids = args.string_list(
             "input_asset_ids", max_items=8, pattern=UUID_PATTERN, unique=True
@@ -645,6 +641,37 @@ class ToolRunner:
 def _require(value: str | None) -> str:
     assert value is not None
     return value
+
+
+def _model_reference(args: Arguments) -> tuple[str, str]:
+    """Resolve the JobSubmit-shaped ``model`` object or the flat aliases."""
+    model = args.object("model")
+    flat_id = args.string("model_id", pattern=MODEL_ID_PATTERN)
+    flat_version = args.string(
+        "model_version", min_length=1, max_length=128, pattern=VERSION_PATTERN
+    )
+    if model is not None:
+        if flat_id is not None or flat_version is not None:
+            raise invalid_argument(
+                "model", "use either model or model_id/model_version, not both"
+            )
+        extra = sorted(set(model) - {"id", "version"})
+        if extra:
+            raise invalid_argument(f"model/{extra[0]}", "is not allowed")
+        model_id = model.get("id")
+        version = model.get("version")
+        if not isinstance(model_id, str) or re.fullmatch(MODEL_ID_PATTERN, model_id) is None:
+            raise invalid_argument("model/id", "is not valid")
+        if (
+            not isinstance(version, str)
+            or not 1 <= len(version) <= 128
+            or re.fullmatch(VERSION_PATTERN, version) is None
+        ):
+            raise invalid_argument("model/version", "is not valid")
+        return model_id, version
+    if flat_id is None or flat_version is None:
+        raise invalid_argument("model", "is required")
+    return flat_id, flat_version
 
 
 def _page_summary(kind: str, data: Mapping[str, Any]) -> str:

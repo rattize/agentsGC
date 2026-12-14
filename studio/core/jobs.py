@@ -193,6 +193,14 @@ class JobRepository:
         if not settings.may_generate(principal, project_id):
             raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
 
+        # Authorization and replay detection happen before model availability so
+        # a known key still returns the original job after its model was
+        # disabled or removed (docs/API_SPEC.md).
+        with self._db.connect() as connection:
+            replay = self._idempotency_row(connection, principal.id, idempotency_key)
+            if replay is not None:
+                return self._replay_stored(connection, replay, principal, payload)
+
         model_ref = payload.get("model") or {}
         model = self._registry.get(str(model_ref.get("id", "")), str(model_ref.get("version", "")))
         if model is None:
@@ -203,27 +211,11 @@ class JobRepository:
         if backend is None or backend.get("enabled", True) is False:
             raise ApiError(503, "MODEL_UNAVAILABLE", "The requested model is unavailable")
 
-        parameters = normalise_parameters(model, payload.get("parameters", {}))
-        requested_priority = str(payload.get("priority", "normal"))
-        priority = requested_priority if requested_priority in PRIORITY_RANK else "normal"
-        if priority == "interactive" and principal.role != "operator":
-            priority = "normal"
-        input_ids = [str(value) for value in payload.get("input_asset_ids") or ()]
-        if len(input_ids) > 8:
-            raise ApiError(422, "INVALID_INPUT", "Too many input assets")
-        request = {
-            "project_id": project_id,
-            "model": {"id": model.id, "version": model.version},
-            "parameters": parameters,
-            "input_asset_ids": input_ids,
-            "priority": priority,
-        }
-        request_sha = json_sha256(request)
+        request, request_sha = self._canonical_request(principal, payload, model)
+        parameters = dict(request["parameters"])
+        priority = str(request["priority"])
+        input_ids = list(request["input_asset_ids"])
 
-        with self._db.connect() as connection:
-            replay = self._idempotency_row(connection, principal.id, idempotency_key)
-            if replay is not None:
-                return self._replay(connection, replay, request_sha)
 
         retry_after = self._limiter.check(
             "generate", principal.id, settings.limits.generate_per_minute
@@ -300,12 +292,58 @@ class JobRepository:
             row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             return self._document(connection, row)
 
+    def _canonical_request(
+        self, principal: Principal, payload: Mapping[str, Any], model: ModelDefinition
+    ) -> tuple[dict[str, Any], str]:
+        parameters = normalise_parameters(model, payload.get("parameters", {}))
+        requested_priority = str(payload.get("priority", "normal"))
+        priority = requested_priority if requested_priority in PRIORITY_RANK else "normal"
+        if priority == "interactive" and principal.role != "operator":
+            priority = "normal"
+        input_ids = [str(value) for value in payload.get("input_asset_ids") or ()]
+        if len(input_ids) > 8:
+            raise ApiError(422, "INVALID_INPUT", "Too many input assets")
+        request = {
+            "project_id": str(payload.get("project_id", "")),
+            "model": {"id": model.id, "version": model.version},
+            "parameters": parameters,
+            "input_asset_ids": input_ids,
+            "priority": priority,
+        }
+        return request, json_sha256(request)
+
     def _idempotency_row(self, connection, principal_id: str, key: str):
         return connection.execute(
             "SELECT request_sha256, job_id, asset_id FROM idempotency"
             " WHERE principal_id = ? AND operation = 'submit' AND key = ?",
             (principal_id, key),
         ).fetchone()
+
+    def _replay_stored(
+        self,
+        connection,
+        row,
+        principal: Principal,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Replay a known key using the job's stored model snapshot.
+
+        The current registry may no longer contain the model, but the accepted
+        job still carries its frozen definition, so the request can be
+        re-normalised and compared exactly.
+        """
+        if row["job_id"] is None:
+            raise ApiError(
+                409, "IDEMPOTENCY_CONFLICT", "The idempotency key was reused for another request"
+            )
+        job = connection.execute(
+            "SELECT * FROM jobs WHERE id = ?", (row["job_id"],)
+        ).fetchone()
+        if job is None:  # pragma: no cover - jobs are never deleted
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        stored = ModelDefinition(document=json.loads(job["model_json"]))
+        _, request_sha = self._canonical_request(principal, payload, stored)
+        return self._replay(connection, row, request_sha)
 
     def _replay(self, connection, row, request_sha: str) -> dict[str, Any]:
         if row["request_sha256"] != request_sha or row["job_id"] is None:

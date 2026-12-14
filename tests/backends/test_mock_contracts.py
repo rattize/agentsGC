@@ -159,9 +159,12 @@ def test_backend_level_lane_defaults_apply_to_every_model() -> None:
         assert document["resources"]["peak_vram_mib"] == 2048
 
 
-def test_disabled_mock_backend_is_not_constructed() -> None:
+def test_disabled_mock_backend_advertises_disabled_models() -> None:
     settings = mock_settings(list(MOCK_MODELS), enabled=False)
-    assert build_adapters(settings) == {}
+    adapters = build_adapters(settings)
+    assert set(adapters) == {"mock"}
+    documents = adapters["mock"].describe()
+    assert documents and all(item["availability"] == "disabled" for item in documents)
 
 
 def test_unknown_backend_type_is_ignored() -> None:

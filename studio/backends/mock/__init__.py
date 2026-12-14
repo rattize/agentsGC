@@ -134,6 +134,7 @@ class MockAdapter:
     def __init__(self, backend_id: str, settings: Mapping[str, object]) -> None:
         self._backend_id = backend_id
         self._settings = dict(settings)
+        self._enabled = bool(settings.get("enabled", True))
         self._declarations = self._parse_models(settings.get("models"))
         self._documents = tuple(self._document(item) for item in self._declarations)
         self._declared_ids = frozenset(item.model_id for item in self._declarations)
@@ -210,7 +211,7 @@ class MockAdapter:
             "backend_id": self._backend_id,
             "modality": spec["modality"],
             "installation": "installed",
-            "availability": "ready",
+            "availability": "ready" if self._enabled else "disabled",
             "mock": True,
             "input_schema": parameter_schema("MockParameters"),
             "resources": {
@@ -226,14 +227,19 @@ class MockAdapter:
         return tuple(deepcopy(dict(document)) for document in self._documents)
 
     async def health(self) -> LiteralHealth:
-        return "ok"
+        return "ok" if self._enabled else "offline"
 
     # -- lifecycle ------------------------------------------------------
     async def load(self, plan: Plan) -> None:
+        self._require_enabled()
         if plan.reuse_key in self._loaded:
             return
         self._loaded.add(plan.reuse_key)
         self._load_counts[plan.reuse_key] = self._load_counts.get(plan.reuse_key, 0) + 1
+
+    def _require_enabled(self) -> None:
+        if not self._enabled:
+            raise RuntimeFault("MODEL_UNAVAILABLE", "The mock backend is disabled")
 
     async def unload(self) -> None:
         self._loaded.clear()
@@ -280,6 +286,7 @@ class MockAdapter:
         return prompt, seed, str(simulate)
 
     async def run(self, plan: Plan, emit: Emit) -> Result:
+        self._require_enabled()
         self._check_cancelled(plan.fence)
         if plan.model_id not in self._declared_ids:
             raise RuntimeFault("MODEL_UNAVAILABLE", "The requested model is not served")
