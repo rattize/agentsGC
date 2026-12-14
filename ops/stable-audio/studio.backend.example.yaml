@@ -1,0 +1,32 @@
+# Stable Audio backend configuration example.
+#
+# The adapter is disabled by default.  Enabling it requires an
+# operator-provisioned *dedicated* Stable Audio instance; the existing
+# service must stay untouched and independently usable.
+#
+# Copy the ``backends`` block into the protected managed configuration.  The
+# token file must contain only the bearer token and must be readable by the
+# Studio service user (mode 0600).  Never place a plaintext token here.
+
+backends:
+  stable-audio:
+    type: http
+    driver: stable-audio
+    enabled: false
+    # Dedicated loopback instance, not the existing shared service.
+    base_url: http://127.0.0.1:8321
+    token_file: /etc/creation-studio/stable-audio.token
+    # The systemd unit Runtime may stop after an unverified cancellation.
+    unit: creation-stable-audio.service
+    # Adapter-specific request settings.
+    request_timeout_seconds: 5
+    service_max_duration: 30
+    poll_interval_seconds: 0.5
+    cancel_confirm_seconds: 10
+    # The model is only advertised as ready after the operator records a
+    # measured peak and marks the instance ready.  Replace this example value
+    # with the A16 measurement for the dedicated instance.
+    installation: installed
+    availability: unqualified
+    peak_vram_mib: 5120
+    timeout_seconds: 600
