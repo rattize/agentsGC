@@ -907,7 +907,11 @@ def _terminal_fault(document: Mapping[str, object], state: str) -> RuntimeFault:
     if code in ("cancelled", "canceled"):
         return _cancelled_fault()
     if state == "interrupted" or code == "interrupted":
-        return RuntimeFault("interrupted", "The upstream job was interrupted")
+        # docs/BACKEND_SPEC.md asks for error.code=interrupted, but the public
+        # ErrorCode enum has no such value.  The contract is authoritative, so
+        # the distinction is carried in the sanitised message instead of
+        # emitting an invalid code.
+        return RuntimeFault("UPSTREAM_ERROR", "The upstream job was interrupted")
     return RuntimeFault("UPSTREAM_ERROR", "The audio service reported a failed job")
 
 

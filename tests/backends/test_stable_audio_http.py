@@ -533,7 +533,7 @@ async def test_missing_artifact_metadata_is_invalid(tmp_path) -> None:
     [
         ("failed", "UPSTREAM_ERROR"),
         ("cancelled", "CANCELLED"),
-        ("interrupted", "interrupted"),
+        ("interrupted", "UPSTREAM_ERROR"),
     ],
 )
 async def test_terminal_job_states(tmp_path, state: str, code: str) -> None:

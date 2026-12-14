@@ -108,3 +108,12 @@ are discarded and the job terminates `CANCELLED` with zero artifacts.
 Tombstoned assets remain referenced by a `SUCCEEDED` job for provenance, as
 `Job.artifact_ids` must stay non-empty; their endpoints return 404 and physical
 GC is deferred.
+
+## D15 — Upstream `interrupted` code
+
+`docs/BACKEND_SPEC.md` describes `failed/error.code=interrupted` for the Stable
+Audio adapter, but `ErrorCode` in `contracts/schemas/types.json` does not define
+`interrupted`.  The contract is authoritative: the adapter raises
+`RuntimeFault("UPSTREAM_ERROR", "The upstream job was interrupted")` so the job
+record stays schema-valid and the distinction survives in the sanitised
+message.  Adding the code requires the contract change procedure.
