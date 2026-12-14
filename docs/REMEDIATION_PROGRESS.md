@@ -17,7 +17,7 @@ edited.
 | W4 Backends Stable Audio qualification | CS-13, CS-21 (adapter docs) | `fix/w4-backends` | merged (`908bdcc`) |
 | W3 Assets, body limits, storage, provenance, GC | CS-06, CS-07, CS-08, CS-12, CS-16 | `fix/w3-storage` | merged (`c1ee4eb`) |
 | W5 Bundled UX + stdio MCP | CS-14 (web), CS-15, CS-20 (MCP) | `fix/w5-clients` | merged (`cb28b31`) |
-| W6 Integration QA / release gate | CS-19, all cross-cutting | `fix/w6-qa` | in progress |
+| W6 Integration QA / release gate | CS-19, all cross-cutting | `fix/w6-qa` | merged (`0043b62`) |
 | Maintainer wiring | CS-04/CS-13 health + binding, CS-14 Core, CS-21 decisions | `main` | merged (`8da60ae`, `0193875`, `b0da94c`) |
 
 ## Work package results
@@ -61,8 +61,14 @@ the fix; all standard runs are offline, model-free and do not use CUDA.
   reference, inlines waveform PNGs by content, enforces the real 512 KiB cap,
   and rejects insecure token files. Tests: `mcp/tests/`, `web/src/**/*.test.*`.
 - **W6 (CS-19)** — browser evidence requires Chromium and Firefox, process-level
-  regressions, real stdio MCP coverage, OpenAPI operation/status/header matrix
-  and CI wiring. See the W6 report below.
+  regressions, real stdio MCP coverage, an OpenAPI operation/status/header
+  matrix and CI wiring.  Chromium and Firefox both pass at 1280×900 and
+  480×800; the standard suite includes the real stdio MCP subprocess.  The
+  matrix found KI-3 (503 without `Retry-After`), fixed in `2f1c805` with a
+  regression for MODEL_UNAVAILABLE and DISK_FULL.  KI-4 (documented but
+  unreachable `getSession` 403) is an informational contract over-declaration.
+  Tests: `tests/integration/{test_process_lifecycle,test_audit_regressions,
+  test_openapi_matrix}.py`, `tests/e2e/`.
 
 ## Maintainer decisions recorded during remediation
 
