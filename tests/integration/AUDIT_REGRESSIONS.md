@@ -46,8 +46,8 @@ implementation.  Standard runs are offline and model-free.
 
 ## Reported gaps (not weakened)
 
-- `test_openapi_matrix.py::test_503_responses_include_the_contractual_retry_after`
-  is a strict `xfail`: the contract requires `Retry-After` on 503 and the Core
-  paths do not set it (KI-3).
+- KI-3 is fixed: every 503 carries the contractual `Retry-After`, and
+  `test_503_responses_include_the_contractual_retry_after` now asserts it for
+  both `submitJob` (MODEL_UNAVAILABLE) and `importAsset` (DISK_FULL).
 - `getSession` documents a 403 that has no reachable request path (KI-4); the
   matrix records it as an over-declaration rather than fabricating a 403.

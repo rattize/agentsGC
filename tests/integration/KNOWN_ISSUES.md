@@ -24,21 +24,20 @@ Defects found by the Integration QA role.  Entries are fixed by the owning role
   state; a genuinely different body still yields `409 IDEMPOTENCY_CONFLICT`.
 - **Regression test:** `tests/integration/test_failures.py::test_idempotency_replay_after_model_removal`.
 
-## Open issues found by the W6 matrix
+## Resolved during the W6 integration
 
-### KI-3 — 503 Unavailable responses omit the contractual Retry-After (P2)
+### KI-3 — 503 Unavailable responses omitted the contractual Retry-After (was P2)
 
-- **Owner:** Core (`studio/core/jobs.py`, `studio/core/assets.py`,
-  `studio/api/errors.py`).
+- **Owner:** Core (`studio/api/errors.py`).
 - **Contract:** `contracts/openapi.yaml` defines the shared `Unavailable`
   response with a `Retry-After` header for both `submitJob` and `importAsset`.
-- **Observed:** `POST /v1/jobs` with a disabled `stable-audio` backend returns
-  `503 MODEL_UNAVAILABLE` and `POST /v1/assets` with a full store returns
-  `503 DISK_FULL`; neither response carries `Retry-After`.
-- **Reproduction:** `tests/integration/test_openapi_matrix.py::test_503_responses_include_the_contractual_retry_after`
-  (strict `xfail` until Core fixes it). The main matrix records the two gaps
-  instead of silently accepting them.
-- **Do not fix here:** the Integration QA role does not edit application code.
+- **Fix:** the public error handlers add `Retry-After: 5` to every 503 unless a
+  handler supplied a more specific value.  `MODEL_UNAVAILABLE` and `DISK_FULL`
+  now satisfy the contract.
+- **Regression test:** `tests/integration/test_openapi_matrix.py::test_503_responses_include_the_contractual_retry_after`
+  asserts the header for a disabled model and a full store.
+
+## Open issues found by the W6 matrix
 
 ### KI-4 — getSession documents a 403 that no request can reach (informational)
 
@@ -57,4 +56,4 @@ Defects found by the Integration QA role.  Entries are fixed by the owning role
 | A14 MCP stdio | **Executed in the release gate** | `mcp/` is part of the repository; `(cd mcp && uv sync --locked)` then `uv run pytest tests/e2e/test_mcp_stdio.py -q`. The CI release job runs the same real stdio subprocess E2E. |
 | A15 real Stable Audio | **Not executed** | Fixture-only coverage in `tests/backends/test_stable_audio_http.py`; a real instance is an operator-provisioned wave-3 gate. |
 | A16 real GPU / NVML / systemd | **Never executed** | See the operator conditions in `tests/integration/ACCEPTANCE_MATRIX.md`. |
-| Physical asset GC | Deferred | Tombstoned assets keep their files by design (`docs/ASSET_SPEC.md`); only orphan/staging recovery is implemented. |
+| Physical asset GC | **Implemented** | Deletion tombstones the row and reclaims the object after in-flight readers finish, retries pending unlinks on restart, and accounts for quarantine capacity. |

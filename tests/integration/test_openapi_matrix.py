@@ -42,15 +42,6 @@ from tests.integration.support import (
 HTTP_METHODS = {"get", "post", "put", "patch", "delete"}
 ALLOWED_ORIGIN = "http://127.0.0.1:5173"
 
-#: Reported application defect: the contract declares Retry-After on the
-#: ``Unavailable`` response, but the Core 503 MODEL_UNAVAILABLE/DISK_FULL paths
-#: do not set it.  The narrow xfail below keeps the gap visible without
-#: weakening every other header assertion.
-KNOWN_HEADER_GAPS = {
-    ("submitJob", 503, "retry-after"),
-    ("importAsset", 503, "retry-after"),
-}
-
 #: The contract declares 403 on getSession, but authentication only has 401
 #: (missing/invalid) and 200 (valid) outcomes; no request reaches a scope check.
 #: Reported as an informational contract over-declaration in KNOWN_ISSUES.md.
@@ -138,7 +129,6 @@ class Recorder:
         self.operations = _operations(api)
         self.records: list[tuple[str, int]] = []
         self.header_names: set[str] = set()
-        self.contract_gaps: list[tuple[str, int, str]] = []
 
     def probe(
         self,
@@ -159,12 +149,6 @@ class Recorder:
                 f"{operation_id} expected {expected}, got {status}: {response.text[:500]}"
             )
         for header in _required_headers(self.api, operation, status):
-            if (operation_id, status, header) in KNOWN_HEADER_GAPS:
-                # Recorded as a reported Core defect (see KNOWN_ISSUES.md):
-                # the OpenAPI Unavailable response requires Retry-After but the
-                # MODEL_UNAVAILABLE/DISK_FULL paths do not set it yet.
-                self.contract_gaps.append((operation_id, status, header))
-                continue
             assert header in {name.lower() for name in response.headers}, (
                 f"{operation_id} {status} is missing {header}: {dict(response.headers)}"
             )
@@ -968,24 +952,11 @@ def test_every_openapi_operation_status_and_required_header(tmp_path: Path) -> N
         assert header in observed_headers, header
     assert "x-content-type-options" in observed_headers
 
-    # The only documented headers not asserted are the two reported 503 gaps.
-    gaps = set(recorder.contract_gaps) | set(limited.contract_gaps) | set(disabled.contract_gaps)
-    assert gaps <= KNOWN_HEADER_GAPS
-    assert gaps == KNOWN_HEADER_GAPS
-
     # The matrix itself is the assertion: every recorded response was checked
     # against its operation's documented statuses and required headers.
     assert len(records) >= 70
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "REPORTED DEFECT (Core): OpenAPI Unavailable requires Retry-After, but "
-        "503 MODEL_UNAVAILABLE/DISK_FULL do not set it.  See "
-        "tests/integration/KNOWN_ISSUES.md."
-    ),
-)
 def test_503_responses_include_the_contractual_retry_after(tmp_path: Path) -> None:
     api = _openapi()
     recorder = Recorder(api)
@@ -1004,4 +975,15 @@ def test_503_responses_include_the_contractual_retry_after(tmp_path: Path) -> No
             parameters={"prompt": "chime"},
         )
         recorder.probe("submitJob", response, expected=503)
+        assert response.headers.get("retry-after")
+
+    config["limits"]["store_bytes"] = 2
+    config["limits"]["reserve_bytes"] = 1
+    config_path = write_config(tmp_path / "full.yaml", config)
+    with running_app(tmp_path / "full", config=config, config_path=config_path) as (
+        client,
+        _container,
+    ):
+        response = _import(client, "matrix-retry-after-02", fixtures.png_checkerboard())
+        recorder.probe("importAsset", response, expected=503)
         assert response.headers.get("retry-after")

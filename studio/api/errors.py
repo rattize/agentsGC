@@ -86,16 +86,24 @@ def _request_id(request: Request) -> str:
     return getattr(request.state, "request_id", str(uuid.uuid4()))
 
 
+def _public_headers(status: int, headers: Mapping[str, str] | None) -> dict[str, str]:
+    """Add headers the public contract requires for a status code."""
+    resolved = dict(headers or {})
+    if status == 401:
+        resolved.setdefault("WWW-Authenticate", "Bearer")
+    if status == 503:
+        # OpenAPI ``Unavailable`` requires Retry-After (seconds).
+        resolved.setdefault("Retry-After", "5")
+    return resolved
+
+
 def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ApiError)
     async def handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
-        headers = dict(exc.headers)
-        if exc.status == 401:
-            headers.setdefault("WWW-Authenticate", "Bearer")
         return JSONResponse(
             status_code=exc.status,
             content=error_payload(_request_id(request), exc.code, exc.message, exc.details),
-            headers=headers,
+            headers=_public_headers(exc.status, exc.headers),
         )
 
     @app.exception_handler(RequestValidationError)
@@ -123,15 +131,12 @@ def install_error_handlers(app: FastAPI) -> None:
         request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
         status = exc.status_code if exc.status_code in STATUS_CODES else 500
-        headers = dict(getattr(exc, "headers", None) or {})
-        if status == 401:
-            headers.setdefault("WWW-Authenticate", "Bearer")
         return JSONResponse(
             status_code=status,
             content=error_payload(
                 _request_id(request), STATUS_CODES[status], GENERIC_MESSAGES[status]
             ),
-            headers=headers,
+            headers=_public_headers(status, getattr(exc, "headers", None)),
         )
 
     @app.exception_handler(Exception)
