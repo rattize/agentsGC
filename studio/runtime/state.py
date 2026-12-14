@@ -1,0 +1,75 @@
+"""Runtime state vocabulary and the warm-worker record.
+
+The state is *derived* from the quarantine flag, observation health, the worker
+and the latest sample instead of being stored as a mutable enum.  That removes
+a whole class of "state says IDLE but a worker is running" bugs.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from studio.runtime.nvml import Sample
+
+IDLE = "IDLE"
+OFFLINE = "OFFLINE"
+RESERVED = "RESERVED"
+RESIDENT_IDLE = "RESIDENT_IDLE"
+DRAINING = "DRAINING"
+BLOCKED_EXTERNAL = "BLOCKED_EXTERNAL"
+BLOCKED_THERMAL = "BLOCKED_THERMAL"
+QUARANTINED = "QUARANTINED"
+
+GPU_STATES = (
+    OFFLINE,
+    IDLE,
+    RESERVED,
+    RESIDENT_IDLE,
+    DRAINING,
+    BLOCKED_EXTERNAL,
+    BLOCKED_THERMAL,
+    QUARANTINED,
+)
+
+# Fence phases.  Only the terminal ones release the fence.
+PENDING = "PENDING"
+LOADING = "LOADING"
+RUNNING = "RUNNING"
+FINISHING = "FINISHING"
+FINISHED = "FINISHED"
+CANCELLED = "CANCELLED"
+FAILED = "FAILED"
+TERMINAL_PHASES = frozenset({FINISHED, CANCELLED, FAILED})
+
+
+@dataclass
+class Worker:
+    """A managed worker process currently owning (part of) the GPU."""
+
+    reuse_key: str
+    generation: int
+    fence: str | None = None
+    last_fence: str | None = None
+    job_id: str | None = None
+    idle_deadline: float | None = None
+    resident_mib: int | None = None
+    pre_load_free_mib: int | None = None
+    pids: frozenset[int] = field(default_factory=frozenset)
+    healthy: bool = True
+
+
+@dataclass(frozen=True)
+class Transition:
+    """One audit entry.  ``reason`` is a short public string, never a path."""
+
+    at: float
+    state: str
+    reason: str | None
+
+
+def external_compute_count(sample: Sample | None, managed_pids: frozenset[int]) -> int | None:
+    """Compute PIDs on the device that do not belong to our managed unit."""
+
+    if sample is None:
+        return None
+    return len(sample.compute_pids - managed_pids)
