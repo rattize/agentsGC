@@ -36,13 +36,17 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        container.start()
+        # Startup order from docs/GPU_LIFECYCLE.md: acquire the host lock and
+        # verify/reclaim managed workers first, then reconcile staging and mark
+        # interrupted jobs, then release slots and start dispatching.
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
         try:
             await container.runtime.start()
         except RuntimeFault as fault:
             container.mark_runtime_degraded(fault.code)
         except Exception:
             container.mark_runtime_degraded("INTERNAL")
+        container.start()
         container.dispatcher.start()
         try:
             yield

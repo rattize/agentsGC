@@ -87,3 +87,24 @@ Sessions are stored as SHA-256 digests with an expiry timestamp.  Resolving a
 session re-checks `principals.active`, so token rotation or principal removal
 invalidates sessions on restart.  `DELETE /v1/session` is cookie-only; Bearer
 returns `403`.
+
+## D13 — Startup order
+
+The ASGI lifespan follows `docs/GPU_LIFECYCLE.md`: create the data directory,
+`runtime.start()` (host lock, managed-unit reclaim, NVML reconcile), then
+`container.start()` (migrations, catalog sync, staging reconciliation,
+`INTERRUPTED/RESTARTED`, slot release), then the dispatcher.  If
+`runtime.start()` fails, the process continues in a degraded CPU-only mode and
+the dispatcher blocks every GPU claim until a restart passes startup
+reconciliation.  A second Core is refused by the host `flock`; its degraded
+dispatcher still serves CPU/mock work and read endpoints.
+
+## D14 — Job artifact ownership
+
+Artifact bytes are placed by `ObjectStore` before the success CAS, and the DB
+rows (job state, assets, parents, tags, inspections, slot release) are written
+in one transaction.  If the CAS loses to a concurrent cancel, the placed files
+are discarded and the job terminates `CANCELLED` with zero artifacts.
+Tombstoned assets remain referenced by a `SUCCEEDED` job for provenance, as
+`Job.artifact_ids` must stay non-empty; their endpoints return 404 and physical
+GC is deferred.
