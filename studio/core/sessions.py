@@ -34,13 +34,14 @@ class SessionStore:
         expires = issued + timedelta(seconds=self._settings.auth.session_ttl_seconds)
         with self._db.transaction() as connection:
             connection.execute(
-                "INSERT INTO sessions(token_hash, principal_id, issued_at, expires_at)"
-                " VALUES (?, ?, ?, ?)",
+                "INSERT INTO sessions(token_hash, principal_id, issued_at, expires_at,"
+                " credential_digest) VALUES (?, ?, ?, ?, ?)",
                 (
                     hash_token(token),
                     principal.id,
                     format_timestamp(issued),
                     format_timestamp(expires),
+                    principal.token_sha256,
                 ),
             )
         return token
@@ -50,7 +51,8 @@ class SessionStore:
             return None
         with self._db.connect() as connection:
             row = connection.execute(
-                "SELECT principal_id, expires_at FROM sessions WHERE token_hash = ?",
+                "SELECT principal_id, expires_at, credential_digest FROM sessions"
+                " WHERE token_hash = ?",
                 (hash_token(token),),
             ).fetchone()
             if row is None:
@@ -68,7 +70,15 @@ class SessionStore:
                     "DELETE FROM sessions WHERE token_hash = ?", (hash_token(token),)
                 )
                 return None
-        return self._settings.principal(row["principal_id"])
+        principal = self._settings.principal(row["principal_id"])
+        if principal is None:
+            return None
+        # A rotated token invalidates every session created with the old one.
+        stored = row["credential_digest"]
+        if stored is not None and stored != principal.token_sha256:
+            self.revoke(token)
+            return None
+        return principal
 
     def revoke(self, token: str) -> None:
         with self._db.transaction() as connection:

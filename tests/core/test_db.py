@@ -12,8 +12,9 @@ from studio.core.db import Database
 
 def test_migrations_apply_once(tmp_path: Path) -> None:
     database = Database(tmp_path / "studio.db")
-    assert database.initialize() == 1
-    assert database.initialize() == 1
+    latest = max(version for version, _ in database.migrations())
+    assert database.initialize() == latest
+    assert database.initialize() == latest
     with database.connect() as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1

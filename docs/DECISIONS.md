@@ -83,10 +83,11 @@ project, as required by `docs/API_SPEC.md`.
 
 ## D12 — Session revocation
 
-Sessions are stored as SHA-256 digests with an expiry timestamp.  Resolving a
-session re-checks `principals.active`, so token rotation or principal removal
-invalidates sessions on restart.  `DELETE /v1/session` is cookie-only; Bearer
-returns `403`.
+Sessions are stored as SHA-256 digests with an expiry timestamp and the digest
+of the credential that created them.  Resolving a session re-checks
+`principals.active` and the current `token_sha256`, so token rotation or
+principal removal invalidates existing sessions on the next request.
+`DELETE /v1/session` is cookie-only; Bearer returns `403`.
 
 ## D13 — Startup order
 
