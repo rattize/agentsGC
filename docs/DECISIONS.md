@@ -133,3 +133,51 @@ still requires `project_id`, `parameters` and `idempotency_key`.
 to the SPA and keeps the JSON error envelope, and unknown static paths fall back
 to `index.html` for client-side routing.  In production the same origin is
 either this process or a static reverse proxy in front of it.
+
+## D18 — Data-root lifetime exclusion
+
+A Core process holds an exclusive `flock` on `<data_dir>/studio.lock` from
+before migrations until shutdown.  A second Core on the same data root refuses
+to start and never touches the store (no recovery, no slot release, no API).
+The GPU host lock is separate, so a different data root can still serve
+CPU/mock work when GPU ownership is unavailable.
+
+## D19 — One deadline and cancellation ordering
+
+The job deadline is computed once at claim and shared by preparation,
+admission, execution, validation, artifact collection and the success CAS.  A
+persisted cancel intent wins over a simultaneous deadline; a timeout never
+overwrites `CANCELLING`.  `CLEANUP_UNVERIFIED` is the only failure that may
+override a cancel intent, and it keeps the slot assigned while the GPU is
+quarantined.
+
+## D20 — Immutable queued snapshot
+
+A queued job carries a fingerprint of the model document, backend settings and
+runtime profile that affect execution.  At claim the fingerprint is recomputed;
+a mismatch or an unavailable model terminates `MODEL_UNAVAILABLE` before any
+inference call.  Unrelated configuration changes do not block the job.
+
+## D21 — Verified bytes and physical reclamation
+
+Generated and imported bytes are validated from a Core-owned copy before any
+DB row is committed; adapter metadata cannot override Core-derived inspection
+values.  Uploads are read under a byte cap and streamed to an isolated file.
+Deletion tombstones the row, keeps provenance, removes preview references, and
+reclaims the object file after in-flight streams finish, retrying on restart.
+The earlier "GC deferred" note was wrong; `ASSET_SPEC.md` remains the
+authority.
+
+## D22 — Backend/profile ownership binding
+
+Each enabled GPU backend has exactly one dedicated managed unit, device UUID
+and loopback endpoint.  Runtime validates the mapping at startup and refuses
+incomplete/duplicate bindings; it never stops an unassigned unit.  The Stable
+Audio adapter exposes its configured binding for this validation.
+
+## D23 — MCP model reference
+
+`submit_job` publishes a mutually exclusive model reference: either
+`model: {id, version}` or the `model_id` + `model_version` pair, one of them
+required.  `inspect_asset` selects the first PNG preview by content/MIME
+(including `kind="waveform"`) within the 512 KiB cap.

@@ -89,6 +89,42 @@ cd mcp && uv sync --locked && uv run pytest
 0600 ファイルのパス）だけを受け取る。クライアント設定例は
 [mcp/clients/](mcp/clients/) にある。
 
+### curl での操作例
+
+```sh
+API=http://127.0.0.1:8765
+TOKEN=fixture-operator-token-0000000000000001
+
+# セッション cookie（ブラウザー相当。Origin は設定の許可リストと一致させる）
+curl -s -c /tmp/studio.cookies -X POST "$API/v1/session" \
+  -H 'content-type: application/json' -H "Origin: $API" \
+  -d "{\"token\":\"$TOKEN\"}"
+
+# Bearer でモデル一覧と GPU 状態
+curl -s "$API/v1/models" -H "Authorization: Bearer $TOKEN"
+curl -s "$API/v1/gpu" -H "Authorization: Bearer $TOKEN"
+
+# 生成を受理し、完了までポーリング
+JOB=$(curl -s -X POST "$API/v1/jobs" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -H 'Idempotency-Key: curl-example-0001' \
+  -d '{"project_id":"demo","model":{"id":"mock-image","version":"1"},"parameters":{"prompt":"sunrise","seed":12}}' \
+  | python -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+curl -s "$API/v1/jobs/$JOB" -H "Authorization: Bearer $TOKEN"
+
+# 成果物のメタデータとバイト（Range 可）
+ASSET=$(curl -s "$API/v1/jobs/$JOB" -H "Authorization: Bearer $TOKEN" \
+  | python -c 'import json,sys; print(json.load(sys.stdin)["artifact_ids"][0])')
+curl -s "$API/v1/assets/$ASSET" -H "Authorization: Bearer $TOKEN"
+curl -s "$API/v1/assets/$ASSET/content" -H "Authorization: Bearer $TOKEN" -o /tmp/asset.png
+curl -s -H "Range: bytes=0-15" "$API/v1/assets/$ASSET/content" \
+  -H "Authorization: Bearer $TOKEN" -o /tmp/asset.part
+```
+
+`Authorization` と cookie は併用しない。cookie を使う変更系は完全一致の
+`Origin` が必要で、Bearer は Origin 不要。
+
 ## 仕様の静的検証
 
 ```sh

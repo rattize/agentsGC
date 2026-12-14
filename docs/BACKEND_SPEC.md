@@ -19,7 +19,7 @@ Runtime.start はホストロックを得て管理プロファイルを照合。
 |---|---|
 | 診断 | GET /health と Bearer GET /models。cached と CUDA を検査し、model repo/revision・実装 revision・service_max_duration を突き合わせる。 |
 | Submit | Bearer POST /audio/generate、JSON Content-Length 必須で 16 KiB 以下。model=medium、mode=text-to-audio。duration、seed、steps、ogg を許可。上限 30 秒と service_max_duration の小さい方。低い上限はモデル記述に反映する。 |
-| Poll | GET /jobs/{job_id}。queued/running の stage と completed_steps を進捗に変換し、terminal は succeeded/failed/cancelled。上流の interrupted は failed/error.code=interrupted として判別する。 |
+| Poll | GET /jobs/{job_id}。queued/running の stage と completed_steps を進捗に変換し、terminal は succeeded/failed/cancelled。上流の interrupted は failed として判別する。公開 `ErrorCode` に `interrupted` が無いため、Studio は `UPSTREAM_ERROR` とサニタイズ済みメッセージに写像する（[DECISIONS](DECISIONS.md) D15）。 |
 | Cancel | POST /jobs/{job_id}/cancel → GET で終端確認。上流の state と Studio のフェンスは別。期限内に確認できなければ専用 unit を停止する。 |
 | Collect | GET /artifacts/{job_id}/metadata と許可形式で /artifacts/{job_id}?format=wav または ogg。メタデータの path/download_url は使わず、自前の固定パスで取得し、サイズと音声ヘッダを検証する。WAV を source、OGG を derived とし、実効 seed と revision を保存する。 |
 | Release | POST /models/unload は 409 の可能性があり、現行実装は torch のキャッシュ解放を含む。確実な切替・異常回収には管理対象プロセスの停止と検証を用いる。 |
