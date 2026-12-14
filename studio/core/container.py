@@ -1,9 +1,9 @@
 """Composition root.
 
 ``Container`` owns the process-wide singletons: settings, database, clock,
-adapters, runtime, registry, rate limiter and session store.  API modules never
-construct these themselves, which keeps tests able to swap a fake clock or a
-fixture runtime.
+object store, adapters, runtime, registry, job/asset repositories, rate limiter,
+session store and dispatcher.  API modules never construct these themselves,
+which keeps tests able to swap a fake clock or a fixture runtime.
 """
 
 from __future__ import annotations
@@ -14,13 +14,17 @@ from collections.abc import Mapping
 
 from studio.backends import build_adapters
 from studio.contracts.adapter import Adapter
+from studio.core.assets import AssetRepository
 from studio.core.clock import Clock, SystemClock
 from studio.core.config import Settings
 from studio.core.db import Database
+from studio.core.dispatch import Dispatcher
+from studio.core.jobs import JobRepository
 from studio.core.ratelimit import RateLimiter
 from studio.core.registry import ModelRegistry
 from studio.core.sessions import SessionStore
 from studio.runtime import build_runtime
+from studio.storage.objects import ObjectStore
 
 SECRET_FILE = "secret.key"
 
@@ -35,6 +39,27 @@ class Container:
         self.registry = ModelRegistry.from_adapters(self.adapters, settings.models)
         self.limiter = RateLimiter(self.clock)
         self.sessions = SessionStore(self.db, self.clock, settings)
+        self.objects = ObjectStore(settings.data_dir, settings.limits)
+        self.jobs = JobRepository(
+            self.db,
+            settings,
+            self.registry,
+            self.limiter,
+            self.clock,
+            cursor_secret=lambda: self.cursor_secret,
+            objects=self.objects,
+        )
+        self.assets = AssetRepository(
+            self.db,
+            settings,
+            self.objects,
+            self.limiter,
+            self.clock,
+            cursor_secret=lambda: self.cursor_secret,
+        )
+        self.dispatcher = Dispatcher(self)
+        self.runtime_degraded = False
+        self.runtime_error: str | None = None
         self._cursor_secret: bytes | None = settings.cursor_secret
         self._started = False
 
@@ -42,9 +67,19 @@ class Container:
     def start(self) -> None:
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         self.db.initialize()
+        self.objects.ensure_layout()
         self._cursor_secret = self._cursor_secret or self._load_or_create_secret()
         self.sync_catalog()
+        self.jobs.recover_after_restart()
         self._started = True
+
+    def mark_runtime_degraded(self, code: str) -> None:
+        self.runtime_degraded = True
+        self.runtime_error = code
+
+    async def aclose(self) -> None:
+        await self.dispatcher.close()
+        self._started = False
 
     def close(self) -> None:
         self._started = False

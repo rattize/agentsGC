@@ -44,7 +44,22 @@ async def get_gpu_status(
     auth: AuthContext = Depends(require_scope("read")),
     container: Container = Depends(get_container),
 ) -> dict[str, Any]:
-    document = normalise_gpu(await container.runtime.status())
+    if container.runtime_degraded:
+        document = dict(DEFAULTS)
+        document["state"] = (
+            "QUARANTINED" if container.runtime_error == "CLEANUP_UNVERIFIED" else "OFFLINE"
+        )
+        document["simulated"] = bool(container.settings.runtime.get("simulated", False))
+        document["device_uuid"] = container.settings.runtime.get("device_uuid")
+        document["reason"] = container.runtime_error
+        return document
+    try:
+        raw = await container.runtime.status()
+    except Exception:
+        document = dict(DEFAULTS)
+        document["reason"] = "runtime_unavailable"
+        return document
+    document = normalise_gpu(raw)
     active_job_id = document.get("active_job_id")
     if active_job_id:
         with container.db.connect() as connection:

@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from studio.api import build_router
 from studio.api.errors import install_error_handlers, install_middleware
 from studio.api.fake import build_fake_router
+from studio.contracts.runtime import RuntimeFault
 from studio.core.config import Settings, load_settings
 from studio.core.container import Container
 
@@ -36,11 +37,21 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         container.start()
-        await container.runtime.start()
+        try:
+            await container.runtime.start()
+        except RuntimeFault as fault:
+            container.mark_runtime_degraded(fault.code)
+        except Exception:
+            container.mark_runtime_degraded("INTERNAL")
+        container.dispatcher.start()
         try:
             yield
         finally:
-            await container.runtime.close()
+            await container.dispatcher.close()
+            try:
+                await container.runtime.close()
+            except Exception:
+                pass
             container.close()
 
     application = FastAPI(
