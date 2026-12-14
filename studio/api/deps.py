@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from fastapi import Depends, Request
@@ -102,3 +103,14 @@ def project_filter(
 
 def client_host(request: Request) -> str:
     return request.client.host if request.client else "unknown"
+
+
+UUID_V4 = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+
+
+def validate_uuid(value: str, what: str = "id") -> str:
+    if not UUID_V4.match(value):
+        raise ApiError(422, "INVALID_INPUT", f"{what} is not valid")
+    return value

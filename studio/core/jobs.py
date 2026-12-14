@@ -1,0 +1,904 @@
+"""Durable job queue, claims, cancellation and recovery.
+
+All state changes are conditional ``UPDATE`` statements executed inside a short
+``BEGIN IMMEDIATE`` transaction.  Inference, file I/O and network calls never
+run inside a transaction; the dispatcher owns those.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+
+from jsonschema import Draft202012Validator
+
+from studio.api.errors import ApiError
+from studio.contracts.runtime import Plan, Progress
+from studio.core.clock import Clock, format_timestamp, parse_timestamp
+from studio.core.config import Principal, Settings
+from studio.core.db import Database
+from studio.core.ratelimit import RateLimiter
+from studio.core.registry import ModelDefinition, ModelRegistry
+from studio.storage.objects import ObjectStore
+
+TRANSITIONS_PATH = (
+    Path(__file__).resolve().parents[2] / "contracts" / "interfaces" / "job-transitions.json"
+)
+
+NON_TERMINAL = (
+    "QUEUED",
+    "PREPARING",
+    "LOADING",
+    "RUNNING",
+    "POST_PROCESSING",
+    "CANCELLING",
+)
+TERMINAL = ("SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED")
+RUNNING_STATES = ("PREPARING", "LOADING", "RUNNING", "POST_PROCESSING")
+PRIORITY_RANK = {"interactive": 0, "normal": 1}
+PROGRESS_INTERVAL = 1.0
+_UNSET = object()
+
+
+def load_transitions() -> dict[str, list[str]]:
+    return json.loads(TRANSITIONS_PATH.read_text(encoding="utf-8"))
+
+
+TRANSITIONS: dict[str, list[str]] = load_transitions()
+
+
+def canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def json_sha256(value: object) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def apply_defaults(value: Any, schema: Mapping[str, Any] | None) -> Any:
+    """Return a copy of ``value`` with JSON Schema defaults filled in."""
+    if not isinstance(schema, Mapping):
+        return value
+    if isinstance(value, dict):
+        properties = schema.get("properties") or {}
+        result = dict(value)
+        for name, subschema in properties.items():
+            if name not in result and isinstance(subschema, Mapping) and "default" in subschema:
+                result[name] = json.loads(json.dumps(subschema["default"]))
+            if name in result:
+                result[name] = apply_defaults(result[name], subschema)
+        return result
+    if isinstance(value, list):
+        items = schema.get("items")
+        if isinstance(items, Mapping):
+            return [apply_defaults(item, items) for item in value]
+    return value
+
+
+def check_defined_keys(value: Any, schema: Mapping[str, Any] | None, path: str = "") -> None:
+    if not isinstance(schema, Mapping):
+        return
+    if isinstance(value, dict):
+        properties = schema.get("properties")
+        if isinstance(properties, Mapping) and properties:
+            unknown = sorted(set(value) - set(properties))
+            if unknown:
+                raise ApiError(
+                    422,
+                    "INVALID_INPUT",
+                    "The request is not valid",
+                    details={
+                        "errors": [
+                            {
+                                "path": f"{path}/{name}".lstrip("/"),
+                                "reason": "undefined parameter",
+                            }
+                            for name in unknown[:8]
+                        ]
+                    },
+                )
+            for name, child in value.items():
+                check_defined_keys(child, properties.get(name), f"{path}/{name}")
+    elif isinstance(value, list):
+        items = schema.get("items")
+        if isinstance(items, Mapping):
+            for index, child in enumerate(value):
+                check_defined_keys(child, items, f"{path}/{index}")
+
+
+def check_finite(value: Any, path: str = "") -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ApiError(
+            422,
+            "INVALID_INPUT",
+            "The request is not valid",
+            details={"errors": [{"path": path.lstrip("/"), "reason": "non-finite number"}]},
+        )
+    if isinstance(value, dict):
+        for name, child in value.items():
+            check_finite(child, f"{path}/{name}")
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            check_finite(child, f"{path}/{index}")
+
+
+def normalise_parameters(model: ModelDefinition, parameters: object) -> dict[str, Any]:
+    if not isinstance(parameters, dict):
+        raise ApiError(422, "INVALID_INPUT", "parameters must be an object")
+    check_finite(parameters, "parameters")
+    document = apply_defaults(parameters, model.input_schema)
+    check_defined_keys(document, model.input_schema, "parameters")
+    try:
+        Draft202012Validator(dict(model.input_schema)).validate(document)
+    except Exception as exc:  # jsonschema.ValidationError
+        path = "parameters/" + "/".join(str(part) for part in getattr(exc, "absolute_path", ()))
+        raise ApiError(
+            422,
+            "INVALID_INPUT",
+            "The request is not valid",
+            details={"errors": [{"path": path, "reason": str(getattr(exc, "message", "invalid"))}]},
+        ) from None
+    return dict(document)
+
+
+@dataclass(frozen=True)
+class Claim:
+    job_id: str
+    fence: str
+    slot_id: str
+    lane: str
+    claimed_monotonic: float
+
+
+class _NoSlot(Exception):
+    """Internal: the conditional claim lost the race."""
+
+
+class JobRepository:
+    def __init__(
+        self,
+        db: Database,
+        settings: Settings,
+        registry: ModelRegistry,
+        limiter: RateLimiter,
+        clock: Clock,
+        *,
+        cursor_secret: Callable[[], bytes],
+        objects: ObjectStore | None = None,
+    ) -> None:
+        self._db = db
+        self._settings = settings
+        self._registry = registry
+        self._limiter = limiter
+        self._clock = clock
+        self._cursor_secret = cursor_secret
+        self._objects = objects
+        self._progress_marks: dict[tuple[str, str], tuple[str, float]] = {}
+
+    # -- submission -----------------------------------------------------
+    def submit(
+        self, principal: Principal, payload: Mapping[str, Any], idempotency_key: str
+    ) -> dict[str, Any]:
+        settings = self._settings
+        project_id = str(payload.get("project_id", ""))
+        if project_id not in principal.projects or settings.project(project_id) is None:
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        if not settings.may_generate(principal, project_id):
+            raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
+
+        model_ref = payload.get("model") or {}
+        model = self._registry.get(str(model_ref.get("id", "")), str(model_ref.get("version", "")))
+        if model is None:
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        if not model.reusable():
+            raise ApiError(503, "MODEL_UNAVAILABLE", "The requested model is unavailable")
+        backend = settings.backends.get(model.backend_id)
+        if backend is None or backend.get("enabled", True) is False:
+            raise ApiError(503, "MODEL_UNAVAILABLE", "The requested model is unavailable")
+
+        parameters = normalise_parameters(model, payload.get("parameters", {}))
+        requested_priority = str(payload.get("priority", "normal"))
+        priority = requested_priority if requested_priority in PRIORITY_RANK else "normal"
+        if priority == "interactive" and principal.role != "operator":
+            priority = "normal"
+        input_ids = [str(value) for value in payload.get("input_asset_ids") or ()]
+        if len(input_ids) > 8:
+            raise ApiError(422, "INVALID_INPUT", "Too many input assets")
+        request = {
+            "project_id": project_id,
+            "model": {"id": model.id, "version": model.version},
+            "parameters": parameters,
+            "input_asset_ids": input_ids,
+            "priority": priority,
+        }
+        request_sha = json_sha256(request)
+
+        with self._db.connect() as connection:
+            replay = self._idempotency_row(connection, principal.id, idempotency_key)
+            if replay is not None:
+                return self._replay(connection, replay, request_sha)
+
+        retry_after = self._limiter.check(
+            "generate", principal.id, settings.limits.generate_per_minute
+        )
+        if retry_after is not None:
+            raise ApiError(
+                429,
+                "RATE_LIMITED",
+                "Too many requests",
+                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+            )
+
+        now = self._clock.now()
+        created = format_timestamp(now)
+        deadline = None
+        if model.lane == "gpu":
+            deadline = format_timestamp(now + timedelta(seconds=settings.limits.gpu_wait_seconds))
+
+        with self._db.transaction() as connection:
+            replay = self._idempotency_row(connection, principal.id, idempotency_key)
+            if replay is not None:
+                return self._replay(connection, replay, request_sha)
+            self._validate_inputs(connection, project_id, input_ids)
+            self._check_queue_limits(connection, principal.id)
+            accept_seq = int(
+                connection.execute("SELECT COALESCE(MAX(accept_seq), 0) FROM jobs").fetchone()[0]
+            ) + 1
+            job_id = str(uuid.uuid4())
+            connection.execute(
+                "INSERT INTO jobs("
+                " id, project_id, principal_id, accept_seq, model_id, model_version,"
+                " model_digest, model_json, backend_id, modality, mock, lane, state,"
+                " priority, priority_rank, revision, wait_reason, progress_json,"
+                " error_json, parameters_json, request_json, input_count, fence,"
+                " timeout_seconds, wait_deadline_at, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, 0,"
+                " NULL, ?, NULL, ?, ?, ?, NULL, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    project_id,
+                    principal.id,
+                    accept_seq,
+                    model.id,
+                    model.version,
+                    model.digest(),
+                    canonical_json(model.to_public()),
+                    model.backend_id,
+                    model.modality,
+                    1 if model.mock else 0,
+                    model.lane,
+                    priority,
+                    PRIORITY_RANK[priority],
+                    canonical_json({"stage": "queued", "percent": None}),
+                    canonical_json(parameters),
+                    canonical_json(request),
+                    len(input_ids),
+                    model.timeout_seconds,
+                    deadline,
+                    created,
+                    created,
+                ),
+            )
+            for ordinal, asset_id in enumerate(input_ids):
+                connection.execute(
+                    "INSERT INTO job_inputs(job_id, asset_id, ordinal) VALUES (?, ?, ?)",
+                    (job_id, asset_id, ordinal),
+                )
+            connection.execute(
+                "INSERT INTO idempotency("
+                " principal_id, operation, key, request_sha256, job_id, asset_id, created_at"
+                ") VALUES (?, 'submit', ?, ?, ?, NULL, ?)",
+                (principal.id, idempotency_key, request_sha, job_id, created),
+            )
+            row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._document(connection, row)
+
+    def _idempotency_row(self, connection, principal_id: str, key: str):
+        return connection.execute(
+            "SELECT request_sha256, job_id, asset_id FROM idempotency"
+            " WHERE principal_id = ? AND operation = 'submit' AND key = ?",
+            (principal_id, key),
+        ).fetchone()
+
+    def _replay(self, connection, row, request_sha: str) -> dict[str, Any]:
+        if row["request_sha256"] != request_sha or row["job_id"] is None:
+            raise ApiError(
+                409, "IDEMPOTENCY_CONFLICT", "The idempotency key was reused for another request"
+            )
+        job = connection.execute("SELECT * FROM jobs WHERE id = ?", (row["job_id"],)).fetchone()
+        if job is None:  # pragma: no cover - jobs are never deleted
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        return self._document(connection, job)
+
+    def _validate_inputs(self, connection, project_id: str, input_ids: Sequence[str]) -> None:
+        for asset_id in input_ids:
+            row = connection.execute(
+                "SELECT project_id, tombstone_at FROM assets WHERE id = ?", (asset_id,)
+            ).fetchone()
+            if (
+                row is None
+                or row["project_id"] != project_id
+                or row["tombstone_at"] is not None
+            ):
+                raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+
+    def _check_queue_limits(self, connection, principal_id: str) -> None:
+        placeholders = ",".join("?" for _ in NON_TERMINAL)
+        total = int(
+            connection.execute(
+                f"SELECT COUNT(*) FROM jobs WHERE state IN ({placeholders})", NON_TERMINAL
+            ).fetchone()[0]
+        )
+        mine = int(
+            connection.execute(
+                f"SELECT COUNT(*) FROM jobs WHERE principal_id = ? AND state IN ({placeholders})",
+                (principal_id, *NON_TERMINAL),
+            ).fetchone()[0]
+        )
+        if (
+            total >= self._settings.limits.queue_total
+            or mine >= self._settings.limits.queue_per_principal
+        ):
+            raise ApiError(
+                429,
+                "QUEUE_FULL",
+                "The job queue is full",
+                headers={"Retry-After": "30"},
+            )
+
+    # -- documents ------------------------------------------------------
+    def _document(self, connection, row) -> dict[str, Any]:
+        input_ids = [
+            item["asset_id"]
+            for item in connection.execute(
+                "SELECT asset_id FROM job_inputs WHERE job_id = ? ORDER BY ordinal",
+                (row["id"],),
+            )
+        ]
+        artifact_ids = [
+            item["id"]
+            for item in connection.execute(
+                "SELECT id FROM assets WHERE job_id = ? AND role <> 'preview'"
+                " ORDER BY ordinal",
+                (row["id"],),
+            )
+        ]
+        return {
+            "id": row["id"],
+            "project_id": row["project_id"],
+            "principal_id": row["principal_id"],
+            "model": {"id": row["model_id"], "version": row["model_version"]},
+            "modality": row["modality"],
+            "revision": int(row["revision"]),
+            "state": row["state"],
+            "mock": bool(row["mock"]),
+            "priority": row["priority"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "parameters": json.loads(row["parameters_json"]),
+            "input_asset_ids": input_ids,
+            "artifact_ids": artifact_ids,
+            "wait_reason": row["wait_reason"],
+            "progress": json.loads(row["progress_json"]),
+            "error": json.loads(row["error_json"]) if row["error_json"] else None,
+        }
+
+    def public(self, job_id: str) -> dict[str, Any] | None:
+        with self._db.connect() as connection:
+            row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+            return self._document(connection, row)
+
+    def state_of(self, job_id: str) -> str | None:
+        with self._db.connect() as connection:
+            row = connection.execute(
+                "SELECT state FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            return None if row is None else str(row["state"])
+
+    def row(self, job_id: str):
+        with self._db.connect() as connection:
+            return connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+
+    def _visible(self, connection, principal: Principal, job_id: str):
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None or not self._settings.may_read(principal, row["project_id"]):
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        return row
+
+    # -- reads ----------------------------------------------------------
+    def get(self, principal: Principal, job_id: str) -> dict[str, Any]:
+        with self._db.connect() as connection:
+            row = self._visible(connection, principal, job_id)
+            return self._document(connection, row)
+
+    def list(
+        self,
+        principal: Principal,
+        project_id: str,
+        state: str | None,
+        limit: int,
+        cursor: str | None,
+    ) -> dict[str, Any]:
+        if project_id not in principal.projects or self._settings.project(project_id) is None:
+            raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+        scope = {"kind": "jobs", "project": project_id, "state": state}
+        after: int | None = None
+        if cursor is not None:
+            from studio.core import cursor as cursors
+
+            try:
+                payload = cursors.decode(self._cursor_secret(), cursor, scope=scope)
+            except cursors.InvalidCursor:
+                raise ApiError(422, "INVALID_INPUT", "The cursor is not valid") from None
+            raw = payload.get("after")
+            if not isinstance(raw, int) or isinstance(raw, bool):
+                raise ApiError(422, "INVALID_INPUT", "The cursor is not valid")
+            after = raw
+        query = "SELECT * FROM jobs WHERE project_id = ?"
+        parameters: list[Any] = [project_id]
+        if state is not None:
+            query += " AND state = ?"
+            parameters.append(state)
+        if after is not None:
+            query += " AND accept_seq < ?"
+            parameters.append(after)
+        query += " ORDER BY accept_seq DESC LIMIT ?"
+        parameters.append(limit + 1)
+        with self._db.connect() as connection:
+            rows = connection.execute(query, parameters).fetchall()
+            page = rows[:limit]
+            items = [self._document(connection, row) for row in page]
+        next_cursor = None
+        if len(rows) > limit and page:
+            from studio.core import cursor as cursors
+
+            next_cursor = cursors.encode(
+                self._cursor_secret(), {**scope, "after": int(page[-1]["accept_seq"])}
+            )
+        return {"items": items, "next_cursor": next_cursor}
+
+    # -- transitions ----------------------------------------------------
+    def _assert_transition(self, expected_states: Iterable[str], new_state: str) -> None:
+        for state in expected_states:
+            if new_state not in TRANSITIONS.get(state, ()):
+                raise ValueError(f"invalid job transition {state} -> {new_state}")
+
+    def _transition(
+        self,
+        connection,
+        job_id: str,
+        expected_states: Sequence[str],
+        new_state: str,
+        *,
+        fence: str | None = None,
+        error: object = _UNSET,
+        progress: object = _UNSET,
+        wait_reason: object = _UNSET,
+        clear_fence: bool = False,
+    ) -> bool:
+        self._assert_transition(expected_states, new_state)
+        assignments = ["state = ?", "revision = revision + 1", "updated_at = ?"]
+        values: list[Any] = [new_state, format_timestamp(self._clock.now())]
+        if error is not _UNSET:
+            assignments.append("error_json = ?")
+            values.append(None if error is None else canonical_json(error))
+        if progress is not _UNSET:
+            assignments.append("progress_json = ?")
+            values.append(canonical_json(progress))
+        if wait_reason is not _UNSET:
+            assignments.append("wait_reason = ?")
+            values.append(wait_reason)
+        if clear_fence:
+            assignments.append("fence = NULL")
+        placeholders = ",".join("?" for _ in expected_states)
+        query = (
+            f"UPDATE jobs SET {', '.join(assignments)}"
+            f" WHERE id = ? AND state IN ({placeholders})"
+        )
+        values.extend([job_id, *expected_states])
+        if fence is not None:
+            query += " AND fence = ?"
+            values.append(fence)
+        result = connection.execute(query, values)
+        return result.rowcount == 1
+
+    def _release_slot(self, connection, job_id: str) -> None:
+        connection.execute(
+            "UPDATE slots SET job_id = NULL, fence = NULL WHERE job_id = ?", (job_id,)
+        )
+
+    # -- cancellation ---------------------------------------------------
+    def request_cancel(self, principal: Principal, job_id: str) -> dict[str, Any]:
+        with self._db.transaction() as connection:
+            row = self._visible(connection, principal, job_id)
+            project_id = row["project_id"]
+            allowed = row["principal_id"] == principal.id or (
+                principal.role == "operator" and project_id in principal.projects
+            )
+            if not allowed:
+                raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
+            state = row["state"]
+            if state == "QUEUED":
+                self._transition(connection, job_id, ("QUEUED",), "CANCELLED")
+            elif state in RUNNING_STATES:
+                self._transition(connection, job_id, (state,), "CANCELLING")
+            current = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._document(connection, current)
+
+    # -- dispatcher support ---------------------------------------------
+    def free_slots(self, lane: str) -> list[str]:
+        with self._db.connect() as connection:
+            return [
+                str(row["slot_id"])
+                for row in connection.execute(
+                    "SELECT slot_id FROM slots WHERE lane = ? AND job_id IS NULL"
+                    " ORDER BY slot_id",
+                    (lane,),
+                )
+            ]
+
+    def claim(self, lane: str, slot_id: str, *, update_policy: bool = True) -> Claim | None:
+        now = format_timestamp(self._clock.now())
+        try:
+            with self._db.transaction() as connection:
+                candidates = connection.execute(
+                    "SELECT id, priority, accept_seq FROM jobs WHERE lane = ? AND state = 'QUEUED'"
+                    " ORDER BY priority_rank, accept_seq",
+                    (lane,),
+                ).fetchall()
+                if not candidates:
+                    return None
+                policy = connection.execute(
+                    "SELECT interactive_streak FROM lane_policy WHERE lane = ?", (lane,)
+                ).fetchone()
+                streak = int(policy["interactive_streak"]) if policy else 0
+                selected = candidates[0]
+                if streak >= 3:
+                    normal = next(
+                        (item for item in candidates if item["priority"] == "normal"), None
+                    )
+                    if normal is not None:
+                        selected = normal
+                        streak = 0
+                    else:
+                        streak += 1
+                elif selected["priority"] == "interactive":
+                    streak += 1
+                else:
+                    streak = 0
+                fence = str(uuid.uuid4())
+                slot = connection.execute(
+                    "UPDATE slots SET job_id = ?, fence = ? WHERE slot_id = ? AND job_id IS NULL",
+                    (selected["id"], fence, slot_id),
+                )
+                if slot.rowcount != 1:
+                    raise _NoSlot()
+                updated = connection.execute(
+                    "UPDATE jobs SET state = 'PREPARING', fence = ?, revision = revision + 1,"
+                    " wait_reason = NULL, updated_at = ?"
+                    " WHERE id = ? AND state = 'QUEUED'",
+                    (fence, now, selected["id"]),
+                )
+                if updated.rowcount != 1:
+                    raise _NoSlot()
+                if update_policy:
+                    connection.execute(
+                        "UPDATE lane_policy SET interactive_streak = ? WHERE lane = ?",
+                        (streak, lane),
+                    )
+                return Claim(
+                    job_id=str(selected["id"]),
+                    fence=fence,
+                    slot_id=slot_id,
+                    lane=lane,
+                    claimed_monotonic=self._clock.monotonic(),
+                )
+        except _NoSlot:
+            return None
+
+    def note_claim(self, job_id: str, lane: str) -> None:
+        """Record an admitted claim in the fairness policy."""
+        with self._db.transaction() as connection:
+            row = connection.execute(
+                "SELECT priority FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return
+            if row["priority"] == "interactive":
+                connection.execute(
+                    "UPDATE lane_policy SET interactive_streak = interactive_streak + 1"
+                    " WHERE lane = ?",
+                    (lane,),
+                )
+            else:
+                connection.execute(
+                    "UPDATE lane_policy SET interactive_streak = 0 WHERE lane = ?", (lane,)
+                )
+
+    def build_plan(self, claim: Claim) -> Plan:
+        with self._db.connect() as connection:
+            row = connection.execute(
+                "SELECT * FROM jobs WHERE id = ?", (claim.job_id,)
+            ).fetchone()
+            if row is None:  # pragma: no cover - claimed rows exist
+                raise ApiError(404, "NOT_FOUND", "The requested resource was not found")
+            inputs: dict[str, Path] = {}
+            for item in connection.execute(
+                "SELECT ji.asset_id, a.storage_key FROM job_inputs ji"
+                " JOIN assets a ON a.id = ji.asset_id"
+                " WHERE ji.job_id = ? ORDER BY ji.ordinal",
+                (claim.job_id,),
+            ):
+                if self._objects is not None:
+                    inputs[str(item["asset_id"])] = self._objects.object_path(item["storage_key"])
+        model_document = json.loads(row["model_json"])
+        resources = model_document.get("resources") or {}
+        peak = resources.get("peak_vram_mib")
+        load_settings = json_sha256(self._settings.backends.get(row["backend_id"], {}))
+        reuse_payload = {
+            "backend_id": row["backend_id"],
+            "profile": str(self._settings.runtime.get("mode", "")),
+            "model_id": row["model_id"],
+            "model_version": row["model_version"],
+            "lane": row["lane"],
+            "peak_vram_mib": peak,
+            "load_settings": load_settings,
+        }
+        staging = (
+            self._objects.new_staging(claim.fence)
+            if self._objects is not None
+            else Path("/nonexistent")
+        )
+        return Plan(
+            job_id=claim.job_id,
+            fence=claim.fence,
+            backend_id=row["backend_id"],
+            model_id=row["model_id"],
+            model_version=row["model_version"],
+            reuse_key=json_sha256(reuse_payload),
+            lane=row["lane"],
+            peak_vram_mib=int(peak) if peak is not None else None,
+            timeout_seconds=int(row["timeout_seconds"]),
+            parameters=json.loads(row["parameters_json"]),
+            inputs=inputs,
+            staging=staging,
+        )
+
+    def requeue(self, job_id: str, fence: str, wait_reason: str) -> bool:
+        with self._db.transaction() as connection:
+            changed = self._transition(
+                connection,
+                job_id,
+                ("PREPARING",),
+                "QUEUED",
+                fence=fence,
+                wait_reason=wait_reason,
+                clear_fence=True,
+            )
+            if changed:
+                self._release_slot(connection, job_id)
+            return changed
+
+    def mark_post_processing(self, job_id: str, fence: str) -> bool:
+        with self._db.transaction() as connection:
+            row = connection.execute(
+                "SELECT state FROM jobs WHERE id = ? AND fence = ?", (job_id, fence)
+            ).fetchone()
+            if row is None:
+                return False
+            state = str(row["state"])
+            if state in ("PREPARING", "LOADING"):
+                if not self._transition(connection, job_id, (state,), "RUNNING", fence=fence):
+                    return False
+                state = "RUNNING"
+            if state != "RUNNING":
+                return False
+            return self._transition(
+                connection, job_id, ("RUNNING",), "POST_PROCESSING", fence=fence
+            )
+
+    def fail(self, job_id: str, fence: str | None, code: str, message: str) -> bool:
+        with self._db.transaction() as connection:
+            changed = self._transition(
+                connection,
+                job_id,
+                NON_TERMINAL,
+                "FAILED",
+                fence=fence,
+                error={"code": code, "message": message},
+                clear_fence=True,
+            )
+            if changed:
+                self._release_slot(connection, job_id)
+            return changed
+
+    def finish_cancelled(self, job_id: str, fence: str | None) -> bool:
+        with self._db.transaction() as connection:
+            changed = self._transition(
+                connection,
+                job_id,
+                ("CANCELLING",),
+                "CANCELLED",
+                fence=fence,
+                clear_fence=True,
+                error=None,
+                progress={"stage": "cancelled", "percent": None},
+            )
+            if changed:
+                self._release_slot(connection, job_id)
+            return changed
+
+    def cancelling_jobs(self) -> list[dict[str, Any]]:
+        with self._db.connect() as connection:
+            return [
+                {"id": row["id"], "fence": row["fence"]}
+                for row in connection.execute(
+                    "SELECT id, fence FROM jobs WHERE state = 'CANCELLING'"
+                )
+                if row["fence"]
+            ]
+
+    def expire_wait_deadlines(self, now) -> list[str]:
+        with self._db.transaction() as connection:
+            rows = connection.execute(
+                "SELECT id, wait_deadline_at FROM jobs"
+                " WHERE state = 'QUEUED' AND wait_deadline_at IS NOT NULL"
+            ).fetchall()
+            expired = [
+                row["id"]
+                for row in rows
+                if parse_timestamp(row["wait_deadline_at"]) <= now
+            ]
+            for job_id in expired:
+                self._transition(
+                    connection,
+                    job_id,
+                    ("QUEUED",),
+                    "FAILED",
+                    error={"code": "RESOURCE_WAIT_EXPIRED", "message": "The GPU wait expired"},
+                )
+            return expired
+
+    def record_progress(self, job_id: str, fence: str, progress: Progress) -> bool:
+        monotonic = self._clock.monotonic()
+        with self._db.transaction() as connection:
+            row = connection.execute(
+                "SELECT state, fence, progress_json FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if row is None or row["fence"] != fence:
+                return False
+            state = str(row["state"])
+            if state in TERMINAL:
+                return False
+            current = json.loads(row["progress_json"])
+            changed_state = False
+            if progress.phase == "RUNNING" and state in ("PREPARING", "LOADING"):
+                if not self._transition(connection, job_id, (state,), "RUNNING", fence=fence):
+                    return False
+                state = "RUNNING"
+                changed_state = True
+            stage = str(progress.stage)
+            percent = progress.percent
+            if percent is not None:
+                if not isinstance(percent, (int, float)) or isinstance(percent, bool):
+                    return False
+                percent = float(percent)
+                if not math.isfinite(percent):
+                    return False
+                percent = max(0.0, min(100.0, percent))
+            current_percent = current.get("percent")
+            if stage == current.get("stage"):
+                if percent is None and current_percent is None:
+                    return False
+                if (
+                    percent is not None
+                    and current_percent is not None
+                    and percent <= float(current_percent)
+                ):
+                    return False
+            if not changed_state:
+                mark = self._progress_marks.get((job_id, fence))
+                if (
+                    mark is not None
+                    and mark[0] == stage
+                    and monotonic - mark[1] < PROGRESS_INTERVAL
+                ):
+                    return False
+            connection.execute(
+                "UPDATE jobs SET progress_json = ?, revision = revision + 1, updated_at = ?"
+                " WHERE id = ? AND fence = ?",
+                (
+                    canonical_json({"stage": stage, "percent": percent}),
+                    format_timestamp(self._clock.now()),
+                    job_id,
+                    fence,
+                ),
+            )
+            self._progress_marks[(job_id, fence)] = (stage, monotonic)
+            return True
+
+    # -- recovery -------------------------------------------------------
+    def recover_after_restart(self) -> dict[str, Any]:
+        summary: dict[str, Any] = {
+            "interrupted": 0,
+            "queued": 0,
+            "slots_released": 0,
+            "staging_removed": 0,
+            "orphans": {},
+        }
+        with self._db.transaction() as connection:
+            placeholders = ",".join("?" for _ in RUNNING_STATES + ("CANCELLING",))
+            rows = connection.execute(
+                f"SELECT id FROM jobs WHERE state IN ({placeholders})",
+                (*RUNNING_STATES, "CANCELLING"),
+            ).fetchall()
+            for row in rows:
+                if self._transition(
+                    connection,
+                    row["id"],
+                    RUNNING_STATES + ("CANCELLING",),
+                    "INTERRUPTED",
+                    error={"code": "RESTARTED", "message": "Interrupted"},
+                    clear_fence=True,
+                ):
+                    summary["interrupted"] += 1
+            summary["queued"] = int(
+                connection.execute("SELECT COUNT(*) FROM jobs WHERE state = 'QUEUED'").fetchone()[0]
+            )
+            released = connection.execute(
+                "UPDATE slots SET job_id = NULL, fence = NULL WHERE job_id IS NOT NULL"
+            )
+            summary["slots_released"] = released.rowcount
+            connection.execute("UPDATE jobs SET fence = NULL WHERE fence IS NOT NULL")
+            connection.execute(
+                "INSERT INTO audit_log(at, principal_id, kind, detail_json) VALUES (?, NULL, ?, ?)",
+                (
+                    format_timestamp(self._clock.now()),
+                    "startup_recovery",
+                    canonical_json(
+                        {
+                            "interrupted": summary["interrupted"],
+                            "queued": summary["queued"],
+                            "slots_released": summary["slots_released"],
+                        }
+                    ),
+                ),
+            )
+        if self._objects is not None:
+            summary["staging_removed"] = self._objects.cleanup_all_staging()
+            with self._db.connect() as connection:
+                known = [
+                    str(row["storage_key"])
+                    for row in connection.execute("SELECT storage_key FROM assets")
+                ]
+            summary["orphans"] = self._objects.recover_orphans(known)
+            if summary["orphans"].get("quarantined"):
+                self.audit(
+                    "orphan_quarantine",
+                    detail={"quarantined": int(summary["orphans"]["quarantined"])},
+                )
+        return summary
+
+    # -- audit ----------------------------------------------------------
+    def audit(
+        self, kind: str, *, principal_id: str | None = None, detail: Mapping[str, Any] | None = None
+    ) -> None:
+        with self._db.transaction() as connection:
+            connection.execute(
+                "INSERT INTO audit_log(at, principal_id, kind, detail_json) VALUES (?, ?, ?, ?)",
+                (
+                    format_timestamp(self._clock.now()),
+                    principal_id,
+                    kind,
+                    canonical_json(dict(detail or {})),
+                ),
+            )

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from studio.api import catalog, gpu, projects, session
+from studio.api import assets, catalog, gpu, jobs, projects, session
 
 
 def build_router() -> APIRouter:
@@ -17,4 +17,6 @@ def build_router() -> APIRouter:
     router.include_router(projects.router)
     router.include_router(catalog.router)
     router.include_router(gpu.router)
+    router.include_router(jobs.router)
+    router.include_router(assets.router)
     return router
