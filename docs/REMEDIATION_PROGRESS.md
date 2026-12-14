@@ -102,3 +102,26 @@ uv run --locked --no-sync pytest -q
 
 Plus the isolated commands in `audit/TEST_RESULTS.md`, the wheel-from-empty-dir
 check, and explicit Chromium + Firefox browser results.
+
+## Final gate results
+
+At `f161e81` (after the W6 merge and the 503 header correction):
+
+- `contracts/validate.py`: **OK**.
+- `uv run --locked --no-sync pytest -q`: **583 passed, 4 skipped**; the four
+  skips are the opt-in browser cases.
+- `CREATION_BROWSER_TESTS=1`: **4 passed** — Chromium and Firefox at both
+  1280×900 and 480×800.
+- `(cd mcp && uv run --locked --no-sync pytest -q)`: **123 passed**.
+- `(cd web && npm run typecheck && npm run build && npm test)`: **54 passed**.
+- Wheel built, unpacked into a temporary directory and run from an empty
+  working directory: migration, one mock job and `studio.core.config digest`
+  from stdin all succeeded.
+- `ruff --select F821`: clean.  The repository-wide default `ruff check` still
+  reports the pre-existing FastAPI `B008` and blind-except patterns; no new
+  `F821` remains and CI does not run that ad hoc rule set.
+
+Still unverified: A16 real GPU/NVML/systemd measurements, real Stable Audio
+qualification, GitHub Actions execution, and product-specific MCP clients.
+`systemd-analyze verify ops/runtime/creation-gpu-worker.service` remains a
+static-only check because the example worker executable is not installed.
