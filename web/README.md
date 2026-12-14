@@ -24,7 +24,7 @@ build` does not need the contracts directory; never edit it by hand.
 ## Run against the API
 
 The GUI uses relative `/v1` URLs.  In development Vite proxies `/v1` to
-`http://127.0.0.1:8766` (see `vite.config.ts`), so the browser still sees a
+`http://127.0.0.1:8765` (see `vite.config.ts`), so the browser still sees a
 single origin.  Run the API from the repository root:
 
 ```sh
@@ -32,7 +32,7 @@ single origin.  Run the API from the repository root:
 CREATION_DATA_DIR=/tmp/creation-studio \
 CREATION_CONFIG=config/studio.yaml \
 CREATION_PROFILE=mock \
-uv run uvicorn studio.app:app --host 127.0.0.1 --port 8766
+uv run uvicorn studio.app:app --host 127.0.0.1 --port 8765
 ```
 
 The test-only contract-shaped server is also supported:
@@ -41,7 +41,7 @@ The test-only contract-shaped server is also supported:
 CREATION_DATA_DIR=/tmp/creation-studio \
 CREATION_CONFIG=config/studio.yaml \
 CREATION_PROFILE=fake-api \
-uv run uvicorn studio.app:app --host 127.0.0.1 --port 8766
+uv run uvicorn studio.app:app --host 127.0.0.1 --port 8765
 ```
 
 Then:
@@ -54,8 +54,9 @@ Sign in with the development operator token from `config/tokens.example`
 (`fixture-operator-token-0000000000000001`).  The login form exchanges it for
 a 12-hour HttpOnly session cookie; the token itself is never persisted.
 
-`config/studio.yaml` allows exactly `http://127.0.0.1:5173` and
-`http://localhost:5173` as origins.  If you change the dev port, update the
+`config/studio.yaml` allows the Vite dev origins (`http://127.0.0.1:5173`,
+`http://localhost:5173`) and the direct same-origin API origins
+(`http://127.0.0.1:8765`, `http://localhost:8765`).  If you change the dev port, update the
 configuration (or use SSH local port forwarding, which keeps the loopback
 origin).
 

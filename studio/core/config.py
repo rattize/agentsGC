@@ -115,6 +115,7 @@ class Settings:
     runtime: Mapping[str, object] = field(default_factory=dict)
     models: tuple[Mapping[str, object], ...] = ()
     cursor_secret: bytes | None = None
+    allowed_hosts: tuple[str, ...] = ()
     raw: Mapping[str, object] = field(default_factory=dict)
 
     def project(self, project_id: str) -> Project | None:
@@ -393,6 +394,24 @@ def load_settings(
         except ValueError as exc:
             raise ConfigError("cursor_secret must be hexadecimal") from exc
 
+    hosts_raw = effective.get("allowed_hosts")
+    if hosts_raw is None:
+        if profile in ("mock", "fake-api"):
+            allowed_hosts = ("127.0.0.1", "localhost", "testserver")
+        else:
+            allowed_hosts = ()
+    elif isinstance(hosts_raw, list) and all(isinstance(host, str) for host in hosts_raw):
+        allowed_hosts = tuple(hosts_raw)
+    else:
+        raise ConfigError("allowed_hosts must be a string list")
+    if profile == "managed":
+        # Cookie writes fail closed: a managed deployment must name its exact
+        # Host and Origin instead of inheriting development defaults.
+        if not allowed_hosts:
+            raise ConfigError("managed profile requires a non-empty allowed_hosts list")
+        if not auth.allowed_origins:
+            raise ConfigError("managed profile requires a non-empty auth.allowed_origins list")
+
     return Settings(
         profile=profile,
         data_dir=data_dir,
@@ -403,6 +422,7 @@ def load_settings(
         runtime=runtime,
         models=models,
         cursor_secret=cursor_secret,
+        allowed_hosts=allowed_hosts,
         raw=effective,
     )
 

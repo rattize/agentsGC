@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
+from studio.app import create_app
 from studio.core.config import FIXTURE_TOKENS
 from tests.core.conftest import assert_schema
 
@@ -176,3 +179,27 @@ def test_origin_required_for_configured_deployments(make_client) -> None:
         assert client.delete(
             "/v1/session", headers={"Origin": "http://127.0.0.1:5173"}
         ).status_code == 204
+
+
+def test_unlisted_host_is_rejected(make_client) -> None:
+    with make_client() as client:
+        response = client.get("/v1/projects", headers={"Host": "unlisted.invalid"})
+        assert response.status_code == 400
+        assert response.json()["code"] == "INVALID_INPUT"
+
+
+def test_shipped_config_allows_direct_same_origin_login(tmp_path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    app = create_app(
+        data_dir=tmp_path / "data",
+        config_path=repo_root / "config" / "studio.yaml",
+        profile="mock",
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/session",
+            json={"token": FIXTURE_TOKENS["operator"]},
+            headers={"Origin": "http://127.0.0.1:8765"},
+        )
+        assert response.status_code == 200
+        assert client.get("/v1/projects").status_code == 200

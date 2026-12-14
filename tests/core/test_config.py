@@ -133,6 +133,7 @@ def test_shipped_configuration_examples_load(tmp_path: Path) -> None:
         )
         assert settings.profile == profile
         assert settings.projects
+        assert "testserver" in settings.allowed_hosts
     managed = load_settings(
         config_path=repo_root / "config" / "managed.example.yaml",
         profile="managed",
@@ -140,3 +141,35 @@ def test_shipped_configuration_examples_load(tmp_path: Path) -> None:
     )
     assert managed.runtime["mode"] == "nvml"
     assert set(managed.backends) == {"mock", "stable-audio"}
+    assert managed.allowed_hosts
+
+
+def _managed_principal() -> dict:
+    return {
+        "id": "operator",
+        "role": "operator",
+        "token_sha256": token_digest("o" * 40),
+        "projects": ["demo"],
+    }
+
+
+def test_managed_requires_host_and_origin_allowlists(tmp_path: Path) -> None:
+    path = tmp_path / "studio.yaml"
+    base = {
+        "profile": "managed",
+        "projects": [{"id": "demo", "name": "D"}],
+        "auth": {"principals": [_managed_principal()]},
+    }
+    path.write_text(yaml.safe_dump(base), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_settings(config_path=path, profile="managed", data_dir=tmp_path)
+
+    base["allowed_hosts"] = ["127.0.0.1"]
+    path.write_text(yaml.safe_dump(base), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_settings(config_path=path, profile="managed", data_dir=tmp_path)
+
+    base["auth"]["allowed_origins"] = ["https://studio.example.internal"]
+    path.write_text(yaml.safe_dump(base), encoding="utf-8")
+    settings = load_settings(config_path=path, profile="managed", data_dir=tmp_path)
+    assert settings.allowed_hosts == ("127.0.0.1",)

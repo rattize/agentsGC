@@ -109,7 +109,7 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
         application,
         json_limit=settings.limits.json_body_bytes,
         upload_limit=settings.limits.upload_bytes,
-        allowed_hosts=tuple(str(host) for host in settings.raw.get("allowed_hosts", ())),
+        allowed_hosts=settings.allowed_hosts,
     )
     application.include_router(
         build_fake_router() if profile == "fake-api" else build_router()
