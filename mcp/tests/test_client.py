@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 
 import httpx
 import pytest
@@ -66,14 +68,55 @@ def test_token_file_is_read_and_stripped(tmp_path) -> None:
 def test_token_file_rejects_control_characters(tmp_path) -> None:
     path = tmp_path / "token"
     path.write_text("header-value\ninjected", encoding="utf-8")
+    path.chmod(0o600)
     with pytest.raises(ConfigError):
         read_token_file(path)
+
+
+def test_token_file_rejects_a_group_or_world_readable_file(tmp_path) -> None:
+    path = tmp_path / "leaky-token-file"
+    path.write_text(TOKEN, encoding="utf-8")
+    path.chmod(0o644)
+    with pytest.raises(ConfigError) as excinfo:
+        read_token_file(path)
+    message = str(excinfo.value)
+    assert "group or others" in message
+    # Neither the token nor the path may leak through the error.
+    assert TOKEN not in message
+    assert str(tmp_path) not in message
+    assert "leaky-token-file" not in message
+
+
+def test_token_file_rejects_group_readable_even_without_world_bits(tmp_path) -> None:
+    path = tmp_path / "token"
+    path.write_text(TOKEN, encoding="utf-8")
+    path.chmod(0o640)
+    with pytest.raises(ConfigError, match="group or others"):
+        read_token_file(path)
+
+
+def test_token_file_rejects_a_file_owned_by_another_user(tmp_path, monkeypatch) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX ownership is not available on this platform")
+    path = tmp_path / "token"
+    path.write_text(TOKEN, encoding="utf-8")
+    path.chmod(0o600)
+    current_uid = os.geteuid()
+    monkeypatch.setattr(client_module.os, "geteuid", lambda: current_uid + 1)
+    with pytest.raises(ConfigError, match="owned by the current user"):
+        read_token_file(path)
+
+
+def test_token_file_rejects_a_directory(tmp_path) -> None:
+    with pytest.raises(ConfigError, match="regular file"):
+        read_token_file(tmp_path)
 
 
 def test_missing_token_file_does_not_echo_the_path(tmp_path) -> None:
     path = tmp_path / "do-not-print-this-path"
     with pytest.raises(ConfigError) as excinfo:
         read_token_file(path)
+    assert "could not be read" in str(excinfo.value)
     assert str(tmp_path) not in str(excinfo.value)
     assert "do-not-print-this-path" not in str(excinfo.value)
 
@@ -81,6 +124,7 @@ def test_missing_token_file_does_not_echo_the_path(tmp_path) -> None:
 def test_empty_token_file_is_rejected(tmp_path) -> None:
     path = tmp_path / "token"
     path.write_text("\n", encoding="utf-8")
+    path.chmod(0o600)
     with pytest.raises(ConfigError):
         read_token_file(path)
 
@@ -95,6 +139,7 @@ def test_load_config_requires_both_variables(tmp_path) -> None:
 def test_load_config_reads_only_the_token_file_path(tmp_path) -> None:
     path = tmp_path / "token"
     path.write_text(TOKEN, encoding="utf-8")
+    path.chmod(0o600)
     config = load_config(
         {
             "CREATION_API_BASE": BASE_URL,
@@ -106,6 +151,16 @@ def test_load_config_reads_only_the_token_file_path(tmp_path) -> None:
     assert config.base_url == BASE_URL
     assert config.token == TOKEN
     assert TOKEN not in repr(config)
+
+
+def test_load_config_rejects_an_insecure_token_file(tmp_path) -> None:
+    path = tmp_path / "token"
+    path.write_text(TOKEN, encoding="utf-8")
+    path.chmod(0o644)
+    with pytest.raises(ConfigError, match="group or others"):
+        load_config(
+            {"CREATION_API_BASE": BASE_URL, "CREATION_TOKEN_FILE": str(path)}
+        )
 
 
 def test_client_timeouts_and_redirect_policy() -> None:
@@ -202,6 +257,32 @@ async def test_overall_tool_deadline_bounds_a_stalled_call(monkeypatch) -> None:
     assert elapsed < 1.0
     assert result.is_error is True
     assert result.structured_content["code"] == "UPSTREAM_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_internal_failure_logs_and_returns_no_secret(caplog) -> None:
+    class SecretBearingFailure(Exception):
+        pass
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise SecretBearingFailure(f"upstream rejected Bearer {TOKEN}")
+
+    caplog.set_level(logging.ERROR, logger="creation_mcp.tools")
+    client = CreationClient(
+        ClientConfig(base_url=BASE_URL, token=TOKEN),
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        result = await ToolRunner(client).call("get_gpu_status", {})
+    finally:
+        await client.aclose()
+
+    assert result.is_error is True
+    assert result.structured_content["code"] == "INTERNAL"
+    assert TOKEN not in result.model_dump_json(by_alias=True)
+    assert "SecretBearingFailure" in caplog.text
+    assert TOKEN not in caplog.text
+    assert "upstream rejected" not in caplog.text
 
 
 @pytest.mark.asyncio

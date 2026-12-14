@@ -270,6 +270,50 @@ def test_stdio_handshake_tools_list_and_tool_call(mock_api, token_file) -> None:
         assert submitted_result["isError"] is False
         assert submitted_result["structuredContent"]["id"] == JOB_ID
 
+        # The documented model object alternative is accepted over stdio too.
+        process.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_job",
+                    "arguments": {
+                        "project_id": "demo",
+                        "model": {"id": "mock-image", "version": "1"},
+                        "parameters": {"prompt": "a quiet test"},
+                        "idempotency_key": "stdio-key-0002",
+                    },
+                },
+            }
+        )
+        submitted_object = process.read()
+        assert submitted_object["result"]["isError"] is False
+        assert submitted_object["result"]["structuredContent"]["id"] == JOB_ID
+
+        # An ambiguous model reference is rejected locally, before HTTP.
+        process.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "submit_job",
+                    "arguments": {
+                        "project_id": "demo",
+                        "model": {"id": "mock-image", "version": "1"},
+                        "model_id": "mock-image",
+                        "model_version": "1",
+                        "parameters": {"prompt": "a quiet test"},
+                        "idempotency_key": "stdio-key-0003",
+                    },
+                },
+            }
+        )
+        ambiguous = process.read()
+        assert ambiguous["result"]["isError"] is True
+        assert ambiguous["result"]["structuredContent"]["code"] == "INVALID_INPUT"
+
         # An error response is structured rather than a protocol failure.
         process.send(
             {
@@ -297,12 +341,18 @@ def test_stdio_handshake_tools_list_and_tool_call(mock_api, token_file) -> None:
     assert TOKEN not in stderr
     assert "Traceback" not in stderr
 
-    assert [record.path for record in mock_api.records] == ["/v1/gpu", "/v1/jobs"]
+    assert [record.path for record in mock_api.records] == [
+        "/v1/gpu",
+        "/v1/jobs",
+        "/v1/jobs",
+    ]
     assert all(
         record.headers["authorization"] == f"Bearer {TOKEN}" for record in mock_api.records
     )
     assert mock_api.records[1].headers["idempotency-key"] == "stdio-key-0001"
+    assert mock_api.records[2].headers["idempotency-key"] == "stdio-key-0002"
     assert json.loads(mock_api.records[1].body)["model"] == {"id": "mock-image", "version": "1"}
+    assert json.loads(mock_api.records[2].body)["model"] == {"id": "mock-image", "version": "1"}
 
 
 def test_server_writes_nothing_to_stdout_before_the_handshake(mock_api, token_file) -> None:
@@ -350,6 +400,29 @@ def test_missing_configuration_fails_without_stdout() -> None:
     assert code == 2
     assert remaining == []
     assert "CREATION_API_BASE is required" in stderr
+
+
+def test_insecure_token_file_fails_without_stdout_or_secrets(tmp_path) -> None:
+    insecure = tmp_path / "leaky-token-path"
+    insecure.write_text(TOKEN, encoding="utf-8")
+    insecure.chmod(0o644)
+    process = StdioProcess(
+        env=clean_env(
+            CREATION_API_BASE="http://127.0.0.1:8767",
+            CREATION_TOKEN_FILE=str(insecure),
+        )
+    )
+    try:
+        code, remaining, stderr = process.close()
+    finally:
+        if process.proc.poll() is None:  # pragma: no cover - defensive
+            process.proc.kill()
+    assert code == 2
+    assert remaining == []
+    assert "group or others" in stderr
+    assert TOKEN not in stderr
+    assert "leaky-token-path" not in stderr
+    assert str(tmp_path) not in stderr
 
 
 def test_unreadable_token_file_does_not_echo_its_path(tmp_path) -> None:

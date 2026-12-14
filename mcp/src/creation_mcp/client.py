@@ -17,8 +17,8 @@ URL and callers fetch it with their own tooling.
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
@@ -43,6 +43,7 @@ POOL_TIMEOUT_SECONDS = 2.0
 TOOL_DEADLINE_SECONDS = 45.0
 
 MAX_ERROR_BODY_BYTES = 64 * 1024
+MAX_TOKEN_FILE_BYTES = 4096
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 USER_AGENT = "creation-mcp/0.1.0"
 
@@ -108,11 +109,40 @@ def validate_base_url(raw: str) -> str:
 
 
 def read_token_file(path: str | os.PathLike[str]) -> str:
-    """Read a bearer token from a client-only file without echoing its path."""
+    """Read a bearer token from a client-only file without echoing its path.
+
+    The file must be a regular file owned by the current user with no group or
+    world permission bits (``0600``/``0400``).  Rejecting a permissive file
+    before reading keeps a leaked token from being silently accepted; the
+    failure message never contains the token or the path.
+    """
 
     try:
-        token = Path(path).read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
+        descriptor = os.open(os.fspath(path), os.O_RDONLY)
+    except (OSError, ValueError):
+        raise ConfigError("The token file could not be read") from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ConfigError("The token file must be a regular file")
+        # POSIX ownership and permission bits; Windows uses ACLs instead.
+        if os.name == "posix":
+            if info.st_uid != os.geteuid():
+                raise ConfigError("The token file must be owned by the current user")
+            if info.st_mode & 0o077:
+                raise ConfigError(
+                    "The token file must not be accessible by group or others"
+                )
+        raw = os.read(descriptor, MAX_TOKEN_FILE_BYTES + 1)
+    except OSError:
+        raise ConfigError("The token file could not be read") from None
+    finally:
+        os.close(descriptor)
+    if len(raw) > MAX_TOKEN_FILE_BYTES:
+        raise ConfigError("The token file is too large")
+    try:
+        token = raw.decode("utf-8").strip()
+    except UnicodeError:
         raise ConfigError("The token file could not be read") from None
     if not token:
         raise ConfigError("The token file is empty")

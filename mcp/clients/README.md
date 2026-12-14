@@ -99,7 +99,9 @@ verified there.  No client was left unconnected.
 
 ## Notes
 
-- Keep the token file mode `0600`; only the path is passed to the server.
+- Keep the token file mode `0600`; only the path is passed to the server.  The
+  server refuses a file with group/world permission bits or a file not owned by
+  the current user, and never prints the token or its path.
 - The server refuses `http://` bases outside loopback and never follows
   redirects.
 - stdout is protocol-only; client-side logs belong on stderr.

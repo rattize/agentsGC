@@ -35,7 +35,11 @@ Only two environment variables are read:
 | `CREATION_API_BASE` | API base URL. `https://…` anywhere, or `http://…` only for `127.0.0.1`, `::1` or `localhost`. A path prefix is allowed. Credentials, queries and fragments are rejected. |
 | `CREATION_TOKEN_FILE` | Path to a file containing the bearer token. The token itself is never read from the environment, logged, or included in tool results. |
 
-The token file should be readable only by its owner:
+The token file must be a regular file owned by the current user and, on POSIX,
+have no group or world permission bits; a `0644`/`0640` file, a file owned by
+another user, a directory, or a missing file stops the server with exit code 2
+and a message that contains neither the token nor the path. Create it with
+`install -m 600`:
 
 ```sh
 install -m 600 /dev/null ~/.config/creation-studio/token
@@ -60,7 +64,7 @@ Tool names and `operationId` bindings come from
 | `list_models` | `modality?`, `limit?`, `cursor?` | `listModels` |
 | `get_model` | `model_id`, `version` | `getModel` |
 | `get_gpu_status` | — | `getGpuStatus` |
-| `submit_job` | `project_id`, `model_id`, `model_version`, `parameters`, `input_asset_ids?`, `priority?`, `idempotency_key` | `submitJob` |
+| `submit_job` | `project_id`, one of `model: {id, version}` or `model_id` + `model_version`, `parameters`, `input_asset_ids?`, `priority?`, `idempotency_key` | `submitJob` |
 | `get_job` | `job_id` | `getJob` |
 | `list_jobs` | `project_id`, `state?`, `limit?`, `cursor?` | `listJobs` |
 | `cancel_job` | `job_id` | `cancelJob` |
@@ -71,17 +75,28 @@ Tool names and `operationId` bindings come from
 
 ### Job submission and polling
 
-`submit_job` sends the `Idempotency-Key` header and returns the `Job` as soon as
-the API accepts it (HTTP 202).  The client owns polling: call `get_job` until
-the state is terminal.  Reusing the same `idempotency_key` after an uncertain
-transport failure is safe and returns the original job.
+`submit_job` accepts exactly one model reference, published in the tool input
+schema as `oneOf` and enforced at runtime with `INVALID_INPUT`:
+
+- `model: {id, version}` (the OpenAPI `JobSubmit.model` shape), or
+- the flat `model_id` + `model_version` pair.
+
+Supplying both shapes, only one of the flat fields, or neither is rejected
+locally before any HTTP request.  `submit_job` sends the `Idempotency-Key`
+header and returns the `Job` as soon as the API accepts it (HTTP 202).  The
+client owns polling: call `get_job` until the state is terminal.  Reusing the
+same `idempotency_key` after an uncertain transport failure is safe and returns
+the original job.
 
 ### Inspecting and exporting assets
 
 - `inspect_asset` returns the API `Inspection` document with relative preview
-  `content_url` values.  With `inline_image: true` the first image preview
-  whose metadata is `image/png` and whose size is at most 512 KiB is attached
-  as MCP `ImageContent`.  Larger or non-PNG previews are returned as URLs only.
+  `content_url` values.  With `inline_image: true` the first preview whose
+  declared MIME is PNG (or unspecified/generic) and whose size is at most
+  512 KiB is confirmed from its bytes and attached as MCP `ImageContent`.
+  `kind` is not used, so waveform, spectrogram and contact-sheet PNGs are
+  eligible.  A preview explicitly declared as another type, a body without the
+  PNG signature, and any preview over the cap are returned as URLs only.
   Preview URLs from the API are never dereferenced directly: the client
   rebuilds the path from the validated preview asset id, so a foreign absolute
   URL cannot redirect the request to another host.

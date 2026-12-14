@@ -79,6 +79,31 @@ _STATE = {"type": "string", "enum": list(JOB_STATES)}
 _TAG = {"type": "string", "pattern": TAG_PATTERN}
 _PRIORITY = {"type": "string", "enum": list(PRIORITIES), "default": "normal"}
 
+# D23: submit_job accepts exactly one model reference shape.  The alternative is
+# published in the tool schema so MCP hosts can validate it before calling; the
+# runtime repeats the check because hosts are not required to validate.
+_MODEL_REFERENCE_CHOICE: Mapping[str, Any] = {
+    "description": (
+        "Provide exactly one model reference: either model: {id, version} or "
+        "the model_id + model_version pair. Supplying both or neither is invalid."
+    ),
+    "oneOf": [
+        {
+            "required": ["model"],
+            "not": {
+                "anyOf": [
+                    {"required": ["model_id"]},
+                    {"required": ["model_version"]},
+                ]
+            },
+        },
+        {
+            "required": ["model_id", "model_version"],
+            "not": {"required": ["model"]},
+        },
+    ],
+}
+
 _READ_ONLY = types.ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
 
@@ -89,6 +114,7 @@ def _tool(
     required: Sequence[str] = (),
     *,
     annotations: types.ToolAnnotations | None = _READ_ONLY,
+    extra: Mapping[str, Any] | None = None,
 ) -> types.Tool:
     schema: dict[str, Any] = {
         "type": "object",
@@ -97,6 +123,8 @@ def _tool(
     }
     if required:
         schema["required"] = list(required)
+    if extra:
+        schema.update(extra)
     return types.Tool(
         name=name,
         description=description,
@@ -166,6 +194,7 @@ TOOLS: tuple[types.Tool, ...] = (
         annotations=types.ToolAnnotations(
             readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
         ),
+        extra=_MODEL_REFERENCE_CHOICE,
     ),
     _tool(
         "get_job",
@@ -596,11 +625,20 @@ class ToolRunner:
     async def _inline_image(
         self, inspection: Mapping[str, Any]
     ) -> types.ImageContent | None:
+        """Return the first preview that is a PNG within the inline cap.
+
+        Selection follows D23: the preview ``kind`` is not used.  A preview is
+        a candidate when its declared media type is PNG (or unspecified /
+        generic) and its declared size is within the cap; the bytes are then
+        fetched with a hard limit and accepted only when both the response
+        media type and the PNG signature agree.
+        """
+
         previews = inspection.get("previews")
         if not isinstance(previews, list):
             return None
         for preview in previews:
-            if not isinstance(preview, Mapping) or preview.get("kind") != "image":
+            if not isinstance(preview, Mapping):
                 continue
             preview_id = preview.get("asset_id")
             if not isinstance(preview_id, str) or re.fullmatch(UUID_PATTERN, preview_id) is None:
@@ -611,12 +649,20 @@ class ToolRunner:
             metadata = await self._client.get_json(
                 f"/v1/assets/{preview_id}", tool="inspect_asset"
             )
-            if metadata.get("media_type") != "image/png":
-                continue
             size = metadata.get("bytes")
             if isinstance(size, bool) or not isinstance(size, int):
                 continue
             if size <= 0 or size > MAX_INLINE_IMAGE_BYTES:
+                continue
+            declared = metadata.get("media_type")
+            declared_type = (
+                declared.split(";", 1)[0].strip().lower()
+                if isinstance(declared, str)
+                else ""
+            )
+            # A preview explicitly declared as another concrete type is never
+            # downloaded; an unknown or generic type is confirmed by content.
+            if declared_type not in ("", "image/png", "application/octet-stream"):
                 continue
             payload = await self._client.get_bytes_limited(
                 f"/v1/assets/{preview_id}/content",
@@ -653,7 +699,8 @@ def _model_reference(args: Arguments) -> tuple[str, str]:
     if model is not None:
         if flat_id is not None or flat_version is not None:
             raise invalid_argument(
-                "model", "use either model or model_id/model_version, not both"
+                "model",
+                "use either model or model_id + model_version, not both",
             )
         extra = sorted(set(model) - {"id", "version"})
         if extra:
@@ -670,7 +717,10 @@ def _model_reference(args: Arguments) -> tuple[str, str]:
             raise invalid_argument("model/version", "is not valid")
         return model_id, version
     if flat_id is None or flat_version is None:
-        raise invalid_argument("model", "is required")
+        raise invalid_argument(
+            "model",
+            "provide either model: {id, version} or model_id + model_version",
+        )
     return flat_id, flat_version
 
 
