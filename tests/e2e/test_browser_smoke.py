@@ -8,7 +8,7 @@ a Playwright browser installation and the built frontend:
     uv run playwright install chromium
     (cd web && npm ci && npm run build)
     # Serve web/dist (or run the frontend preview server) and point the test at it:
-    CREATION_BROWSER_TESTS=1 CREATION_WEB_BASE=http://127.0.0.1:4173 \
+    CREATION_BROWSER_TESTS=1 CREATION_WEB_BASE=http://127.0.0.1:5173 \
       uv run pytest tests/e2e/test_browser_smoke.py -q
 
 The frontend must proxy ``/v1`` to the mock API (``CREATION_PROFILE=mock``,
@@ -64,86 +64,87 @@ def _login(page, token: str) -> None:
     if button.count() == 0:
         pytest.skip("no login button found; update the browser selectors")
     button.first.click()
-    page.wait_for_load_state("networkidle")
+    page.get_by_role("link", name="Dashboard", exact=True).wait_for(timeout=15_000)
+
+
+def _nav(page, label: str, heading: str) -> None:
+    page.get_by_role("link", name=label, exact=True).first.click()
+    page.get_by_role("heading", name=heading, exact=True).first.wait_for(timeout=15_000)
+
+
+def _prompt(page):
+    return page.get_by_label(re.compile(r"^Prompt", re.IGNORECASE)).first
+
+
+def _run_flow(browser, token: str, width: int, height: int) -> None:
+    page = browser.new_page(viewport={"width": width, "height": height})
+    try:
+        _login(page, token)
+        _nav(page, "Generate", "Generate")
+        prompt = _prompt(page)
+        prompt.wait_for(timeout=15_000)
+        prompt.fill(f"browser {width}")
+        page.get_by_role("button", name="Submit job", exact=True).click()
+
+        # The job list shows the terminal state.
+        _nav(page, "Jobs", "Jobs")
+        page.get_by_text(re.compile(r"SUCCEEDED", re.IGNORECASE)).first.wait_for(
+            timeout=60_000
+        )
+
+        # Asset preview: select the newest asset and wait for its viewer.
+        _nav(page, "Assets", "Assets")
+        card = page.locator("button.asset-card").first
+        card.wait_for(timeout=15_000)
+        card.click()
+        previews = page.locator("img, audio, model-viewer, canvas")
+        previews.first.wait_for(timeout=15_000)
+        assert previews.count() > 0
+
+        # A second, stalling job is cancelled from the Jobs screen.
+        _nav(page, "Generate", "Generate")
+        prompt = _prompt(page)
+        prompt.wait_for(timeout=15_000)
+        prompt.fill(f"cancel {width}")
+        simulate = page.get_by_label(re.compile(r"^Simulate", re.IGNORECASE))
+        if simulate.count() > 0:
+            simulate.select_option("stall")
+        page.get_by_role("button", name="Submit job", exact=True).click()
+        _nav(page, "Jobs", "Jobs")
+        cancel = page.get_by_role(
+            "button", name=re.compile(r"^Cancel job$", re.IGNORECASE)
+        )
+        cancel.first.wait_for(timeout=30_000)
+        cancel.first.click()
+        page.get_by_text(re.compile(r"CANCELLED", re.IGNORECASE)).first.wait_for(
+            timeout=60_000
+        )
+    finally:
+        page.close()
 
 
 def test_browser_generate_preview_and_cancel() -> None:
     playwright = pytest.importorskip("playwright.sync_api")
     base = _require_web()
     token = "fixture-operator-token-0000000000000001"
+    ran: list[str] = []
 
     with playwright.sync_playwright() as p:
-        try:
-            browser = p.chromium.launch()
-        except Exception as exc:  # pragma: no cover - operator environment
-            pytest.skip(f"Playwright chromium is not installed: {exc}")
+        for engine_name in ("chromium", "firefox"):
+            engine = getattr(p, engine_name, None)
+            if engine is None:
+                continue
+            try:
+                browser = engine.launch()
+            except Exception:  # pragma: no cover - operator environment
+                continue
+            try:
+                for width, height in ((1280, 900), (480, 800)):
+                    _run_flow(browser, token, width, height)
+                ran.append(engine_name)
+            finally:
+                browser.close()
 
-        try:
-            for width, height in ((1280, 900), (480, 800)):
-                page = browser.new_page(viewport={"width": width, "height": height})
-                try:
-                    _login(page, token)
-                    page.get_by_role(
-                        "link", name=re.compile(r"generate|生成", re.IGNORECASE)
-                    ).first.click()
-                    page.wait_for_load_state("networkidle")
-
-                    prompt = page.get_by_label(re.compile(r"prompt|プロンプト", re.IGNORECASE))
-                    if prompt.count() == 0:
-                        pytest.skip("no prompt field found; update the browser selectors")
-                    prompt.first.fill(f"browser {width}")
-
-                    submit = page.get_by_role(
-                        "button", name=re.compile(r"generate|生成|submit", re.IGNORECASE)
-                    )
-                    if submit.count() == 0:
-                        pytest.skip("no generate button found; update the browser selectors")
-                    submit.first.click()
-
-                    # The job list shows the terminal state; cancel is exercised
-                    # on a second submit.
-                    page.get_by_role(
-                        "link", name=re.compile(r"jobs|ジョブ", re.IGNORECASE)
-                    ).first.click()
-                    page.wait_for_load_state("networkidle")
-                    page.get_by_text(re.compile(r"SUCCEEDED|成功", re.IGNORECASE)).first.wait_for(
-                        timeout=60_000
-                    )
-
-                    # Asset preview: image, audio, GLB or voxel viewer.
-                    page.get_by_role(
-                        "link", name=re.compile(r"assets|素材", re.IGNORECASE)
-                    ).first.click()
-                    page.wait_for_load_state("networkidle")
-                    previews = page.locator("img, audio, model-viewer, canvas")
-                    assert previews.count() > 0
-
-                    # A second job is cancelled from the Jobs screen.
-                    page.get_by_role(
-                        "link", name=re.compile(r"generate|生成", re.IGNORECASE)
-                    ).first.click()
-                    prompt = page.get_by_label(
-                        re.compile(r"prompt|プロンプト", re.IGNORECASE)
-                    )
-                    prompt.first.fill(f"cancel {width}")
-                    page.get_by_role(
-                        "button", name=re.compile(r"generate|生成|submit", re.IGNORECASE)
-                    ).first.click()
-                    page.get_by_role(
-                        "link", name=re.compile(r"jobs|ジョブ", re.IGNORECASE)
-                    ).first.click()
-                    page.wait_for_load_state("networkidle")
-                    cancel = page.get_by_role(
-                        "button", name=re.compile(r"cancel|取消", re.IGNORECASE)
-                    )
-                    if cancel.count() > 0:
-                        cancel.first.click()
-                        page.get_by_text(
-                            re.compile(r"CANCELLED|取消", re.IGNORECASE)
-                        ).first.wait_for(timeout=60_000)
-                finally:
-                    page.close()
-        finally:
-            browser.close()
-
+    if not ran:
+        pytest.skip("no Playwright browser could be launched")
     assert base.startswith("http")

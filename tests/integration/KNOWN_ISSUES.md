@@ -28,7 +28,7 @@ Defects found by the Integration QA role.  Entries are fixed by the owning role
 
 | Item | Status | Reason / operator action |
 |---|---|---|
-| A13 browser | **Skipped** | Playwright is not installed in the standard environment. Run `uv pip install playwright && uv run playwright install chromium`, serve the built `web/dist`, then `CREATION_BROWSER_TESTS=1 CREATION_WEB_BASE=http://127.0.0.1:8765 uv run pytest tests/e2e/test_browser_smoke.py -q`. |
+| A13 browser | **Executed locally (opt-in)** | Playwright Chromium 160 and Firefox 162 passed `tests/e2e/test_browser_smoke.py` at 1280×900 and 480×800. The browser is not a project dependency and the test is excluded from CI; reinstall with `uv pip install playwright && uv run playwright install chromium firefox`. |
 | A14 MCP stdio | **Executed after merge** | `mcp/` is part of the repository; run `(cd mcp && uv sync --locked)` then `uv run pytest tests/e2e/test_mcp_stdio.py -q`. |
 | A15 real Stable Audio | **Not executed** | Fixture-only coverage in `tests/backends/test_stable_audio_http.py`; a real instance is an operator-provisioned wave-3 gate. |
 | A16 real GPU / NVML / systemd | **Never executed** | See the operator conditions in `tests/integration/ACCEPTANCE_MATRIX.md`. |

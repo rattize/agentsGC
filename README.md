@@ -35,7 +35,8 @@ FFmpeg/Blender は再利用し、Studio はジョブ、GPU 所有、来歴、ア
   [GPU](docs/GPU_LIFECYCLE.md)、[受入](docs/ACCEPTANCE_TESTS.md)、
   `ops/runtime/README.md`、`ops/stable-audio/README.md` に記載。実機検証は主張しない。
 - 実 Stable Audio 生成（運用者が用意する専用インスタンスが必要。既存サービスは変更しない）。
-- ブラウザー実機の A13 記録（Playwright は任意導入）。
+- A13 のブラウザー実機記録はローカルで Chromium 160 と Firefox 162 により実施済み
+  （Playwright は任意導入で、CI には含めない）。
 - 物理ファイル GC（tombstone 後の回収）と、契約改訂が必要な
   `interrupted` エラーコード。
 

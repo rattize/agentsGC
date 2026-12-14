@@ -56,8 +56,8 @@ created from the wave base recorded below and merged into `main` by the lead.
 | Base | `188bd84` |
 | HEAD | `7a79acd` |
 | Scope | `web/` only |
-| Commands | `npm ci`; `npm run build`; `npm test` → 34 passed |
-| Remaining | Real-browser A13 record and WebGL GLB/voxel rendering not verified |
+| Commands | `npm ci`; `npm run build`; `npm test` → 34 passed; A13 browser smoke → 1 passed (Chromium 160 + Firefox 162, 1280×900 and 480×800) |
+| Remaining | Real WebGL GLB/voxel rendering is only exercised through the viewer fallback; visual layout review is not a substitute for a design review |
 
 ## Wave 2 — MCP
 
@@ -106,5 +106,9 @@ uv run pytest                         # 374 passed, 1 skipped (A13 opt-in)
 (cd mcp && uv sync --locked && uv run pytest)     # 101 passed
 ```
 
-Skipped: `tests/e2e/test_browser_smoke.py` (Playwright not installed).
+A13 browser smoke (opt-in): `CREATION_BROWSER_TESTS=1 CREATION_WEB_BASE=http://127.0.0.1:5173`
+  `uv run pytest tests/e2e/test_browser_smoke.py -q` → 1 passed (Chromium 160,
+  Firefox 162; 1280×900 and 480×800).  Playwright is installed only in the
+  local environment, not in `uv.lock`.
+
 Not executed: A16 real hardware, real Stable Audio generation, GitHub CI.

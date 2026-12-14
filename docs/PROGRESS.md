@@ -12,7 +12,7 @@ clarification).
 |---|---|---|---|
 | 0 | Shared foundation (package, contracts, config, DB schema, fake API, dev commands) | **done** | `uv run pytest tests/core` → 44 passed at the time |
 | 1 | Core engine, Runtime ownership, Backends mocks | **done** | merged; 321 passed before wave 2 |
-| 2 | Frontend, MCP, Integration tests | **done** | `uv run pytest` → **374 passed, 1 skipped** (browser opt-in); `web` 34 tests; `mcp` 101 tests |
+| 2 | Frontend, MCP, Integration tests | **done** | `uv run pytest` → **374 passed, 1 skipped** (browser opt-in); A13 browser smoke passed in Chromium 160 + Firefox 162; `web` 34 tests; `mcp` 101 tests |
 | 3 | Stable Audio HTTP fixture integration | **adapter + fixtures done**; real instance is an operator gate | `tests/backends/test_stable_audio_http.py` (92 backends tests) |
 | 4 | Codex audit (separate phase) | not started | — |
 
@@ -157,7 +157,8 @@ integration tests + 2 MCP stdio E2E tests):
 - real app E2E: auth matrix, idempotency races, GPU exclusivity, CPU
   parallelism, interactive fairness, cancellation at every barrier, restart
   recovery, artifact commit failures, Range, imports, previews, 429/503;
-- MCP stdio round trip and error parity; browser smoke is opt-in.
+- MCP stdio round trip and error parity; browser smoke is opt-in but was
+  executed locally in Chromium and Firefox (see A13).
 
 Integration fixes made on `main` during review:
 
@@ -185,8 +186,9 @@ Both QA defects were fixed and their strict-xfail markers removed; see
   `ops/stable-audio/README.md`.
 - **Real Stable Audio**: adapter is fixture-tested only, disabled by default,
   and requires an operator-provisioned dedicated instance.
-- **A13 browser record**: the Vitest suite passes; Playwright browser runs in
-  two browsers were not executed here.
+- **A13 browser record**: executed locally with Playwright Chromium 160 and
+  Firefox 162 (both viewports).  The browser test is opt-in and not part of CI;
+  Playwright is not a project dependency.
 - **Contract conflict — upstream `interrupted`**: `docs/BACKEND_SPEC.md` asks
   for `error.code=interrupted`, but `ErrorCode` has no such value; mapped to
   `UPSTREAM_ERROR` with a sanitised message (`docs/DECISIONS.md` D15).
