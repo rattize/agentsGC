@@ -14,15 +14,18 @@ Run (after the MCP branch is merged and its environment is synced)::
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import queue
 import shutil
+import struct
 import subprocess
 import threading
 import time
 import tomllib
 import uuid
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -31,13 +34,18 @@ import httpx
 import pytest
 import uvicorn
 
+from studio.api import fixtures
 from studio.app import create_app
 from tests.integration.support import (
     AGENT,
     OPERATOR,
+    assert_contract,
     base_config,
     write_config,
 )
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+INLINE_CAP = 512 * 1024
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MCP_DIR = REPO_ROOT / "mcp"
@@ -61,9 +69,7 @@ pytestmark = pytest.mark.skipif(
 @contextmanager
 def api_server(tmp_path: Path, config: dict[str, Any] | None = None):
     config_path = write_config(tmp_path / "studio.yaml", config or base_config())
-    app = create_app(
-        data_dir=tmp_path / "data", config_path=config_path, profile="mock"
-    )
+    app = create_app(data_dir=tmp_path / "data", config_path=config_path, profile="mock")
     server = uvicorn.Server(
         uvicorn.Config(
             app,
@@ -142,14 +148,22 @@ class McpClient:
         self._next = 0
         self._lines: queue.Queue[str | None] = queue.Queue()
         self.raw_lines: list[str] = []
+        self.stderr_lines: list[str] = []
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
+        self._stderr_reader = threading.Thread(target=self._read_stderr, daemon=True)
+        self._stderr_reader.start()
 
     def _read_stdout(self) -> None:
         assert self.process.stdout is not None
         for line in self.process.stdout:
             self._lines.put(line)
         self._lines.put(None)
+
+    def _read_stderr(self) -> None:
+        assert self.process.stderr is not None
+        for line in self.process.stderr:
+            self.stderr_lines.append(line)
 
     def _write(self, message: dict[str, Any]) -> None:
         assert self.process.stdin is not None
@@ -162,9 +176,7 @@ class McpClient:
             message["params"] = params
         self._write(message)
 
-    def request(
-        self, method: str, params: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         self._next += 1
         request_id = self._next
         message: dict[str, Any] = {
@@ -194,12 +206,7 @@ class McpClient:
                 if "error" in payload:
                     raise AssertionError(f"MCP JSON-RPC error: {payload['error']}")
                 return payload.get("result") or {}
-        stderr = ""
-        if self.process.stderr is not None:
-            try:
-                stderr = self.process.stderr.read()
-            except Exception:  # pragma: no cover - diagnostics only
-                stderr = ""
+        stderr = "".join(self.stderr_lines)
         raise AssertionError(
             f"MCP did not answer {method!r}; rc={self.process.poll()}; stderr={stderr[-2000:]}"
         )
@@ -223,9 +230,7 @@ class McpClient:
         return tools
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        result = self.request(
-            "tools/call", {"name": name, "arguments": arguments}
-        )
+        result = self.request("tools/call", {"name": name, "arguments": arguments})
         return result
 
     @staticmethod
@@ -248,6 +253,14 @@ class McpClient:
             payload = json.loads(line)
             assert payload.get("jsonrpc") == "2.0", line
 
+    def assert_no_fixture_exception(self) -> None:
+        """A fixture NameError/import error must fail the test, not become a tool result."""
+        stderr = "".join(self.stderr_lines)
+        for marker in ("Traceback (most recent call last)", "NameError", "ModuleNotFoundError"):
+            assert marker not in stderr, stderr[-4000:]
+        for line in self.raw_lines:
+            assert "NameError" not in line, line
+
     def close(self) -> None:
         if self.process.poll() is None:
             self.process.terminate()
@@ -268,6 +281,70 @@ def _error_code(result: dict[str, Any]) -> str | None:
     return None
 
 
+def _assert_success(result: dict[str, Any], name: str) -> Any:
+    assert result.get("isError") is not True, (name, result)
+    data = McpClient.structured(result)
+    if isinstance(data, dict):
+        assert data.get("code") != "INTERNAL", (name, result)
+    return data
+
+
+def _image_blocks(result: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        item
+        for item in result.get("content") or ()
+        if isinstance(item, dict) and item.get("type") == "image"
+    ]
+
+
+def _decoded_images(result: dict[str, Any]) -> list[bytes]:
+    images = _image_blocks(result)
+    assert images, result
+    return [base64.b64decode(item["data"]) for item in images]
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return (
+        struct.pack(">I", len(data))
+        + tag
+        + data
+        + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    )
+
+
+def _png_of_size(size: int) -> bytes:
+    """Build a structurally valid PNG of exactly ``size`` bytes.
+
+    A private text chunk carries the padding.  The Core validator checks every
+    chunk CRC and requires a complete IDAT/IEND stream, so this is a real PNG,
+    not a header with filler bytes.
+    """
+    base = fixtures.png_checkerboard()
+    # base = signature + IHDR chunk + IDAT chunk + IEND chunk
+    insert = size - len(base)
+    data_length = insert - 12
+    if data_length < 4:
+        raise ValueError("requested PNG is smaller than the fixture")
+    payload = _png_chunk(b"tEXt", b"pad\x00" + b"x" * (data_length - 4))
+    assert len(payload) == insert
+    marker = base.rindex(_png_chunk(b"IEND", b""))
+    result = base[:marker] + payload + base[marker:]
+    assert len(result) == size, (len(result), size)
+    return result
+
+
+def _import_png(base_url: str, data: bytes, key: str, filename: str) -> dict[str, Any]:
+    response = httpx.post(
+        f"{base_url}/v1/assets",
+        params={"project_id": "demo", "filename": filename},
+        headers={**OPERATOR, "Idempotency-Key": key},
+        content=data,
+        timeout=30,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
 @contextmanager
 def mcp(base_url: str, token_path: Path):
     client = McpClient(base_url, token_path)
@@ -280,21 +357,54 @@ def mcp(base_url: str, token_path: Path):
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+def _poll_job(client: McpClient, job_id: str, timeout: float = 30.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    job = _assert_success(client.call_tool("get_job", {"job_id": job_id}), "get_job")
+    while job.get("state") not in ("SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"):
+        assert time.monotonic() < deadline, job
+        time.sleep(0.05)
+        job = _assert_success(client.call_tool("get_job", {"job_id": job_id}), "get_job")
+    return job
+
+
 def test_mcp_stdio_round_trip(tmp_path: Path) -> None:
     if shutil.which("uv") is None:
         pytest.skip("uv is not on PATH")
     token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
-    with api_server(tmp_path) as base_url:
+    types = json.loads(
+        (REPO_ROOT / "contracts" / "schemas" / "types.json").read_text(encoding="utf-8")
+    )
+    with api_server(tmp_path) as base_url:  # noqa: SIM117 - readable setup
         with mcp(base_url, token_path) as client:
             initialized = client.initialize()
             assert initialized.get("serverInfo")
             assert "capabilities" in initialized
 
-            tools = {tool["name"] for tool in client.tools()}
-            assert set(CONTRACT_TOOLS) <= tools, sorted(set(CONTRACT_TOOLS) - tools)
+            tools = client.tools()
+            names = [tool["name"] for tool in tools]
+            assert len(names) == 12, names
+            assert set(names) == set(CONTRACT_TOOLS), sorted(set(names) ^ set(CONTRACT_TOOLS))
+            for tool in tools:
+                assert tool.get("inputSchema", {}).get("type") == "object", tool["name"]
 
-            models = client.structured(client.call_tool("list_models", {}))
-            assert models
+            projects = _assert_success(client.call_tool("list_projects", {}), "list_projects")
+            assert_contract("ProjectPage", projects)
+            assert projects["items"]
+
+            gpu = _assert_success(client.call_tool("get_gpu_status", {}), "get_gpu_status")
+            assert_contract("Gpu", gpu)
+
+            models = _assert_success(client.call_tool("list_models", {}), "list_models")
+            assert_contract("ModelPage", models)
+            image_model = next(item for item in models["items"] if item["id"] == "mock-image")
+            assert image_model["input_schema"] == types["$defs"]["MockParameters"]
+            one_model = _assert_success(
+                client.call_tool("get_model", {"model_id": "mock-image", "version": "1"}),
+                "get_model",
+            )
+            assert_contract("Model", one_model)
+            assert one_model["id"] == image_model["id"]
+            assert one_model["input_schema"] == image_model["input_schema"]
 
             submitted = client.call_tool(
                 "submit_job",
@@ -305,41 +415,120 @@ def test_mcp_stdio_round_trip(tmp_path: Path) -> None:
                     "idempotency_key": "mcp-roundtrip-0001",
                 },
             )
-            job = client.structured(submitted)
+            job = _assert_success(submitted, "submit_job")
             assert isinstance(job, dict) and job.get("id"), submitted
+            assert_contract("Job", job)
             job_id = job["id"]
-
-            deadline = time.monotonic() + 30
-            state = job.get("state")
-            while state not in ("SUCCEEDED", "FAILED", "CANCELLED") and time.monotonic() < deadline:
-                time.sleep(0.05)
-                job = client.structured(client.call_tool("get_job", {"job_id": job_id}))
-                state = job.get("state")
-            assert state == "SUCCEEDED", job
+            job = _poll_job(client, job_id)
+            assert job["state"] == "SUCCEEDED", job
+            assert_contract("Job", job)
             assert job["artifact_ids"]
             asset_id = job["artifact_ids"][0]
 
-            inspection = client.structured(
-                client.call_tool(
-                    "inspect_asset", {"asset_id": asset_id, "inline_image": True}
-                )
+            jobs_page = _assert_success(
+                client.call_tool("list_jobs", {"project_id": "demo"}), "list_jobs"
             )
+            assert_contract("JobPage", jobs_page)
+            assert any(item["id"] == job_id for item in jobs_page["items"])
+
+            assets_page = _assert_success(
+                client.call_tool("list_assets", {"project_id": "demo"}), "list_assets"
+            )
+            assert_contract("AssetPage", assets_page)
+            assert any(item["id"] == asset_id for item in assets_page["items"])
+
+            asset = _assert_success(
+                client.call_tool("get_asset", {"asset_id": asset_id}), "get_asset"
+            )
+            assert_contract("Asset", asset)
+            assert asset["id"] == asset_id
+
+            inspection = _assert_success(
+                client.call_tool("inspect_asset", {"asset_id": asset_id, "inline_image": True}),
+                "inspect_asset",
+            )
+            assert_contract("Inspection", inspection)
             assert inspection.get("asset_id") == asset_id
             assert inspection.get("previews")
 
-            exported = client.structured(
-                client.call_tool("export_asset", {"asset_id": asset_id})
+            exported = _assert_success(
+                client.call_tool("export_asset", {"asset_id": asset_id}), "export_asset"
             )
-            url_key = next(
-                (key for key in exported if "url" in key.lower()), None
-            )
+            url_key = next((key for key in exported if "url" in key.lower()), None)
             assert url_key is not None, exported
             assert str(exported[url_key]).startswith("/v1/assets/")
             assert exported.get("media_type")
             assert exported.get("bytes", 0) > 0
             assert exported.get("sha256")
 
-            cancel_target = client.structured(
+            # Audio: the waveform preview is a PNG and must be attached inline
+            # even though its preview kind is "waveform", not "image".
+            audio_job = _assert_success(
+                client.call_tool(
+                    "submit_job",
+                    {
+                        "project_id": "demo",
+                        "model": {"id": "mock-audio", "version": "1"},
+                        "parameters": {"prompt": "mcp waveform", "seed": 3},
+                        "idempotency_key": "mcp-roundtrip-audio-01",
+                    },
+                ),
+                "submit_job",
+            )
+            audio_job = _poll_job(client, audio_job["id"])
+            assert audio_job["state"] == "SUCCEEDED", audio_job
+            audio_asset = _assert_success(
+                client.call_tool("get_asset", {"asset_id": audio_job["artifact_ids"][0]}),
+                "get_asset",
+            )
+            assert audio_asset["media_type"] == "audio/wav"
+            audio_inspection = _assert_success(
+                client.call_tool(
+                    "inspect_asset",
+                    {
+                        "asset_id": audio_asset["id"],
+                        "inline_image": True,
+                    },
+                ),
+                "inspect_asset",
+            )
+            assert_contract("Inspection", audio_inspection)
+            assert any(
+                preview.get("kind") == "waveform" for preview in audio_inspection["previews"]
+            )
+            waveform_images = _decoded_images(
+                client.call_tool(
+                    "inspect_asset",
+                    {"asset_id": audio_asset["id"], "inline_image": True},
+                )
+            )
+            assert len(waveform_images) == 1
+            assert waveform_images[0].startswith(PNG_MAGIC)
+
+            # Real 512 KiB cap: the exact body is attached, one byte over is not.
+            exact = _png_of_size(INLINE_CAP)
+            exact_asset = _import_png(base_url, exact, "mcp-cap-exact-01", "exact.png")
+            exact_result = client.call_tool(
+                "inspect_asset",
+                {"asset_id": exact_asset["id"], "inline_image": True},
+            )
+            _assert_success(exact_result, "inspect_asset")
+            exact_images = _decoded_images(exact_result)
+            assert len(exact_images) == 1
+            assert len(exact_images[0]) == INLINE_CAP
+            assert exact_images[0].startswith(PNG_MAGIC)
+
+            over = _png_of_size(INLINE_CAP + 1)
+            over_asset = _import_png(base_url, over, "mcp-cap-over-01", "over.png")
+            over_result = client.call_tool(
+                "inspect_asset",
+                {"asset_id": over_asset["id"], "inline_image": True},
+            )
+            _assert_success(over_result, "inspect_asset")
+            assert _image_blocks(over_result) == []
+            assert "512 KiB" in over_result["content"][0]["text"]
+
+            cancel_target = _assert_success(
                 client.call_tool(
                     "submit_job",
                     {
@@ -352,22 +541,26 @@ def test_mcp_stdio_round_trip(tmp_path: Path) -> None:
                         },
                         "idempotency_key": "mcp-roundtrip-0002",
                     },
-                )
+                ),
+                "submit_job",
             )
-            cancelled = client.structured(
-                client.call_tool("cancel_job", {"job_id": cancel_target["id"]})
+            cancelled = _assert_success(
+                client.call_tool("cancel_job", {"job_id": cancel_target["id"]}),
+                "cancel_job",
             )
             assert cancelled.get("state") in ("CANCELLING", "CANCELLED")
             deadline = time.monotonic() + 30
             while cancelled.get("state") != "CANCELLED" and time.monotonic() < deadline:
                 time.sleep(0.05)
-                cancelled = client.structured(
-                    client.call_tool("get_job", {"job_id": cancel_target["id"]})
+                cancelled = _assert_success(
+                    client.call_tool("get_job", {"job_id": cancel_target["id"]}),
+                    "get_job",
                 )
             assert cancelled.get("state") == "CANCELLED"
             assert cancelled.get("artifact_ids") == []
 
             client.assert_protocol_only()
+            client.assert_no_fixture_exception()
 
 
 def test_mcp_error_parity(tmp_path: Path) -> None:
