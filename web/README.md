@@ -56,9 +56,11 @@ a 12-hour HttpOnly session cookie; the token itself is never persisted.
 
 `config/studio.yaml` allows the Vite dev origins (`http://127.0.0.1:5173`,
 `http://localhost:5173`) and the direct same-origin API origins
-(`http://127.0.0.1:8765`, `http://localhost:8765`).  If you change the dev port, update the
-configuration (or use SSH local port forwarding, which keeps the loopback
-origin).
+(`http://127.0.0.1:8765`, `http://localhost:8765`).  Serving `web/dist` from
+Core on 8765 therefore logs in with the same relative `/v1/session` call and
+the exact `http://127.0.0.1:8765` Origin; no CORS exception is involved.  If you
+change the dev port, update the configuration (or use SSH local port
+forwarding, which keeps the loopback origin).
 
 ## Production wiring
 
@@ -87,7 +89,13 @@ state-changing requests are checked against the exact `Origin` allowlist.
   key and a failed submission retries with the same key.  A new model or a
   reused-parameters link starts a new key.
 - Jobs poll every second while non-terminal; GPU status polls every two
-  seconds.  Both pause on `document.hidden` and back off on failure.
+  seconds.  Both pause while `document.visibilityState` is `hidden` (including
+  the first request on a tab opened in the background) and resume immediately
+  when visible.  Failures back off exponentially from 2 s to 15 s.
+- `LOADING` is a distinct job state.  Its bar is always indeterminate, even if
+  an adapter reports a percentage, and the card says that the model is loading.
+  Cancel is offered for every non-terminal state (`PREPARING`, `LOADING`,
+  `RUNNING`, `POST_PROCESSING`, `CANCELLING`, and `QUEUED`).
 - Missing GPU readings render as “unknown”, never as zero.
 - Asset previews are bounded: 64 MiB for image/audio/video, 32 MiB for GLB and
   8 MiB for voxel JSON.  Larger files and unsupported formats always offer a
@@ -100,10 +108,12 @@ state-changing requests are checked against the exact `Origin` allowlist.
 ## Tests
 
 `npm test` runs entirely offline with MSW and `onUnhandledRequest: "error"`.
-Coverage includes login success/failure, schema-driven forms
-(scalar/enum/JSON fallback), double-click idempotency reuse, job polling and
-cancel, asset filters, tag editing, upload, operator vs agent affordances, the
-Error envelope, unknown GPU readings and voxel thinning.
+Coverage includes login success/failure, same-origin login from a page served on
+`http://127.0.0.1:8765`, the Vite `/v1` proxy target and dev port, schema-driven
+forms (scalar/enum/JSON fallback), double-click idempotency reuse, job polling
+and cancel, the `LOADING` indeterminate state, polling backoff (2–15 s) and
+visibility pause, asset filters, tag editing, upload, operator vs agent
+affordances, the Error envelope, unknown GPU readings and voxel thinning.
 
 Browser-only behaviour (real WebGL rendering of GLB and voxel content, audio
 and video playback, the 1280 px and narrow layouts in two real browsers) is not
