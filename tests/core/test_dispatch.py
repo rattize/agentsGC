@@ -254,6 +254,13 @@ async def test_success_wins_and_later_cancel_is_idempotent(tmp_path) -> None:
     succeeded = container.jobs.public(job)
     assert succeeded["state"] == "SUCCEEDED"
     assert succeeded["artifact_ids"]
+    # One tentative finish before publication plus one confirmation after the
+    # durable commit, so the idle deadline starts after publication.  The fence
+    # is cleared on success, so assert on the keep-warm sequence instead.
+    warm = [call for call in runtime.finish_calls if call[1] is True]
+    assert len(warm) == 2
+    assert warm[0][0] == warm[1][0]
+    assert _fence(container, job) is None
     principal = container.settings.principal("operator")
     after = container.jobs.request_cancel(principal, job)
     assert after["state"] == "SUCCEEDED"
