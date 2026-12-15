@@ -325,8 +325,9 @@ The fifth re-audit reports are preserved under `audit/recheck-2bac20c/`.  The
 audited implementation is `2bac20c` (audit HEAD `e5e0b10`).  Base for this
 package: the three remediation merges `5a4d2ce` (worker), `3a7249e`
 (backends) and `36023fd` (core), plus the QA expectation corrections
-`accf0dc`/`81ad9fa`.  Branch: `fix/r4-qa`.  Findings and the integration map
-live in `tests/integration/RECHECK4_REGRESSIONS.md`.
+`accf0dc`/`81ad9fa`.  Branch: `fix/r4-qa`; package commit
+`ff08723` (this record follows in the docs commit).  Findings and the
+integration map live in `tests/integration/RECHECK4_REGRESSIONS.md`.
 
 | Package | Findings | Branch | State |
 |---|---|---|---|
