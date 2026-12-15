@@ -108,12 +108,14 @@ class Container:
 
     def release_store(self) -> None:
         if self._store_lock is not None:
-            # Close the ownership period *before* the lock is released: a
-            # still-running ``to_thread`` writer then fails its ownership check
-            # instead of committing after the next owner acquired the root.
-            self.ownership.deactivate()
-            self._store_lock.release()
-            self._store_lock = None
+            # Wait for a writer that already passed its final ownership check
+            # to finish its commit, then close the ownership period *before*
+            # the lock is released.  A writer that has not passed the check
+            # yet fails it instead of committing into the next owner's store.
+            with self.db.commit_guard():
+                self.ownership.deactivate()
+                self._store_lock.release()
+                self._store_lock = None
 
     def start(self) -> None:
         self.acquire_store()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -193,6 +194,13 @@ class JobRepository:
         #: of the key: changing the stage is still ordinary progress, so it must
         #: not bypass the limit.  Genuine state transitions are never throttled.
         self._progress_marks: dict[tuple[str, str], float] = {}
+        #: Marker expiry, the throttle decision, the progress write and terminal
+        #: cleanup are one critical section.  Otherwise a concurrent job's
+        #: expiry can select a marker for removal, the owning fence can write a
+        #: fresh one, and the expiry then deletes the new marker (U05).  An
+        #: ``RLock`` because a terminal transition clears markers from inside
+        #: the same thread.
+        self._progress_lock = threading.RLock()
 
     # -- submission -----------------------------------------------------
     def submit(
@@ -672,28 +680,33 @@ class JobRepository:
 
         Public because the successful-publication path lives in
         ``AssetRepository``: the Core calls this after the success CAS so a
-        finished fence never leaves a marker behind.
+        finished fence never leaves a marker behind.  Serialised with the
+        progress write/expiry critical section (U05).
         """
 
-        removed = [key for key in self._progress_marks if key[0] == job_id]
-        for key in removed:
-            self._progress_marks.pop(key, None)
-        return len(removed)
+        with self._progress_lock:
+            removed = [key for key in self._progress_marks if key[0] == job_id]
+            for key in removed:
+                self._progress_marks.pop(key, None)
+            return len(removed)
 
     def _expire_progress_marks(self, monotonic: float) -> None:
         """Drop markers that can no longer suppress anything.
 
         A marker older than ``PROGRESS_INTERVAL`` never limits a write again, so
-        keeping it would only grow the map for a long-running Core.
+        keeping it would only grow the map for a long-running Core.  Selection
+        and removal happen under the progress lock: no other fence can write a
+        fresh marker between them.
         """
 
-        stale = [
-            key
-            for key, at in self._progress_marks.items()
-            if monotonic - at >= PROGRESS_INTERVAL
-        ]
-        for key in stale:
-            self._progress_marks.pop(key, None)
+        with self._progress_lock:
+            stale = [
+                key
+                for key, at in self._progress_marks.items()
+                if monotonic - at >= PROGRESS_INTERVAL
+            ]
+            for key in stale:
+                self._progress_marks.pop(key, None)
 
     def _release_slot(self, connection, job_id: str) -> None:
         connection.execute(
@@ -1049,77 +1062,97 @@ class JobRepository:
             return expired
 
     def record_progress(self, job_id: str, fence: str, progress: Progress) -> bool:
+        # One critical section for expiry, the throttle decision, the write and
+        # the terminal cleanup.  A concurrent job's marker expiry therefore
+        # cannot delete a marker this fence wrote after that expiry selected it.
+        #
+        # The marker lock is taken *inside* the write transaction so the order
+        # is always SQLite writer lock -> marker lock.  Terminal transitions and
+        # claims clear markers from inside their own transaction; taking the
+        # marker lock first here would invert that order and deadlock against a
+        # concurrent claim.
         monotonic = self._clock.monotonic()
-        self._expire_progress_marks(monotonic)
         with self._db.transaction() as connection:
-            row = connection.execute(
-                "SELECT state, fence, progress_json FROM jobs WHERE id = ?", (job_id,)
-            ).fetchone()
-            if row is None or row["fence"] != fence:
-                # A stale fence (a requeued or re-claimed job) is always refused.
-                return False
-            state = str(row["state"])
-            if state in TERMINAL or state == "CANCELLING":
-                # Progress after cancel intent or a terminal state is ignored and
-                # must not leave a marker behind.
-                self.clear_progress_marks(job_id)
-                return False
-            current = json.loads(row["progress_json"])
-            changed_state = False
-            if progress.phase == "LOADING":
-                if state == "PREPARING":
-                    if not self._transition(
-                        connection, job_id, ("PREPARING",), "LOADING", fence=fence
-                    ):
-                        return False
-                    state = "LOADING"
-                    changed_state = True
-                elif state != "LOADING":
-                    # A warm run (or a stale emit) never rewinds to LOADING.
-                    return False
-            elif progress.phase == "RUNNING" and state in ("PREPARING", "LOADING"):
-                if not self._transition(connection, job_id, (state,), "RUNNING", fence=fence):
-                    return False
-                state = "RUNNING"
-                changed_state = True
-            stage = str(progress.stage)
-            percent = progress.percent
-            if percent is not None:
-                if not isinstance(percent, (int, float)) or isinstance(percent, bool):
-                    return False
-                percent = float(percent)
-                if not math.isfinite(percent):
-                    return False
-                percent = max(0.0, min(100.0, percent))
-            current_percent = current.get("percent")
-            if stage == current.get("stage"):
-                if percent is None and current_percent is None:
-                    return False
-                if (
-                    percent is not None
-                    and current_percent is not None
-                    and percent <= float(current_percent)
+            with self._progress_lock:
+                return self._record_progress_locked(connection, monotonic, job_id, fence, progress)
+
+    def _record_progress_locked(
+        self,
+        connection,
+        monotonic: float,
+        job_id: str,
+        fence: str,
+        progress: Progress,
+    ) -> bool:
+        self._expire_progress_marks(monotonic)
+        row = connection.execute(
+            "SELECT state, fence, progress_json FROM jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        if row is None or row["fence"] != fence:
+            # A stale fence (a requeued or re-claimed job) is always refused.
+            return False
+        state = str(row["state"])
+        if state in TERMINAL or state == "CANCELLING":
+            # Progress after cancel intent or a terminal state is ignored and
+            # must not leave a marker behind.
+            self.clear_progress_marks(job_id)
+            return False
+        current = json.loads(row["progress_json"])
+        changed_state = False
+        if progress.phase == "LOADING":
+            if state == "PREPARING":
+                if not self._transition(
+                    connection, job_id, ("PREPARING",), "LOADING", fence=fence
                 ):
                     return False
-            if not changed_state:
-                # One normal write per fence per second, regardless of the stage:
-                # a new stage name must not reset the limit (T06).  A genuine
-                # state transition above is immediate and never rate-limited.
-                mark = self._progress_marks.get((job_id, fence))
-                if mark is not None and monotonic - mark < PROGRESS_INTERVAL:
-                    return False
-            connection.execute(
-                "UPDATE jobs SET progress_json = ?, revision = revision + 1, updated_at = ?"
-                " WHERE id = ? AND fence = ?",
-                (
-                    canonical_json({"stage": stage, "percent": percent}),
-                    format_timestamp(self._clock.now()),
-                    job_id,
-                    fence,
-                ),
-            )
-            self._progress_marks[(job_id, fence)] = monotonic
-            return True
+                state = "LOADING"
+                changed_state = True
+            elif state != "LOADING":
+                # A warm run (or a stale emit) never rewinds to LOADING.
+                return False
+        elif progress.phase == "RUNNING" and state in ("PREPARING", "LOADING"):
+            if not self._transition(connection, job_id, (state,), "RUNNING", fence=fence):
+                return False
+            state = "RUNNING"
+            changed_state = True
+        stage = str(progress.stage)
+        percent = progress.percent
+        if percent is not None:
+            if not isinstance(percent, (int, float)) or isinstance(percent, bool):
+                return False
+            percent = float(percent)
+            if not math.isfinite(percent):
+                return False
+            percent = max(0.0, min(100.0, percent))
+        current_percent = current.get("percent")
+        if stage == current.get("stage"):
+            if percent is None and current_percent is None:
+                return False
+            if (
+                percent is not None
+                and current_percent is not None
+                and percent <= float(current_percent)
+            ):
+                return False
+        if not changed_state:
+            # One normal write per fence per second, regardless of the stage:
+            # a new stage name must not reset the limit (T06).  A genuine
+            # state transition above is immediate and never rate-limited.
+            mark = self._progress_marks.get((job_id, fence))
+            if mark is not None and monotonic - mark < PROGRESS_INTERVAL:
+                return False
+        connection.execute(
+            "UPDATE jobs SET progress_json = ?, revision = revision + 1, updated_at = ?"
+            " WHERE id = ? AND fence = ?",
+            (
+                canonical_json({"stage": stage, "percent": percent}),
+                format_timestamp(self._clock.now()),
+                job_id,
+                fence,
+            ),
+        )
+        self._progress_marks[(job_id, fence)] = monotonic
+        return True
 
     # -- recovery -------------------------------------------------------
     def recover_after_restart(self) -> dict[str, Any]:

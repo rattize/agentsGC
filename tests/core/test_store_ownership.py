@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
@@ -136,75 +137,121 @@ def test_database_transaction_requires_ownership_but_reads_stay_usable(
         assert connection.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
 
 
-async def test_publication_blocked_across_handoff_cannot_commit(tmp_path: Path) -> None:
-    """The audit barrier: a blocked success CAS loses to the next owner."""
+async def test_commit_after_final_check_blocks_the_next_owner(tmp_path: Path) -> None:
+    """The audit barrier: the store is not handed off while COMMIT is held.
+
+    The writer is stopped *inside* the final ``COMMIT`` after the last
+    ownership check.  Closing the lifespan must keep the data-root lock until
+    that commit finishes; a second Container gets ``StoreLocked`` meanwhile and
+    acquires only afterwards, observing the completed state.
+    """
     with _app(tmp_path) as (app, container, _runtime):
-        loop = asyncio.get_running_loop()
-        publishing = loop.create_future()
-        allow_commit = asyncio.Event()
-        finished = loop.create_future()
+        committing = threading.Event()
+        proceed = threading.Event()
+        writer = threading.local()
         outcome: dict[str, object] = {}
+        real_connect = container.db._connect
         real_publish = container.assets.publish_success
 
-        def delayed_publish(**kwargs):
-            loop.call_soon_threadsafe(_resolve, publishing, True)
-            try:
-                # Blocked in the OS thread while the lifespan closes.
-                assert asyncio.run_coroutine_threadsafe(
-                    allow_commit.wait(), loop
-                ).result(timeout=10)
-                outcome["assets"] = len(real_publish(**kwargs))
-            except BaseException as exc:  # noqa: BLE001 - observed by the test
-                outcome["error"] = exc
-            finally:
-                loop.call_soon_threadsafe(_resolve, finished, True)
+        class CommitGate:
+            def __init__(self, connection: sqlite3.Connection) -> None:
+                self._connection = connection
 
-        container.assets.publish_success = delayed_publish
+            def execute(self, sql, *args):
+                if sql == "COMMIT" and getattr(writer, "publishing", False):
+                    committing.set()
+                    assert proceed.wait(10)
+                return self._connection.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._connection, name)
+
+        def gated_connect():
+            connection = real_connect()
+            if getattr(writer, "publishing", False):
+                return CommitGate(connection)
+            return connection
+
+        def publish_and_hold(**kwargs):
+            writer.publishing = True
+            try:
+                outcome["assets"] = len(real_publish(**kwargs))
+            finally:
+                writer.publishing = False
+
+        container.db._connect = gated_connect
+        container.assets.publish_success = publish_and_hold
+
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
+        exiting: asyncio.Task[None] | None = None
         try:
             async with _client(app) as api:
-                job_id = await _submit(api, "ownership-publish-01")
+                job_id = await _submit(api, "ownership-commit-01")
                 tick = asyncio.create_task(container.dispatcher.tick())
-                await asyncio.wait_for(publishing, timeout=10)
+                assert await asyncio.to_thread(committing.wait, 10), (
+                    "the final COMMIT was never reached"
+                )
                 await tick
-        finally:
-            # The original lifespan closes while the worker thread is still
-            # inside publish_success.
-            await lifespan.__aexit__(None, None, None)
 
-        assert not finished.done()
+            # The lifespan closes while the writer holds the commit guard
+            # between its final ownership check and the SQL COMMIT.
+            exiting = asyncio.create_task(lifespan.__aexit__(None, None, None))
+            await asyncio.sleep(0.3)
+            assert not exiting.done(), "shutdown released the store while COMMIT was held"
+            assert container._store_lock is not None
+            assert container.ownership.owned is True
+            contender = Container(container.settings)
+            with pytest.raises(StoreLocked):
+                contender.acquire_store()
+
+            before = _snapshot(container.settings.data_dir)
+            assert before["jobs"][0][1] == "POST_PROCESSING"
+            assert before["assets"] == []
+            assert before["staging"], "staging was removed before the publication ended"
+
+            proceed.set()
+            await exiting
+            exiting = None
+        finally:
+            proceed.set()
+            if exiting is not None:
+                await exiting
+            if container._store_lock is not None:
+                await lifespan.__aexit__(None, None, None)
+
         assert container._store_lock is None
-        ownership = getattr(container, "ownership", None)
-        assert ownership is None or ownership.owned is False
-        before = _snapshot(container.settings.data_dir)
-        assert len(before["jobs"]) == 1
-        assert before["jobs"][0][0] == job_id
-        assert before["jobs"][0][1] == "POST_PROCESSING"
-        assert before["assets"] == []
+        assert outcome["assets"] == 2, "the held writer did not finish its commit"
+        completed = _snapshot(container.settings.data_dir)
+        assert completed["jobs"][0][1] == "SUCCEEDED"
+        assert len(completed["assets"]) == 2
+        assert completed["staging"] == []
 
+        # The next owner acquires only after the commit finished and sees the
+        # completed state.  Nothing changes after the hand-off.
         second = Container(container.settings)
-        second.acquire_store()
+        second.start()
         try:
-            second_ownership = getattr(second, "ownership", None)
-            assert second_ownership is None or second_ownership.owned
-            loop.call_soon_threadsafe(allow_commit.set)
-            await asyncio.wait_for(finished, timeout=10)
+            document = second.jobs.public(job_id)
+            assert document["state"] == "SUCCEEDED"
+            # One source artifact plus its preview row, published before the
+            # hand-off; ``artifact_ids`` lists non-preview assets only.
+            assert len(document["artifact_ids"]) == 1
+            assert _snapshot(container.settings.data_dir) == completed
         finally:
-            second.release_store()
-
-        assert "assets" not in outcome, "the old writer published after the hand-off"
-        from studio.core.storelock import StoreOwnershipLost
-
-        assert isinstance(outcome.get("error"), StoreOwnershipLost)
-        after = _snapshot(container.settings.data_dir)
-        assert after == before
+            second.close()
 
 
-async def test_collection_in_flight_holds_the_store_lock_until_it_ends(
+async def test_collection_past_the_shutdown_grace_holds_the_store_lock(
     tmp_path: Path,
 ) -> None:
-    """A cancelled collection may not be deleted while it is still copying."""
+    """A collection that outlives the cancel grace still owns the store.
+
+    The audit held the collection past the 0.1 s shutdown grace, let a second
+    Container take the flock and then watched the old cleanup delete the new
+    owner's staging.  Shutdown must keep waiting for the tracked copy instead of
+    releasing ownership on the grace timeout.
+    """
     with _app(tmp_path) as (app, container, _runtime):
         entered = asyncio.Event()
         allow = asyncio.Event()
@@ -217,7 +264,7 @@ async def test_collection_in_flight_holds_the_store_lock_until_it_ends(
             return real_collect(*args, **kwargs)
 
         container.objects.collect = held_collect
-        container.dispatcher.cancel_grace_seconds = 5.0
+        container.dispatcher.cancel_grace_seconds = 0.1
         lifespan = app.router.lifespan_context(app)
         await lifespan.__aenter__()
         exiting: asyncio.Task[None] | None = None
@@ -232,11 +279,11 @@ async def test_collection_in_flight_holds_the_store_lock_until_it_ends(
                 await asyncio.gather(tick, return_exceptions=True)
 
             exiting = asyncio.create_task(lifespan.__aexit__(None, None, None))
-            await asyncio.sleep(0.2)
+            # Well past the 0.1 s grace: the store must still be held.
+            await asyncio.sleep(0.3)
             assert not exiting.done(), "shutdown released the store before the I/O ended"
             assert container._store_lock is not None
-            shutdown_ownership = getattr(container, "ownership", None)
-            assert shutdown_ownership is None or shutdown_ownership.owned
+            assert container.ownership.owned is True
             contender = Container(container.settings)
             with pytest.raises(StoreLocked):
                 contender.acquire_store()
@@ -244,7 +291,10 @@ async def test_collection_in_flight_holds_the_store_lock_until_it_ends(
             # underneath the running copy.
             fence = container.jobs.row(job_id)["fence"]
             assert fence is not None
-            assert (container.settings.data_dir / "staging" / fence).exists()
+            staging = container.settings.data_dir / "staging" / fence
+            assert staging.exists()
+            files_before = sum(item.is_file() for item in staging.iterdir())
+            assert files_before > 0
             allow.set()
             await exiting
             exiting = None
@@ -260,6 +310,8 @@ async def test_collection_in_flight_holds_the_store_lock_until_it_ends(
         after_close = _snapshot(data_dir)
         assert after_close["assets"] == []
         assert after_close["staging"] == []
+        # The copy ended before the deferred cleanup removed the tree.
+        assert not staging.exists()
 
         # The next owner acquires the root, recovers the interrupted fence and
         # reclaims the object the cancelled collection had already placed.
@@ -355,8 +407,3 @@ async def test_preparation_blocked_at_shutdown_leaves_no_durable_change(
             assert recovered["objects"] == before["objects"]
         finally:
             second.close()
-
-
-def _resolve(future: asyncio.Future, value: object) -> None:
-    if not future.done():
-        future.set_result(value)

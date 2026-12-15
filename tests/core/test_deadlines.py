@@ -475,3 +475,126 @@ async def test_collection_does_not_stall_the_event_loop(tmp_path, monkeypatch) -
     # The heartbeat kept advancing while collection slept in a worker thread.
     assert beats["after"] - beats["before"] >= 5
     await container.dispatcher.close()
+
+
+async def test_tick_does_not_block_the_event_loop_on_a_sqlite_writer(
+    tmp_path,
+) -> None:
+    """U06: the wait-deadline write waits off the event loop.
+
+    The re-audit held ``BEGIN IMMEDIATE`` for ~400 ms and a 20 ms event-loop
+    callback ran after 431 ms because ``tick`` wrote the deadline expiry
+    synchronously.  The write now runs in a worker thread tracked by the
+    dispatcher's I/O tracker, so the loop keeps serving callbacks while SQLite
+    is contended and the tick still completes after the writer releases.
+    """
+    core = build_container(
+        tmp_path, runtime=FakeRuntime(), adapter=FakeAdapter(), clock=FakeClock()
+    )
+    locked = threading.Event()
+    release = threading.Event()
+
+    def hold_writer() -> None:
+        with sqlite3.connect(core.db.path, timeout=5.0) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            locked.set()
+            release.wait(2.0)
+            writer.rollback()
+
+    holder = threading.Thread(target=hold_writer)
+    holder.start()
+    tick_task: asyncio.Task[None] | None = None
+    try:
+        assert await asyncio.to_thread(locked.wait, 5), "the writer lock was never held"
+        loop = asyncio.get_running_loop()
+        observed: asyncio.Future[float] = loop.create_future()
+        started = loop.time()
+
+        def beat() -> None:
+            if not observed.done():
+                observed.set_result(loop.time() - started)
+
+        loop.call_later(0.02, beat)
+        tick_task = asyncio.create_task(core.dispatcher.tick())
+        elapsed = await asyncio.wait_for(observed, 6)
+        assert elapsed < 0.15, f"the event loop was blocked for {elapsed:.3f}s"
+        release.set()
+        await tick_task
+        tick_task = None
+    finally:
+        release.set()
+        if tick_task is not None:
+            await asyncio.gather(tick_task, return_exceptions=True)
+        await asyncio.to_thread(holder.join, 6)
+        await core.dispatcher.close()
+        core.close()
+
+
+def test_busy_lane_claim_defers_instead_of_aborting_the_deadline_tick(
+    tmp_path,
+) -> None:
+    """U06: a lane claim that loses SQLite's writer lock is retried, not fatal.
+
+    The re-audit's standard run failed at ``_schedule_lane -> jobs.claim`` with
+    ``database is locked`` while another lane's publication CAS contended for
+    the writer lock.  The claim is now bounded by SQLite's busy timeout and a
+    busy error only defers the slot to the next tick; the publication deadline
+    still settles FAILED/TIMEOUT with zero assets.
+    """
+    runtime = FakeRuntime()
+    container = build_container(
+        tmp_path, runtime=runtime, adapter=FakeAdapter(), clock=SystemClock()
+    )
+    first = _submit(container, "busy-claim-publication-01")
+    _set_timeout(container, first, 1)
+    entered = threading.Event()
+    allow_publish = threading.Event()
+    locked = threading.Event()
+
+    class Contended(Dispatcher):
+        async def _before_commit(self, job_id: str, fence: str) -> None:
+            entered.set()
+            await asyncio.to_thread(allow_publish.wait, 10)
+
+    dispatcher = Contended(container)
+
+    def hold_writer() -> None:
+        # Longer than SQLite's 5 s busy timeout: the claim must give up and be
+        # retried instead of aborting the tick.
+        with sqlite3.connect(container.db.path, timeout=5.0) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            locked.set()
+            time.sleep(5.4)
+            writer.rollback()
+
+    async def drive() -> str:
+        await dispatcher.tick()
+        assert await asyncio.to_thread(entered.wait, 5)
+        # A second job is queued for the other CPU slot; its claim contends
+        # with the publication CAS for SQLite's writer lock.
+        second = _submit(container, "busy-claim-lane-01")
+        holder = threading.Thread(target=hold_writer)
+        holder.start()
+        try:
+            assert await asyncio.to_thread(locked.wait, 5)
+            allow_publish.set()
+            # Must not raise: the busy claim is deferred to the next tick.
+            await dispatcher.tick()
+            await dispatcher.drain()
+        finally:
+            allow_publish.set()
+            await asyncio.to_thread(holder.join, 10)
+        return second
+
+    second = asyncio.run(drive())
+    try:
+        document = container.jobs.public(first)
+        assert document["state"] == "FAILED"
+        assert document["error"]["code"] == "TIMEOUT"
+        assert document["artifact_ids"] == []
+        assert container.assets.artifacts_for_job(first) == []
+        assert _slot_owner(container, "cpu:0") is None
+        # The deferred claim retried on the next pass and the tick finished.
+        assert container.jobs.public(second)["state"] != "QUEUED"
+    finally:
+        asyncio.run(container.dispatcher.close())
