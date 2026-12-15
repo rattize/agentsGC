@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import sqlite3
 import stat
 import sys
@@ -18,6 +17,7 @@ from studio.backends.paths import spawn_worker
 from studio.contracts.runtime import RuntimeFault
 from studio.core.container import Container
 from studio.core.storelock import StoreLocked
+from studio.storage import objects as storage
 from tests.core.fakes import FakeRuntime, build_container
 from tests.core.test_dispatch import _submit
 from tests.integration.support import OPERATOR
@@ -44,17 +44,17 @@ async def test_x01_native_placement_rejects_linked_or_swapped_parent(
         parent = staging / "parent"
         if swap_parent:
             parent.mkdir()
-            replace = os.replace
+            place = storage._rename_native_noreplace
 
-            def swap_before_rename(source, target, **kwargs):
+            def swap_before_rename(source, destination, name):
                 nonlocal swapped
-                if not swapped and target == "artifact" and kwargs.get("dst_dir_fd") is not None:
+                if not swapped and name == "artifact":
                     parent.rename(displaced)
                     parent.symlink_to(outside, target_is_directory=True)
                     swapped = True
-                return replace(source, target, **kwargs)
+                return place(source, destination, name)
 
-            monkeypatch.setattr(os, "replace", swap_before_rename)
+            monkeypatch.setattr(storage, "_rename_native_noreplace", swap_before_rename)
         else:
             parent.symlink_to(outside, target_is_directory=True)
 

@@ -808,7 +808,7 @@ async def test_real_loopback_persistent_refusal_sends_one_health(
 ) -> None:
     async with _audio_app(tmp_path, readiness_seconds=0.035) as (
         _app,
-        _container,
+        container,
         _unit,
         upstream,
         adapter,
@@ -833,17 +833,32 @@ async def test_real_loopback_persistent_refusal_sends_one_health(
             transport=RecordingRefusal(),
             trust_env=False,
         )
-        started = asyncio.get_running_loop().time()
+        load_times: list[float] = []
+        real_load = adapter.load
+
+        async def timed_load(plan):
+            clock = asyncio.get_running_loop().time
+            started = clock()
+            try:
+                return await real_load(plan)
+            finally:
+                load_times.append(clock() - started)
+
+        async def delay_before_load(_claim):
+            # Exercise a pre-load delay longer than the readiness assertion.
+            await asyncio.sleep(0.32)
+
+        adapter.load = timed_load
+        container.dispatcher._after_claim = delay_before_load
         job_id = await _submit_audio(api, "u03-refusal")
         final = await _wait_terminal_async(api, job_id)
-        elapsed = asyncio.get_running_loop().time() - started
 
     assert final["state"] == "FAILED", final
     assert final["error"]["code"] == "MODEL_UNAVAILABLE", final
     # On the audited base the 35 ms sleep reached the deadline and a second
     # /health was sent at ~35.6 ms.
     assert attempts == ["/health"], attempts
-    assert 0.03 <= elapsed < 0.3, elapsed
+    assert len(load_times) == 1 and 0.03 <= load_times[0] < 0.3, load_times
     assert upstream.paths == []
 
 

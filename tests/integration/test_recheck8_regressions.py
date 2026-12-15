@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import errno
 import json
-import os
 import sqlite3
 import sys
 import threading
@@ -16,6 +15,7 @@ import pytest
 from studio.api import fixtures
 from studio.backends.paths import spawn_worker
 from studio.contracts.runtime import RuntimeFault
+from studio.storage import objects as storage
 from tests.core.fakes import FakeRuntime, build_container
 from tests.core.test_dispatch import _submit
 from tests.core.test_recheck5_regressions import _short_busy_timeout
@@ -32,8 +32,7 @@ async def test_y01_failed_native_batch_reclaims_only_its_own_entries(
     app = _build_app(tmp_path)
     store = app.state.container.objects
     displaced = tmp_path / "displaced"
-    replace = os.replace
-    open_entry = os.open
+    place = storage._rename_native_noreplace
     injected = False
 
     async with app.router.lifespan_context(app):
@@ -54,32 +53,22 @@ async def test_y01_failed_native_batch_reclaims_only_its_own_entries(
             parent.mkdir()
             injected = True
 
-        def replace_second(source, target, **kwargs):
-            if target == "second" and kwargs.get("dst_dir_fd") is not None and not injected:
+        def place_second(source, destination, name):
+            if name == "second" and not injected:
                 displace_parent()
                 if failure == "io-error":
-                    replace(source, target, **kwargs)
+                    place(source, destination, name)
                     raise OSError(errno.EIO, "fixture rename failure")
                 if failure == "same-name-replacement":
                     # Free the name before recreating it, so the test also
                     # exercises pinning the original inode against reuse.
                     (displaced / "first").unlink()
                     (displaced / "first").write_bytes(b"replacement")
-            return replace(source, target, **kwargs)
+                if failure == "collision":
+                    (displaced / "second").write_bytes(b"collision")
+            return place(source, destination, name)
 
-        def collide_on_open(name, flags, *args, **kwargs):
-            if (
-                name == "second" and flags & os.O_EXCL
-                and kwargs.get("dir_fd") is not None and not injected
-            ):
-                displace_parent()
-                (displaced / "second").write_bytes(b"collision")
-            return open_entry(name, flags, *args, **kwargs)
-
-        if failure == "collision":
-            monkeypatch.setattr(os, "open", collide_on_open)
-        else:
-            monkeypatch.setattr(os, "replace", replace_second)
+        monkeypatch.setattr(storage, "_rename_native_noreplace", place_second)
 
         frames = [["parent/first", "78"], [f"{second_parent.name}/second", "79"]]
         worker = await spawn_worker(

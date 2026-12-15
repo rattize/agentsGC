@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ctypes
+import errno
 import fcntl
 import functools
 import hashlib
@@ -327,31 +329,37 @@ def _open_tree_path(root: Path, parts: tuple[str, ...]) -> Iterator[int]:
 
 
 @contextmanager
-def _directory_chain(
+def _directory_path(
     base: Path, parts: tuple[str, ...], *, create_children: bool = False
-) -> Iterator[list[int]]:
-    """Pin each directory so the caller can recheck its place in the tree."""
-    with contextlib.ExitStack() as stack:
-        current = os.open(base, DIRECTORY_FLAGS)
-        stack.callback(os.close, current)
-        chain = [current]
+) -> Iterator[tuple[int, list[tuple[int, int]]]]:
+    """Walk without following links, retaining only the final directory FD."""
+    current = os.open(base, DIRECTORY_FLAGS)
+    identities = []
+    try:
         for index, part in enumerate(parts):
-            if create_children and index:
-                _verify_directory_chain(base, parts[:index], chain)
+            info = os.fstat(current)
+            identities.append((info.st_dev, info.st_ino))
+            try:
+                following = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
+            except FileNotFoundError:
+                if not create_children or index == 0:
+                    raise
+                _verify_directory_path(base, parts[:index], identities)
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, mode=0o700, dir_fd=current)
-            current = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
-            stack.callback(os.close, current)
-            chain.append(current)
-        yield chain
+                following = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
+            os.close(current)
+            current = following
+        info = os.fstat(current)
+        identities.append((info.st_dev, info.st_ino))
+        yield current, identities
+    finally:
+        os.close(current)
 
 
-def _verify_directory_chain(base: Path, parts: tuple[str, ...], chain: list[int]) -> None:
-    if not os.path.samestat(os.stat(base, follow_symlinks=False), os.fstat(chain[0])):
-        raise StorageError("ARTIFACT_INVALID", "The worker output directory changed")
-    for parent, part, child in zip(chain, parts, chain[1:]):
-        current = os.stat(part, dir_fd=parent, follow_symlinks=False)
-        if not os.path.samestat(current, os.fstat(child)):
+def _verify_directory_path(base: Path, parts: tuple[str, ...], expected: list[tuple[int, int]]) -> None:
+    with _directory_path(base, parts) as (_, actual):
+        if actual != expected:
             raise StorageError("ARTIFACT_INVALID", "The worker output directory changed")
 
 
@@ -359,41 +367,62 @@ def _native_entry_matches(parent: int, name: str, expected: os.stat_result) -> b
     return os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), expected)
 
 
+@functools.cache
+def _renameat2():
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, "Atomic native placement is unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    return rename
+
+
+def _rename_native_noreplace(source: int, destination: int, name: str) -> None:
+    """Move within the Linux store, with the kernel checking destination absence."""
+    rename_noreplace = 1  # Linux RENAME_NOREPLACE
+    encoded = os.fsencode(name)
+    if _renameat2()(source, encoded, destination, encoded, rename_noreplace) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+class _NativeDestinationOccupied(StorageError):
+    """A separate entry occupies an otherwise verified staging destination."""
+
+
 @contextmanager
 def _place_native_file(
     source: int, destination: int, name: str, verify: Callable[[], None]
 ) -> Iterator[os.stat_result]:
     """Keep a placed inode pinned until the enclosing batch succeeds."""
-    with contextlib.ExitStack() as evidence:
-        original_fd = os.open(
-            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source
-        )
-        evidence.callback(os.close, original_fd)
+    original_fd = os.open(
+        name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source
+    )
+    try:
         original = os.fstat(original_fd)
         if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
             raise StorageError("ARTIFACT_INVALID", "The worker output file changed")
         verify()
-        placeholder_fd = os.open(
-            name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600, dir_fd=destination,
-        )
-        evidence.callback(os.close, placeholder_fd)
-        placeholder = os.fstat(placeholder_fd)
         try:
-            verify()
-            if not _native_entry_matches(destination, name, placeholder):
-                raise StorageError("ARTIFACT_INVALID", "The worker output path was reused")
-            os.replace(name, name, src_dir_fd=source, dst_dir_fd=destination)
+            try:
+                _rename_native_noreplace(source, destination, name)
+            except FileExistsError:
+                verify()
+                raise _NativeDestinationOccupied(
+                    "ARTIFACT_INVALID", "The worker output path was reused"
+                ) from None
             os.fsync(destination)
             verify()
             yield original
         except BaseException:
             # The visible path may now name a different directory or inode.
             with contextlib.suppress(FileNotFoundError):
-                current = os.stat(name, dir_fd=destination, follow_symlinks=False)
-                if os.path.samestat(current, placeholder) or os.path.samestat(current, original):
+                if _native_entry_matches(destination, name, original):
                     os.unlink(name, dir_fd=destination)
             raise
+    finally:
+        os.close(original_fd)
 
 
 def _make_tree_readonly(root: Path) -> list[tuple[tuple[str, ...], os.stat_result]]:
@@ -623,7 +652,9 @@ class _NativeProcess:
                     | getattr(os, "O_CLOEXEC", 0),
                     0o600,
                 )
-            except OSError:
+            except OSError as exc:
+                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                    raise
                 raise _ProtocolError("the output path is not available") from None
             try:
                 remaining = size
@@ -723,29 +754,38 @@ class _NativeProcess:
         """Move accepted files into staging after the group is gone."""
         staging = self._store.staging_dir
         placed = []
+        directories = {}
         try:
             with contextlib.ExitStack() as batch:
                 for relative, _source, _size in self._accepted:
                     parts = self._store._parts(relative)
                     parents = (self._fence, *parts[:-1])
-                    target = batch.enter_context(
-                        _directory_chain(staging, parents, create_children=True)
-                    )
-                    verify = functools.partial(_verify_directory_chain, staging, parents, target)
-                    with _directory_chain(self._output_dir, parts[:-1]) as source:
-                        original = batch.enter_context(
-                            _place_native_file(source[-1], target[-1], parts[-1], verify)
+                    if parents not in directories:
+                        target, identities = batch.enter_context(
+                            _directory_path(staging, parents, create_children=True)
                         )
-                    placed.append((verify, target[-1], parts[-1], original))
-                for verify, target_fd, name, original in placed:
+                        source, _ = batch.enter_context(
+                            _directory_path(self._output_dir, parts[:-1])
+                        )
+                        verify = functools.partial(
+                            _verify_directory_path, staging, parents, identities
+                        )
+                        directories[parents] = (source, target, verify)
+                    source, target, verify = directories[parents]
+                    original = batch.enter_context(
+                        _place_native_file(source, target, parts[-1], verify)
+                    )
+                    placed.append((target, parts[-1], original))
+                for _, _, verify in directories.values():
                     verify()
-                    if not _native_entry_matches(target_fd, name, original):
+                for target, name, original in placed:
+                    if not _native_entry_matches(target, name, original):
                         raise StorageError("ARTIFACT_INVALID", "The worker output file changed")
         except OSError as exc:
-            if exc.errno in (28, 122):
-                raise StorageError(
-                    "DISK_FULL", "The data filesystem is full"
-                ) from None
+            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise StorageError("DISK_FULL", "The data filesystem is full") from None
+            if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOSYS, errno.EOPNOTSUPP):
+                raise StorageError("INTERNAL", "Native placement is unavailable") from None
             raise StorageError(
                 "ARTIFACT_INVALID", "The worker output could not be stored"
             ) from None
@@ -800,7 +840,10 @@ class _NativeProcess:
                 failure = RuntimeFault(exc.code, exc.public_message)
                 over = True
                 self._store._remove_native_output(self._fence)
-                _force_rmtree(self._root)
+                # A valid staging parent with a conflicting entry is left to
+                # ordinary fence cleanup. The batch has removed its own files.
+                if not isinstance(exc, _NativeDestinationOccupied):
+                    _force_rmtree(self._root)
         self._store._close_native(self._fence, self._root, self._reservation)
         self._settled = True
         if abort:
