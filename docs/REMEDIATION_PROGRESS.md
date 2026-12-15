@@ -208,3 +208,94 @@ Recheck gate at `b8e030c` (+ docs):
 
 A16 real GPU/NVML/systemd, a real Stable Audio instance, GitHub Actions
 execution and product-specific MCP clients remain unverified operator gates.
+
+## Independent re-audit (0d9a9ea) — T01–T06
+
+The fourth re-audit reports are preserved under `audit/recheck-0d9a9ea/`.  The
+audited implementation is `0d9a9ea`.  Base for this package: `fe561d7` (the W1
+Core ownership/shutdown, W2 staging budget, W3 readiness/qualification and W4
+lane/progress merges `4d42bfb`, `421e5c2`, `63199fb`, `db86c13`).  Branch:
+`fix/r3-qa`; package commit `7b841ca` (tests and map), followed by this record.
+Findings and the integration map live in
+`tests/integration/RECHECK3_REGRESSIONS.md`.
+
+| Package | Findings | Branch | State |
+|---|---|---|---|
+| W1 Core ownership / shutdown I/O | T01, T04 publication hook, T05 tick, T06 success marker | `fix/r3-core` | merged (`4d42bfb`) |
+| W2 staging output budget | T02 | `fix/r3-storage` | merged (`db86c13`) |
+| W3 readiness / qualified capability | T03, T04 | `fix/r3-backend` | merged (`63199fb`) |
+| W4 CPU lane / progress | T05, T06 | `fix/r3-runtime` | merged (`421e5c2`) |
+| W5 integration QA | T01–T06 regressions and release gate | `fix/r3-qa` | `7b841ca` + this record |
+
+| Finding | Correction | Regression evidence | Before → after (fixture) |
+|---|---|---|---|
+| T01 stale writer after hand-off | every store mutation is gated by `StoreOwnership`; the dispatcher tracks collection/placement/private-input I/O and holds the data-root lock until it ends; publication is aborted once the lock is released | `tests/integration/test_recheck3_regressions.py` (publication, collection, preparation barriers), `test_process_lifecycle.py::test_graceful_shutdown_hands_off_without_a_stale_writer`, `tests/core/test_store_ownership.py`, `tests/core/test_storelock.py` | audit: old thread committed `POST_PROCESSING→SUCCEEDED` and 2 asset rows after the next owner acquired the lock → now `StoreOwnershipLost`, rows/files byte-identical, and a real second process starts only after a graceful shutdown while the writer is still blocked |
+| T02 output exceeds the store budget | the adapter output gate reserves against the shared ledger before the first byte; failure/cancel/restart release and reclaim | `test_audit_budget_rejects_the_mock_output_with_zero_fragments`, `test_exact_fit_mock_generation_succeeds_and_settles`, `test_concurrent_upload_and_generation_with_private_inputs_stay_in_budget`, `test_failure_cancel_and_restart_reclaim_the_staging_budget`, `tests/core/test_storage_capacity.py` | audit: cap 100 B, usage 255 B, reserved 0, later `DISK_FULL` → now `FAILED/DISK_FULL` before any byte, 0 assets/fragments, sampled `usage+reserved <= 100`; exact 510 B fit and a 760 B concurrent peak both stay inside |
+| T03 readiness deadline and auth termination | one monotonic deadline bounds each GET and the load decision; a non-200 health is preserved and the catalogue is not requested; only `ConnectError`/`ConnectTimeout` retry | `test_slow_health_crossing_the_window_never_loads_or_generates`, `test_slow_models_crossing_the_window_never_loads_or_generates`, `test_auth_denial_then_catalogue_disconnect_is_one_health`, `test_read_timeout_during_readiness_is_not_retried`, `test_cancellation_during_a_slow_health_response_is_terminal`, `test_success_inside_the_window_loads_and_generates_once`, `tests/backends/test_stable_audio_readiness.py` | audit: 50 ms window, 150 ms health → load at 151 ms and generate 1; 401 then catalogue disconnect → health/models 5/5 → now health=1, models=0, load/generate=0/0, `MODEL_UNAVAILABLE`; a success inside the window still yields one load, one generate and a valid WAV |
+| T04 failed generation loses the observed capability | the observed capability is published in a `finally` around `runtime.execute`, so a failed generate still refreshes the registry; a failed load clears `qualified` and keeps 30 s | `test_failed_generation_after_a_qualified_load_keeps_the_observed_maximum`, `test_failed_load_keeps_the_configured_maximum`, `tests/e2e/test_mcp_stdio.py::test_mcp_reports_the_qualified_maximum_after_a_failed_generation`, `tests/core/test_capability_refresh.py` | audit: REST max 30, adapter 3, 4 s submit 202 → now REST and real stdio MCP `get_model` both 3/3, 4 s submit 422 `INVALID_INPUT` on both surfaces, one load/generate and one unit start; a failed load keeps 30 and still accepts 4 s |
+| T05 GPU stop blocks the CPU lane | CPU claim/execute/finish/cancel run before the GPU gate and cancellation runs in its own task; the GPU lane is a background tick; a CPU fence bypasses the GPU lock | `test_two_cpu_jobs_and_a_cpu_cancel_settle_while_a_gpu_stop_is_held`, `test_a_quarantining_gpu_stop_does_not_block_the_cpu_lane`, `tests/core/test_dispatch_lanes.py`, `tests/runtime/test_lane_independence.py` | audit: CPU job `QUEUED` for the held 1.25 s → now two CPU jobs `SUCCEEDED`, a third `CANCELLED`, GPU stays `CANCELLING`, the next GPU job `QUEUED` and `start_calls == 1`; a failing stop yields `CLEANUP_UNVERIFIED`/`QUARANTINED` while CPU work continues |
+| T06 stage changes bypass 1 Hz and success leaves a marker | the normal-progress limit is per fence regardless of stage; genuine state transitions are immediate; every terminal/requeue/claim clears the fence history | `test_stage_changes_in_one_fixed_tick_are_rate_limited`, `test_loading_and_running_are_immediate_and_stale_fences_are_rejected`, `test_success_failure_and_cancel_leave_no_progress_marker`, `tests/core/test_progress.py`, `tests/core/test_progress_lifecycle.py` | audit: accepted 4/4, revision +4, retained marks 1 → now accepted 1/4, revision +1, marks 0; LOADING/RUNNING immediate; stale fences rejected; success/failure/cancel/requeue leave no marker |
+
+Integration notes:
+
+- The audit diagnostic `audit/recheck-0d9a9ea/verify.py` exits **1** and aborts
+  where it asserts the old defect: `publication_after_shutdown` at
+  `result['assets']` (the old writer raised `StoreOwnershipLost` and published
+  0 assets), `unreserved_staging` at `peak['usage']` (the job failed
+  `DISK_FULL` before execution), and `slow_readiness` at `times['load']` (no
+  load was sent).  The corrected observations printed before those aborts:
+  `health=1, models=0, load/generate=0/0, code=MODEL_UNAVAILABLE`;
+  `REST max=3.0, adapter max=3.0, 4s submit=422`;
+  `CPU submission while owned GPU stop is held: SUCCEEDED`;
+  `progress in one clock tick: accepted=1/4, revision increased by 1; final=SUCCEEDED, retained marks=0`.
+  The exit status is not acceptance; the outcomes above are asserted by tests.
+- T01's process case adds two test-only helper seams:
+  `CREATION_TEST_PUBLISH_BARRIER` holds the real success CAS in the child and
+  `CREATION_TEST_SHUTDOWN_FILE` triggers uvicorn's graceful lifespan shutdown.
+  The helper runs uvicorn on a worker thread (the parent reads the ready line),
+  so uvicorn's own SIGTERM handler is not installed there; the file is the
+  equivalent operator action for the fixture.  The SIGKILL and second-Core
+  process tests are preserved unchanged.
+- Every T01–T06 measurement uses fixtures: a fake dedicated unit, a fake NVML
+  observer, an `httpx.MockTransport` upstream and temporary SQLite/storage.
+  No physical GPU, NVML, systemd unit, model weight, network service or real
+  Stable Audio instance was touched.  The T02 byte counts and the T05 stop are
+  therefore fixture measurements, not physical disk/GPU measurements.
+
+### Gate at `7b841ca` (+ this record)
+
+- `contracts/validate.py`: **OK**.
+- `uv run --locked --no-sync pytest -q`: **831 passed, 4 skipped**, 243.01 s.
+  The four skips are the opt-in browser cases.
+- `(cd mcp && uv run --locked --no-sync pytest -q)`: **123 passed**, 5.23 s.
+- `(cd web && npm run typecheck && npm run build && npm test)`: typecheck and
+  production build OK, **54 tests passed**.
+- `CREATION_BROWSER_TESTS=1 ... pytest tests/e2e/test_browser_smoke.py -q`:
+  **4 passed**, 59.26 s — Chromium 1280×900, Chromium 480×800, Firefox
+  1280×900, Firefox 480×800.
+- `pytest -q tests/e2e/test_mcp_stdio.py tests/core/test_wheel_packaging.py`:
+  **6 passed**, 9.05 s (four real stdio MCP cases, including the new T04 case,
+  and two wheel cases).
+- Wheel: built and unpacked into a temporary directory, then run from an empty
+  working directory; migration, one mock job (`SUCCEEDED`, artifacts present)
+  and the config digest (64 hex) succeeded (`tests/core/test_wheel_packaging.py`).
+- `uvx --offline ruff check --select F821 studio mcp/src mcp/tests tests contracts audit`:
+  **clean**.
+- `python audit/recheck-0d9a9ea/verify.py`: exit 1 (old-defect aborts); corrected
+  observations recorded above.
+- The new T01–T06 file plus the process hand-off case passed three consecutive
+  runs (21 + 1 cases) with no flake.
+
+### Remaining work and operator gates
+
+- No application defect was found by this QA package.  Two observations while
+  authoring the regressions were test-fixture corrections, not product defects:
+  the collection barrier legitimately leaves placed objects for the next owner
+  to quarantine (the test now asserts that), and the concurrent T02 peak
+  includes the private input copy, the stored input object, the staged output
+  and the placement reservation (the budget was raised to the measured 760 B).
+- Unverified operator gates: A16 real GPU/NVML/systemd measurements, a real
+  Stable Audio instance and real credentials, GitHub Actions execution,
+  product MCP clients (OpenCode/Codex/Claude Code), real SSH/TLS and a physical
+  `ENOSPC`/power-loss recovery exercise.  None is claimed by this record.
+
