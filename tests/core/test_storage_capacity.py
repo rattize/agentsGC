@@ -15,19 +15,30 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from fastapi.testclient import TestClient
 
 from studio.api import fixtures
 from studio.api.assets import _receive_upload
 from studio.api.errors import ApiError
-from studio.contracts.runtime import ArtifactCandidate
+from studio.app import create_app
+from studio.backends.paths import write_artifact
+from studio.contracts.runtime import ArtifactCandidate, RuntimeFault
 from studio.core.config import LimitsSettings
 from studio.storage import objects as objects_module
 from studio.storage.objects import ObjectStore, StorageError
-from tests.core.fakes import core_app
+from studio.storage.staging import staging_limit, staging_write
+from tests.core.fakes import FakeRuntime, core_app
+from tests.integration.support import (
+    base_config,
+    submit_ok,
+    wait_terminal,
+    write_config,
+)
 
 OPERATOR = {"Authorization": "Bearer fixture-operator-token-0000000000000001"}
 PAYLOAD = fixtures.png_checkerboard()
@@ -54,7 +65,7 @@ class FakeRequest:
 def _store(tmp_path: Path, limit: int, **limits) -> ObjectStore:
     settings = LimitsSettings(
         store_bytes=limit,
-        reserve_bytes=0,
+        reserve_bytes=limits.pop("reserve_bytes", 0),
         max_artifacts=4,
         max_job_bytes=1024 * 1024,
         **limits,
@@ -62,6 +73,70 @@ def _store(tmp_path: Path, limit: int, **limits) -> ObjectStore:
     store = ObjectStore(tmp_path, settings)
     store.ensure_layout()
     return store
+
+
+@contextmanager
+def _capacity_sampler(store: ObjectStore):
+    """Poll the ledger while a job runs and report the highest charge seen.
+
+    ``capacity_used`` reads ``usage() + reserved_bytes`` under the ledger lock,
+    so the sample cannot straddle a rename.  The fallback keeps the sampler
+    usable against the audited base, which has no such helper.
+    """
+    peak = {"value": 0}
+    stop = threading.Event()
+
+    def sample() -> int:
+        reader = getattr(store, "capacity_used", None)
+        if reader is not None:
+            return reader()
+        with store._lock:
+            return store.usage() + store._reserved
+
+    def run() -> None:
+        while not stop.is_set():
+            peak["value"] = max(peak["value"], sample())
+            time.sleep(0.001)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        yield peak
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+
+
+@contextmanager
+def _real_mock_app(tmp_path: Path, **limits):
+    """A real mock-profile app (real adapters, real dispatcher)."""
+    config = base_config(limits=limits)
+    app = create_app(
+        data_dir=tmp_path / "data",
+        config_path=write_config(tmp_path / "studio.yaml", config),
+        profile="mock",
+    )
+    with TestClient(app) as client:
+        yield client, app.state.container
+
+
+def _submit_job(client, key: str) -> dict:
+    response = client.post(
+        "/v1/jobs",
+        headers={**OPERATOR, "Idempotency-Key": key},
+        json={
+            "project_id": "demo",
+            "model": {"id": "mock-image", "version": "1"},
+            "parameters": {"prompt": "budget"},
+        },
+    )
+    assert response.status_code == 202, response.text
+    return response.json()
+
+
+async def _drive(container) -> None:
+    await container.dispatcher.tick()
+    await container.dispatcher.drain()
 
 
 def _rendezvous(store: ObjectStore) -> threading.Barrier:
@@ -647,3 +722,373 @@ def test_restart_reclaims_incoming_and_staging_and_clears_reservations(
     # The reclaimed space is usable again without a stale reservation.
     assert restarted.put_bytes(PAYLOAD).bytes == SIZE
     assert restarted.usage() == 2 * SIZE
+
+
+# -- T02: adapter staging is budgeted before the write -----------------------
+
+
+class _Lost(Exception):
+    """Stand-in for W1's ``StoreOwnershipLost``."""
+
+
+class _Ownership:
+    def __init__(self) -> None:
+        self.calls = 0
+        self.lost = False
+
+    def require(self) -> None:
+        self.calls += 1
+        if self.lost:
+            raise _Lost("the store was handed over")
+
+
+class _WritingRuntime(FakeRuntime):
+    """FakeRuntime plus jobs that write through ``write_artifact``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.oversize: set[str] = set()
+        self.oversize_bytes = 0
+        self.write_then_fail: set[str] = set()
+        self.write_then_hold: set[str] = set()
+        self.hold_next = False
+        self.gates: dict[str, bool] = {}
+        self.samples: list[tuple[str, int, int]] = []
+        self.observer = None
+
+    def _record(self, plan) -> None:
+        self.gates[plan.job_id] = staging_limit(plan.staging) is not None
+
+    def _observe(self, job_id: str, label: str) -> None:
+        if self.observer is not None:
+            usage, reserved = self.observer()
+            self.samples.append((label, usage, reserved))
+
+    async def execute(self, plan, emit):
+        if plan.job_id in self.oversize:
+            self._record(plan)
+            self._observe(plan.job_id, "before")
+            write_artifact(plan.staging, "oversized.bin", b"x" * self.oversize_bytes)
+            self._observe(plan.job_id, "after")
+        if plan.job_id in self.write_then_fail:
+            self._record(plan)
+            write_artifact(plan.staging, "out.png", fixtures.png_checkerboard())
+            raise RuntimeFault("UPSTREAM_ERROR", "scripted failure")
+        if plan.job_id in self.write_then_hold or self.hold_next:
+            self._record(plan)
+            write_artifact(plan.staging, "out.png", fixtures.png_checkerboard())
+            self.entered_event(plan.job_id).set()
+            await self._pause(plan)
+        return await super().execute(plan, emit)
+
+
+def test_audit_case_rejects_mock_output_before_it_reaches_staging(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """T02: cap 100 B, reserve 1 B, a normal mock-image job fails before writing."""
+    import studio.backends.mock as mock_module
+
+    with _real_mock_app(tmp_path, store_bytes=101, reserve_bytes=1) as (client, container):
+        observed: list[tuple[str, int, int]] = []
+        real = mock_module.write_artifact
+
+        def spy(staging, relative_path, data):
+            observed.append(
+                ("before", container.objects.usage(), container.objects.reserved_bytes)
+            )
+            path = real(staging, relative_path, data)
+            observed.append(
+                ("after", container.objects.usage(), container.objects.reserved_bytes)
+            )
+            return path
+
+        monkeypatch.setattr(mock_module, "write_artifact", spy)
+        with _capacity_sampler(container.objects) as peak:
+            accepted = submit_ok(client, OPERATOR, "t02-audit-staging-budget")
+            final = wait_terminal(client, OPERATOR, accepted["id"])
+
+        assert final["state"] == "FAILED", final
+        assert final["error"]["code"] == "DISK_FULL", final
+        assert final["artifact_ids"] == []
+        # The adapter asked to write exactly once and the gate refused before
+        # the file existed; the audited code wrote 255 B first and only then
+        # noticed at collection.
+        assert observed == [("before", 0, 0)], observed
+        assert max(usage + reserved for _, usage, reserved in observed) <= 100
+        assert peak["value"] <= 100, peak
+        assert container.objects.usage() == 0
+        assert container.objects.reserved_bytes == 0
+        assert list(container.objects.staging_dir.iterdir()) == []
+        assert _temp_files(container.objects) == []
+        assert [path for path in container.objects.objects_dir.rglob("*") if path.is_file()] == []
+
+
+def test_exact_fit_staging_write_settles_to_the_budget(tmp_path: Path) -> None:
+    """T02: a write that exactly fills the budget succeeds and settles exactly."""
+    store = _store(tmp_path, 101, reserve_bytes=1)
+    staging = store.new_staging("exact-fit")
+    assert staging_limit(staging) is not None
+
+    payload = b"a" * 100
+    path = write_artifact(staging, "out.bin", payload)
+    assert path.read_bytes() == payload
+    assert store.usage() == 100
+    assert store.reserved_bytes == 0
+    assert store.capacity_used() == 100
+    assert _temp_files(store) == []
+
+    # One more byte is refused before it exists, and the settled byte stays.
+    with pytest.raises(RuntimeFault) as excinfo:
+        write_artifact(staging, "extra.bin", b"b")
+    assert excinfo.value.code == "DISK_FULL"
+    assert store.usage() == 100
+    assert store.reserved_bytes == 0
+    assert _temp_files(store) == []
+    assert not (staging / "extra.bin").exists()
+
+    store.cleanup_staging("exact-fit")
+    assert store.usage() == 0
+    assert store.reserved_bytes == 0
+    assert list(store.staging_dir.iterdir()) == []
+    # Without a registered gate (fake plans) the helper is a no-op.
+    with staging_write(tmp_path / "no-gate", 5) as pending:
+        assert pending is None
+
+
+def test_mock_generation_exactly_fitting_staging_and_placement_succeeds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """T02: mock-image total 255 B; 510 B covers staging plus the placement copy."""
+    import studio.backends.mock as mock_module
+
+    gated: list[bool] = []
+    real = mock_module.write_artifact
+
+    def spy(staging, relative_path, data):
+        gated.append(staging_limit(staging) is not None)
+        return real(staging, relative_path, data)
+
+    monkeypatch.setattr(mock_module, "write_artifact", spy)
+    with _real_mock_app(tmp_path, store_bytes=511, reserve_bytes=1) as (client, container):
+        with _capacity_sampler(container.objects) as peak:
+            accepted = submit_ok(client, OPERATOR, "t02-exact-fit-job")
+            final = wait_terminal(client, OPERATOR, accepted["id"])
+
+        assert final["state"] == "SUCCEEDED", final
+        assert final["artifact_ids"]
+        assert gated and all(gated), gated
+        assert peak["value"] <= 510, peak
+        assert container.objects.usage() == 255
+        assert container.objects.reserved_bytes == 0
+        assert container.objects.capacity_used() == 255
+        assert list(container.objects.staging_dir.iterdir()) == []
+        assert _temp_files(container.objects) == []
+
+
+def test_fixture_write_over_budget_leaves_no_fragment_and_the_next_job_runs(
+    tmp_path: Path,
+) -> None:
+    """T02: an over-budget ``write_artifact`` is DISK_FULL with nothing left."""
+    runtime = _WritingRuntime()
+    budget = 400
+    config = {"limits": {"store_bytes": budget + 1, "reserve_bytes": 1}}
+    with core_app(tmp_path, runtime=runtime, config=config) as (client, container):
+        runtime.oversize_bytes = budget + 1
+        runtime.observer = lambda: (
+            container.objects.usage(),
+            container.objects.reserved_bytes,
+        )
+        oversized = _submit_job(client, "t02-oversized-output")["id"]
+        runtime.oversize.add(oversized)
+        asyncio.run(_drive(container))
+
+        document = client.get(f"/v1/jobs/{oversized}", headers=OPERATOR).json()
+        assert document["state"] == "FAILED", document
+        assert document["error"]["code"] == "DISK_FULL", document
+        assert document["artifact_ids"] == []
+        # The staging directory had a gate and the oversized write was refused
+        # before a byte was created; the audited code wrote the file first.
+        assert runtime.gates[oversized] is True
+        assert runtime.samples == [("before", 0, 0)], runtime.samples
+        assert max(usage + reserved for _, usage, reserved in runtime.samples) <= budget
+        assert container.objects.usage() == 0
+        assert container.objects.reserved_bytes == 0
+        assert list(container.objects.staging_dir.iterdir()) == []
+        assert _temp_files(container.objects) == []
+        assert [path for path in container.objects.objects_dir.rglob("*") if path.is_file()] == []
+
+        # Cleanup returned the reservation: a normal job fits again.
+        normal = _submit_job(client, "t02-after-oversized")["id"]
+        asyncio.run(_drive(container))
+        after = client.get(f"/v1/jobs/{normal}", headers=OPERATOR).json()
+        assert after["state"] == "SUCCEEDED", after
+        assert after["artifact_ids"]
+        assert container.objects.reserved_bytes == 0
+        assert _temp_files(container.objects) == []
+
+
+def test_failed_execution_returns_the_staging_budget(tmp_path: Path) -> None:
+    runtime = _WritingRuntime()
+    budget = 400
+    config = {"limits": {"store_bytes": budget + 1, "reserve_bytes": 1}}
+    with core_app(tmp_path, runtime=runtime, config=config) as (client, container):
+        failed = _submit_job(client, "t02-write-then-fail")["id"]
+        runtime.write_then_fail.add(failed)
+        asyncio.run(_drive(container))
+
+        document = client.get(f"/v1/jobs/{failed}", headers=OPERATOR).json()
+        assert document["state"] == "FAILED", document
+        assert document["error"]["code"] == "UPSTREAM_ERROR", document
+        assert runtime.gates[failed] is True
+        assert container.objects.usage() == 0
+        assert container.objects.reserved_bytes == 0
+        assert list(container.objects.staging_dir.iterdir()) == []
+        assert _temp_files(container.objects) == []
+
+
+def test_cancelled_execution_returns_the_staging_budget(tmp_path: Path) -> None:
+    runtime = _WritingRuntime()
+    budget = 400
+    config = {"limits": {"store_bytes": budget + 1, "reserve_bytes": 1}}
+    with core_app(
+        tmp_path, runtime=runtime, config=config, start_dispatcher=True
+    ) as (client, container):
+        # Arm the runtime before the submission: the live dispatcher may claim
+        # the job as soon as the 202 returns.
+        runtime.hold_next = True
+        job_id = _submit_job(client, "t02-write-then-cancel")["id"]
+        deadline = time.monotonic() + 15
+        while not runtime.entered_event(job_id).is_set():
+            assert time.monotonic() < deadline, "the runtime never wrote staging"
+            time.sleep(0.01)
+        assert container.objects.usage() > 0
+
+        cancelled = client.post(f"/v1/jobs/{job_id}/cancel", headers=OPERATOR)
+        assert cancelled.status_code == 200, cancelled.text
+        final = wait_terminal(client, OPERATOR, job_id)
+        assert final["state"] == "CANCELLED", final
+        assert runtime.gates[job_id] is True
+        assert container.objects.usage() == 0
+        assert container.objects.reserved_bytes == 0
+        assert list(container.objects.staging_dir.iterdir()) == []
+        assert _temp_files(container.objects) == []
+
+
+def test_restart_reclaims_staged_output_and_accepts_a_new_fence(tmp_path: Path) -> None:
+    settings = LimitsSettings(
+        store_bytes=201,
+        reserve_bytes=1,
+        max_artifacts=4,
+        max_job_bytes=1024 * 1024,
+    )
+    store = ObjectStore(tmp_path, settings)
+    store.ensure_layout()
+    staging = store.new_staging("restart-staged")
+    assert staging_limit(staging) is not None
+    write_artifact(staging, "out.bin", b"a" * 100)
+    assert store.usage() == 100
+
+    restarted = ObjectStore(tmp_path, settings)
+    restarted.ensure_layout()
+    restarted.recover_orphans(set())
+    assert restarted.cleanup_all_staging() == 1
+    assert restarted.usage() == 0
+    assert restarted.reserved_bytes == 0
+    assert list(restarted.staging_dir.iterdir()) == []
+    assert _temp_files(restarted) == []
+    # The retired fence's gate is gone; a fresh fence gets its own.
+    assert staging_limit(staging) is None
+
+    fresh = restarted.new_staging("restart-fresh")
+    write_artifact(fresh, "out.bin", b"a" * 100)
+    assert restarted.usage() == 100
+    assert restarted.reserved_bytes == 0
+    restarted.cleanup_staging("restart-fresh")
+    assert restarted.usage() == 0
+
+
+def test_concurrent_upload_and_mock_generation_stay_within_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # Generation peak 510 B (staging + placement) plus an upload's 158 B
+    # (intake + placement) fits with slack, so neither is refused spuriously.
+    import studio.backends.mock as mock_module
+
+    budget = 732
+    gated: list[bool] = []
+    real = mock_module.write_artifact
+
+    def spy(staging, relative_path, data):
+        gated.append(staging_limit(staging) is not None)
+        return real(staging, relative_path, data)
+
+    monkeypatch.setattr(mock_module, "write_artifact", spy)
+    with _real_mock_app(tmp_path, store_bytes=budget + 1, reserve_bytes=1) as (
+        client,
+        container,
+    ):
+        with _capacity_sampler(container.objects) as peak:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                upload = pool.submit(_import, client, "t02-mixed-upload")
+                job = _submit_job(client, "t02-mixed-generation")
+                final = wait_terminal(client, OPERATOR, job["id"])
+                response = upload.result(timeout=30)
+
+        assert response.status_code == 201, response.text
+        assert final["state"] == "SUCCEEDED", final
+        assert final["artifact_ids"]
+        assert gated and all(gated), gated
+        assert peak["value"] <= budget, peak
+        assert container.objects.reserved_bytes == 0
+        assert _temp_files(container.objects) == []
+        assert list(container.objects.incoming_dir.iterdir()) == []
+        assert container.objects.usage() <= budget
+
+
+def test_private_inputs_and_staged_output_share_the_budget(tmp_path: Path) -> None:
+    limit = 2 * SIZE
+    store = _store(tmp_path, limit)
+    stored = store.put_bytes(PAYLOAD)
+    fence = "gate-input-01"
+    staging = store.new_staging(fence)
+    store.private_inputs(fence, {str(uuid.uuid4()): stored.path})
+    assert store.usage() == 2 * SIZE
+
+    with pytest.raises(RuntimeFault) as excinfo:
+        write_artifact(staging, "out.png", b"x")
+    assert excinfo.value.code == "DISK_FULL"
+    assert store.usage() == 2 * SIZE
+    assert store.reserved_bytes == 0
+    assert _temp_files(store) == []
+
+    store.cleanup_inputs(fence)
+    write_artifact(staging, "out.png", b"x" * SIZE)
+    assert store.usage() == 2 * SIZE
+    assert store.reserved_bytes == 0
+    store.cleanup_staging(fence)
+    assert store.usage() == SIZE
+
+
+def test_ownership_hook_guards_staging_and_placement(tmp_path: Path) -> None:
+    store = _store(tmp_path, 4 * SIZE)
+    ownership = _Ownership()
+    store.ownership = ownership
+    staging = store.new_staging("ownership-fence")
+
+    write_artifact(staging, "out.png", PAYLOAD)
+    assert ownership.calls > 0
+    assert store.usage() == SIZE
+
+    ownership.lost = True
+    with pytest.raises(_Lost):
+        write_artifact(staging, "more.png", PAYLOAD)
+    assert store.usage() == SIZE
+    assert store.reserved_bytes == 0
+    assert _temp_files(store) == []
+    with pytest.raises(_Lost):
+        store.put_bytes(PAYLOAD)
+    with pytest.raises(_Lost):
+        store.private_inputs("ownership-fence", {str(uuid.uuid4()): store.object_path("0" * 36)})
+    # Cleanup stays allowed after ownership is gone.
+    store.cleanup_staging("ownership-fence")
+    assert store.usage() == 0
