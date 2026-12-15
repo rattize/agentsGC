@@ -1185,6 +1185,15 @@ class StableAudioAdapter:
         if response.status_code not in (200, 201, 202):
             raise self._map_status(response.status_code)
 
+        # The POST headers carry Content-Type and Content-Length.  A body-less
+        # GET must not reuse them: a real HTTP transport rejects the request
+        # before sending it ("Too little data for declared Content-Length").
+        query_headers = {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in ("content-type", "content-length")
+        }
+
         try:
             document = response.json()
         except ValueError:
@@ -1206,13 +1215,19 @@ class StableAudioAdapter:
             self._revisions[plan.fence] = revision
 
         if plan.fence in self._cancelled:
-            await self._cancel_upstream(client, headers, job_id)
+            await self._cancel_upstream(client, query_headers, job_id)
             raise _cancelled_fault()
 
         await emit(Progress("RUNNING", "submitted", 0.0))
-        job_document = await self._poll(client, headers, job_id, plan, emit)
+        job_document = await self._poll(client, query_headers, job_id, plan, emit)
         return await self._collect(
-            client, headers, job_id, parameters, plan.staging, job_document, plan.fence
+            client,
+            query_headers,
+            job_id,
+            parameters,
+            plan.staging,
+            job_document,
+            plan.fence,
         )
 
     async def _poll(
