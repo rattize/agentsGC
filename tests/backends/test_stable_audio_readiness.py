@@ -25,7 +25,7 @@ from studio.app import create_app
 from studio.contracts.runtime import RuntimeFault
 from studio.runtime.runtime import RuntimeService
 from studio.runtime.units import FakeUnitController
-from tests.backends.conftest import run_plan
+from tests.backends.conftest import parse_wav, run_plan
 from tests.backends.test_stable_audio_http import (
     MODEL_REPO,
     MODEL_REVISION,
@@ -174,11 +174,16 @@ async def test_rejected_credentials_fail_immediately_without_retry(tmp_path) -> 
 
     assert caught.value.code == "MODEL_UNAVAILABLE"
     assert elapsed < 1.0
-    # One probe pair, no retry, no load and no generation.
+    # One health probe, no retry, no catalogue request, no load and no
+    # generation: the explicit 401 is preserved and `/models` is never sent
+    # after a non-200 health answer.
     assert _paths(upstream).count("/health") == 1
-    assert _paths(upstream).count("/models") == 1
+    assert _paths(upstream).count("/models") == 0
     assert "/models/load" not in _paths(upstream)
     assert upstream.generate_requests == []
+    assert adapter.last_health is not None
+    assert adapter.last_health["health_code"] == 401
+    assert adapter.last_health["status"] == "degraded"
 
 
 async def test_missing_credentials_fail_before_any_probe(tmp_path) -> None:
@@ -472,3 +477,444 @@ def test_persistent_refusal_fails_without_generating_and_reclaims_the_worker(
         assert stack.unit.stop_calls
         assert "/models/load" not in _paths(stack.upstream)
         assert _paths(stack.upstream).count("/audio/generate") == 0
+
+
+# -- T03: one monotonic deadline governs every GET and the load decision -----
+class DelayedListener:
+    """Wrap an ``Upstream`` and delay one path past (or inside) the window."""
+
+    def __init__(
+        self,
+        upstream: Upstream,
+        *,
+        path: str = "/health",
+        delay: float = 0.15,
+    ) -> None:
+        self.upstream = upstream
+        self.path = path
+        self.delay = delay
+        self.hits = 0
+        self.first_hit = asyncio.Event()
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == self.path:
+            self.hits += 1
+            self.first_hit.set()
+            await asyncio.sleep(self.delay)
+        return self.upstream(request)
+
+
+async def test_slow_health_crossing_the_window_never_loads_or_generates(
+    tmp_path,
+) -> None:
+    """A ``/health`` answer after the window is not accepted and stops the probe."""
+
+    upstream = Upstream()
+    upstream.health_max_duration = 3
+    adapter = make_adapter(tmp_path, upstream, readiness_seconds=0.05)
+    listener = DelayedListener(upstream, path="/health", delay=0.15)
+    _arm(adapter, listener)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await adapter.load(plan)
+    finally:
+        elapsed = time.monotonic() - started
+        await adapter.aclose()
+
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    # The delayed answer was waited for but rejected: no second GET, no load.
+    assert elapsed >= 0.04
+    assert elapsed < 1.0
+    assert listener.hits == 1
+    assert _paths(upstream) == ["/health"]
+    assert "/models" not in _paths(upstream)
+    assert "/models/load" not in _paths(upstream)
+    assert upstream.generate_requests == []
+    snapshot = adapter.last_health
+    assert snapshot is not None
+    assert snapshot["expired"] is True
+    assert snapshot["status"] == "degraded"
+    assert snapshot["qualified"] is False
+    # The probed value is recorded but not advertised as a qualified bound.
+    assert snapshot["max_duration"] == 3.0
+    duration = adapter.describe()[0]["input_schema"]["properties"]["duration"]
+    assert duration["maximum"] == 30.0
+
+
+async def test_slow_models_crossing_the_window_never_loads_or_generates(
+    tmp_path,
+) -> None:
+    """A catalogue answer after the window is a late response, not readiness."""
+
+    upstream = Upstream()
+    adapter = make_adapter(tmp_path, upstream, readiness_seconds=0.05)
+    listener = DelayedListener(upstream, path="/models", delay=0.15)
+    _arm(adapter, listener)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await adapter.load(plan)
+    finally:
+        elapsed = time.monotonic() - started
+        await adapter.aclose()
+
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    assert elapsed >= 0.04
+    assert elapsed < 1.0
+    assert listener.hits == 1
+    assert _paths(upstream).count("/health") == 1
+    assert _paths(upstream).count("/models") == 1
+    assert "/models/load" not in _paths(upstream)
+    assert upstream.generate_requests == []
+    snapshot = adapter.last_health
+    assert snapshot is not None
+    assert snapshot["expired"] is True
+    assert snapshot["status"] == "degraded"
+
+
+async def test_success_just_inside_the_window_loads_and_generates_once(
+    tmp_path,
+) -> None:
+    """A probe that answers inside the window loads once and produces a WAV."""
+
+    upstream = Upstream()
+    upstream.health_max_duration = 3
+    adapter = make_adapter(tmp_path, upstream, readiness_seconds=0.5)
+    listener = DelayedListener(upstream, path="/health", delay=0.1)
+    _arm(adapter, listener)
+    plan = stable_plan(
+        tmp_path, timeout_seconds=5, parameters={"duration": 1, "ogg": False}
+    )
+    try:
+        await adapter.load(plan)
+        assert adapter.qualified is True
+        result, _ = await run_plan(adapter, plan)
+    finally:
+        await adapter.aclose()
+
+    assert listener.hits == 1
+    assert _paths(upstream).count("/models/load") == 1
+    assert len(upstream.generate_requests) == 1
+    wav = (plan.staging / "audio.wav").read_bytes()
+    assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE"
+    assert parse_wav(wav)["duration"] > 0
+    assert [item.format for item in result.artifacts] == ["wav"]
+    # A successful load qualifies the observed bound for describe().
+    duration = adapter.describe()[0]["input_schema"]["properties"]["duration"]
+    assert duration["maximum"] == 3.0
+    assert duration["default"] == 3.0
+    assert adapter.last_health is not None
+    assert adapter.last_health["qualified"] is True
+
+
+async def test_health_401_then_catalogue_disconnect_keeps_the_status(
+    tmp_path,
+) -> None:
+    """The explicit 401 is preserved: no ``/models``, no retry, no load."""
+
+    upstream = Upstream()
+    adapter = make_adapter(tmp_path, upstream, readiness_seconds=0.2)
+    paths: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/health":
+            return httpx.Response(401, json={"detail": "unauthorized"})
+        if request.url.path == "/models":
+            raise httpx.ConnectError("catalogue disconnect", request=request)
+        return upstream(request)
+
+    _arm(adapter, handler)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await adapter.load(plan)
+    finally:
+        elapsed = time.monotonic() - started
+        await adapter.aclose()
+
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    assert caught.value.public_message == "The audio service rejected the credentials"
+    assert elapsed < 1.0
+    assert paths == ["/health"]
+    assert upstream.generate_requests == []
+    snapshot = adapter.last_health
+    assert snapshot is not None
+    assert snapshot["health_code"] == 401
+    assert snapshot["models_code"] is None
+    assert snapshot["status"] == "degraded"
+
+
+async def test_read_timeout_during_readiness_is_not_retried(tmp_path) -> None:
+    """A read timeout is a decision, not a retryable startup refusal."""
+
+    upstream = Upstream()
+    upstream.health_error = httpx.ReadTimeout("health timed out")
+    adapter = make_adapter(tmp_path, upstream, readiness_seconds=0.5)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await adapter.load(plan)
+    finally:
+        elapsed = time.monotonic() - started
+        await adapter.aclose()
+
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    assert elapsed < 0.5
+    assert _paths(upstream).count("/health") == 1
+    assert "/models" not in _paths(upstream)
+    assert "/models/load" not in _paths(upstream)
+    assert upstream.generate_requests == []
+    assert adapter.last_health is not None
+    assert adapter.last_health["status"] == "offline"
+    assert adapter.last_health["health_code"] is None
+
+
+async def test_cancellation_during_a_slow_health_response_stops_cleanly(
+    tmp_path,
+) -> None:
+    """Cancelling while a readiness GET is in flight never reaches load."""
+
+    upstream = Upstream()
+    adapter = make_adapter(tmp_path, upstream, readiness_seconds=5)
+    listener = DelayedListener(upstream, path="/health", delay=0.5)
+    _arm(adapter, listener)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    task = asyncio.create_task(adapter.load(plan))
+    try:
+        await asyncio.wait_for(listener.first_hit.wait(), timeout=1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=1)
+    finally:
+        if not task.done():
+            task.cancel()
+        await adapter.aclose()
+
+    assert listener.hits == 1
+    assert "/models/load" not in _paths(upstream)
+    assert upstream.generate_requests == []
+
+
+async def test_zero_window_performs_exactly_one_probe_and_never_loads(
+    tmp_path,
+) -> None:
+    """Documented zero-window rule: one probe, no retry, no load after it."""
+
+    upstream = Upstream()
+    adapter = make_adapter(tmp_path, upstream, readiness_seconds=0)
+    listener = RefusingListener(upstream, refusals=1)
+    _arm(adapter, listener)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await adapter.load(plan)
+    finally:
+        await adapter.aclose()
+
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    assert listener.attempts == 1
+    assert "/models/load" not in _paths(upstream)
+    assert upstream.generate_requests == []
+
+
+def _install_delay(stack: ManagedAudio, path: str, delay: float) -> None:
+    """Delay one path while the fake unit is active (startup probe stays fast)."""
+
+    client = stack.adapter.client
+    assert client is not None
+    transport = client._transport
+    respond = transport.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if stack.unit.is_active() and request.url.path == path:
+            time.sleep(delay)
+        return respond(request)
+
+    transport.handler = handler
+
+
+def test_managed_slow_health_crossing_the_window_never_loads(tmp_path) -> None:
+    """Audit T03: a 50 ms window with a 150 ms ``/health`` must not load."""
+
+    with managed_audio_stack(tmp_path, readiness_seconds=0.05) as stack:
+        _install_delay(stack, "/health", 0.15)
+        accepted = _submit(stack.api, "readiness-slow-health", 1)
+        assert accepted.status_code == 202, accepted.text
+        final = wait_terminal(stack.api, OPERATOR, accepted.json()["id"])
+
+        assert final["state"] == "FAILED"
+        assert final["error"]["code"] == "MODEL_UNAVAILABLE"
+        assert stack.unit.start_calls == 1
+        assert _paths(stack.upstream).count("/models/load") == 0
+        assert _paths(stack.upstream).count("/audio/generate") == 0
+
+
+def test_managed_slow_models_crossing_the_window_never_loads(tmp_path) -> None:
+    with managed_audio_stack(tmp_path, readiness_seconds=0.05) as stack:
+        _install_delay(stack, "/models", 0.15)
+        accepted = _submit(stack.api, "readiness-slow-models", 1)
+        assert accepted.status_code == 202, accepted.text
+        final = wait_terminal(stack.api, OPERATOR, accepted.json()["id"])
+
+        assert final["state"] == "FAILED"
+        assert final["error"]["code"] == "MODEL_UNAVAILABLE"
+        assert _paths(stack.upstream).count("/health") == 1
+        assert _paths(stack.upstream).count("/models") == 1
+        assert _paths(stack.upstream).count("/models/load") == 0
+        assert _paths(stack.upstream).count("/audio/generate") == 0
+
+
+def test_managed_success_inside_the_window_generates_once(tmp_path) -> None:
+    with managed_audio_stack(tmp_path, readiness_seconds=0.5) as stack:
+        _install_delay(stack, "/health", 0.1)
+        accepted = _submit(stack.api, "readiness-inside-window", 1)
+        assert accepted.status_code == 202, accepted.text
+        final = wait_terminal(stack.api, OPERATOR, accepted.json()["id"])
+
+        assert final["state"] == "SUCCEEDED"
+        assert final["artifact_ids"]
+        assert stack.unit.start_calls == 1
+        assert _paths(stack.upstream).count("/models/load") == 1
+        assert _paths(stack.upstream).count("/audio/generate") == 1
+        content = stack.api.get(
+            f"/v1/assets/{final['artifact_ids'][0]}/content", headers=OPERATOR
+        )
+        assert content.status_code == 200
+        assert content.content[:4] == b"RIFF"
+
+
+def test_managed_401_then_catalogue_disconnect_is_one_health_no_load(
+    tmp_path,
+) -> None:
+    """Audit T03: the 401 must not be lost and neither GET is retried."""
+
+    with managed_audio_stack(tmp_path, readiness_seconds=0.2) as stack:
+        client = stack.adapter.client
+        assert client is not None
+        transport = client._transport
+        respond = transport.handler
+        paths: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if not stack.unit.is_active():
+                return respond(request)
+            paths.append(request.url.path)
+            if request.url.path == "/health":
+                return httpx.Response(401, json={"detail": "unauthorized"})
+            if request.url.path == "/models":
+                raise httpx.ConnectError("catalogue disconnect", request=request)
+            return respond(request)
+
+        transport.handler = handler
+        accepted = _submit(stack.api, "readiness-auth-denial", 1)
+        assert accepted.status_code == 202, accepted.text
+        final = wait_terminal(stack.api, OPERATOR, accepted.json()["id"])
+
+        assert final["state"] == "FAILED"
+        assert final["error"]["code"] == "MODEL_UNAVAILABLE"
+        assert paths == ["/health"]
+        assert "/models/load" not in paths
+        assert "/audio/generate" not in paths
+
+
+async def test_per_request_timeout_is_min_of_read_timeout_and_remaining(
+    tmp_path,
+) -> None:
+    """Each GET is bounded by ``min(request_timeout_seconds, remaining)``."""
+
+    upstream = Upstream()
+    adapter = make_adapter(tmp_path, upstream, request_timeout_seconds=2)
+    try:
+        loop = asyncio.get_running_loop()
+        assert adapter._request_timeout(None) == 2.0
+        for remainder in (0.25, 0.01, 0.0005):
+            budget = adapter._request_timeout(loop.time() + remainder)
+            assert 0 < budget <= max(remainder, 0.001)
+            assert budget <= 2.0
+        assert adapter._request_timeout(loop.time() + 30) == 2.0
+        # An already expired window never falls back to the configured timeout:
+        # the request gets the smallest positive budget, and the probe also
+        # skips the catalogue GET entirely.
+        assert adapter._request_timeout(loop.time() - 1) == 0.001
+    finally:
+        await adapter.aclose()
+
+
+class TimeoutEnforcingListener:
+    """Delay one path and emulate a transport enforcing the per-request budget.
+
+    ``httpx.MockTransport`` does not enforce timeouts itself, so the handler
+    reads the budget the adapter attached to the request and raises the same
+    ``ReadTimeout`` a real transport would raise once the delay exceeds it.
+    """
+
+    def __init__(
+        self,
+        upstream: Upstream,
+        *,
+        delays: dict[str, float],
+    ) -> None:
+        self.upstream = upstream
+        self.delays = delays
+        self.budgets: dict[str, list[float]] = {}
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        delay = self.delays.get(path)
+        if delay is None:
+            return self.upstream(request)
+        budget = (request.extensions.get("timeout") or {}).get("read")
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool):
+            self.budgets.setdefault(path, []).append(float(budget))
+            if delay > budget:
+                await asyncio.sleep(max(float(budget), 0.0))
+                raise httpx.ReadTimeout("read timed out", request=request)
+        await asyncio.sleep(delay)
+        return self.upstream(request)
+
+
+async def test_health_consuming_the_window_skips_or_times_out_the_catalogue(
+    tmp_path,
+) -> None:
+    """A slow ``/health`` cannot buy the catalogue a full request timeout."""
+
+    upstream = Upstream()
+    adapter = make_adapter(
+        tmp_path, upstream, readiness_seconds=0.05, request_timeout_seconds=5
+    )
+    listener = TimeoutEnforcingListener(
+        upstream, delays={"/health": 0.04, "/models": 2.0}
+    )
+    _arm(adapter, listener)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await adapter.load(plan)
+    finally:
+        elapsed = time.monotonic() - started
+        await adapter.aclose()
+
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    # The whole probe stays inside the 50 ms window (plus scheduling slack), not
+    # the configured 5 s request timeout.
+    assert elapsed < 0.5
+    models_budgets = listener.budgets.get("/models", [])
+    assert len(models_budgets) <= 1
+    # If the catalogue GET was issued at all, its budget was the time left in
+    # the window, never the configured timeout.
+    assert all(0 < budget <= 0.05 for budget in models_budgets)
+    assert _paths(upstream).count("/models") <= 1
+    assert "/models/load" not in _paths(upstream)
+    assert upstream.generate_requests == []
+    snapshot = adapter.last_health
+    assert snapshot is not None
+    # Either the catalogue GET was skipped (expired) or it timed out (degraded).
+    assert snapshot["expired"] is True or snapshot["status"] == "degraded"
+    assert snapshot["qualified"] is False
