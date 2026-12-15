@@ -89,18 +89,23 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
             logger.warning("startup refused code=STORE_LOCKED")
             raise
         try:
+            bindings_valid = True
             try:
                 container.validate_backend_bindings()
             except ConfigError:
                 # Invalid ownership bindings must fail closed for GPU work but
                 # keep CPU/mock service available for the operator to diagnose.
+                # Runtime is never started: no start, stop, reclaim or cgroup
+                # query touches a unit that could not be attributed.
                 container.mark_runtime_degraded("INTERNAL")
-            try:
-                await container.runtime.start()
-            except RuntimeFault as fault:
-                container.mark_runtime_degraded(fault.code)
-            except Exception:
-                container.mark_runtime_degraded("INTERNAL")
+                bindings_valid = False
+            if bindings_valid:
+                try:
+                    await container.runtime.start()
+                except RuntimeFault as fault:
+                    container.mark_runtime_degraded(fault.code)
+                except Exception:
+                    container.mark_runtime_degraded("INTERNAL")
             container.start()
             await container.refresh_availability()
             container.dispatcher.start()
