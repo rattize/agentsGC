@@ -369,3 +369,51 @@ changing the stage cannot bypass it.  Genuine state transitions remain
 immediate.  Markers are cleared on every terminal transition, on a cleared
 fence (requeue/restart), on a new claim and after a successful publication, so
 a completed or superseded fence retains no history.
+
+## D45 — Commit guard and hand-off
+
+The final ownership check and SQL `COMMIT` run inside one process-wide
+`Database.commit_guard()`.  `Container.release_store()` takes the same guard
+before deactivating ownership and releasing the data-root flock, and the
+dispatcher tracks the success-publication thread.  Shutdown keeps the lock
+after the grace timeout until every tracked writer really ends; the next owner
+can never acquire the root while an old commit or staging cleanup is running.
+
+## D46 — Native worker spawn boundary
+
+Native adapters start workers through `studio.backends.paths.spawn_worker`.
+The staging gate reserves the worker's whole output quota before the child
+exists, hides the native tree from `usage()` while the reservation covers it,
+sets `RLIMIT_FSIZE` to the quota in a new process group, and kills the group if
+the tree grows past it.  A worker that bypasses `spawn_worker` is charged after
+the fact and rejected at collection; the helper is the supported boundary.
+
+## D47 — Readiness bounds the whole exchange
+
+One monotonic readiness deadline wraps each GET including the full response
+body.  The deadline is checked before every retry and immediately before the
+load decision; after expiry no request is started.  Only a connection refusal
+before any response is retried; a slow body, read timeout or explicit non-200
+is a decision.
+
+## D48 — Probe-local capability
+
+The `service_max_duration` parsed from `/health` is probe-local.  The adapter
+publishes it and sets `qualified` together only when that same probe is fully
+ok or the corresponding load succeeds.  A failed or degraded probe leaves the
+previously qualified bound untouched; `last_health["max_duration"]` is the raw
+value of the latest probe, not the advertised bound.
+
+## D49 — Serialised progress markers
+
+Progress-marker expiry, the 1 Hz decision, the write and terminal cleanup share
+one RLock inside the SQLite write transaction.  A concurrent job's expiry can
+no longer select a marker, lose the writer lock, and delete a marker written by
+the owning fence in between.  The lock order is SQLite writer → marker lock.
+
+## D50 — Tick DB waits off the event loop
+
+Wait-deadline expiry, lane claims, quarantine slot release and GPU recovery
+audit writes run in tracked worker threads.  A busy SQLite writer defers the
+tick (`DB_BUSY`) and retries on the next one instead of aborting it; the
+publication deadline path still settles `FAILED/TIMEOUT` with zero assets.
