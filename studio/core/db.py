@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,6 +24,16 @@ DESTRUCTIVE_MARKERS = ("DROP TABLE", "DROP COLUMN", "ALTER TABLE")
 
 class DatabaseError(RuntimeError):
     """Raised for database state that the operator must resolve."""
+
+
+class CommitExpired(RuntimeError):
+    """A guarded write transaction lost its deadline before it could commit.
+
+    Raised from inside :meth:`Database.transaction` after the writer lock is
+    acquired and again immediately before ``COMMIT``, so a deadline that
+    elapsed while waiting for SQLite's writer cannot still publish a result.
+    The transaction has already been rolled back when the caller sees it.
+    """
 
 
 class Database:
@@ -96,12 +106,24 @@ class Database:
             connection.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Serialised write transaction."""
+    def transaction(
+        self, *, guard: Callable[[], None] | None = None
+    ) -> Iterator[sqlite3.Connection]:
+        """Serialised write transaction.
+
+        ``guard`` runs immediately after the writer lock is acquired and once
+        more immediately before ``COMMIT``.  It may raise to abort the
+        transaction (for example :class:`CommitExpired`), in which case every
+        row written so far is rolled back and nothing becomes durable.
+        """
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
+            if guard is not None:
+                guard()
             yield connection
+            if guard is not None:
+                guard()
         except BaseException:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")

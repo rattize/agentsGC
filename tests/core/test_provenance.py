@@ -216,4 +216,10 @@ def test_unknown_parent_path_is_recorded(tmp_path) -> None:
             "SELECT detail_json FROM audit_log WHERE kind = 'provenance_ignored'"
         ).fetchall()
     details = [json.loads(row["detail_json"]) for row in rows]
-    assert any(item.get("parent_path") == "missing.png" for item in details)
+    unknown = [item for item in details if item.get("reason") == "unknown_parent_path"]
+    assert unknown
+    # R10: the adapter-provided path is never retained in the audit detail.
+    assert all("parent_path" not in item for item in details)
+    assert all("missing.png" not in json.dumps(item) for item in details)
+    assert unknown[0]["role"] == "source"
+    assert isinstance(unknown[0]["ordinal"], int)
