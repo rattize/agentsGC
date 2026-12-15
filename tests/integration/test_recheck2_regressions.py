@@ -212,7 +212,9 @@ def test_rejected_credentials_never_reach_load_or_generate(tmp_path) -> None:
         assert stack.unit.start_calls == 1
         paths = _audio_paths(stack)
         assert paths.count("/health") == 1
-        assert paths.count("/models") == 1
+        # T03: an explicit 401 from /health is preserved and the catalogue is
+        # not requested; the rejected answer must not be hidden by a second GET.
+        assert paths.count("/models") == 0
         assert "/models/load" not in paths
         assert paths.count("/audio/generate") == 0
         # The adapter sent its configured bearer; the service rejected it.
