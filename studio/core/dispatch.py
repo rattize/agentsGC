@@ -310,6 +310,14 @@ class Dispatcher:
             await self._expire(claim, started=True)
             return
         except RuntimeFault as fault:
+            # A runtime that withdrew admission on the latest sample carries an
+            # internal wait reason; requeue instead of failing the job.
+            wait_reason = getattr(fault, "wait_reason", None)
+            if wait_reason in WAIT_REASONS:
+                if not jobs.requeue(claim.job_id, claim.fence, str(wait_reason)):
+                    if await asyncio.to_thread(jobs.state_of, claim.job_id) == "CANCELLING":
+                        await self._finish_cancel(claim, already_stopped=True)
+                return
             await self._fault(claim, fault)
             return
         except Exception:

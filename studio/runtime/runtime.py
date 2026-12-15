@@ -93,6 +93,19 @@ DEFAULT_FREE_MIB = 24000
 DEFAULT_TEMPERATURE_C = 50
 
 
+class AdmissionWithdrawn(RuntimeFault):
+    """Internal marker: the latest sample withdrew a start/reuse decision.
+
+    It remains a valid public ``RuntimeFault`` (``INTERNAL``) for callers that
+    only know the frozen contract.  Core can use ``wait_reason`` to requeue
+    without matching a message string or changing the contract.
+    """
+
+    def __init__(self, reason: WaitReason) -> None:
+        super().__init__("INTERNAL", ADMISSION_WITHDRAWN_MESSAGE)
+        self.wait_reason = reason
+
+
 class _Cancelled(Exception):
     """Internal signal: the fence was cancelled while a step was running.
 
@@ -682,7 +695,7 @@ class RuntimeService:
         """
 
         self._record(f"admission withdrawn: {reason}")
-        return RuntimeFault("INTERNAL", ADMISSION_WITHDRAWN_MESSAGE)
+        return AdmissionWithdrawn(reason)
 
     def _admission_block(self, sample: Sample | None) -> WaitReason | None:
         if self._quarantined:
