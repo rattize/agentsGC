@@ -370,6 +370,79 @@ def test_writer_lock_wait_within_the_deadline_still_publishes(tmp_path) -> None:
         asyncio.run(container.dispatcher.close())
 
 
+def test_writer_lock_held_past_the_busy_timeout_is_still_a_timeout(tmp_path) -> None:
+    # S08: SQLite's busy timeout gives up before the 1s claim expires, so the
+    # guard after BEGIN IMMEDIATE never runs.  The wait must be bounded by the
+    # remaining claim time and the expiry mapped to the deadline path instead
+    # of an ordinary publication failure.
+    container, runtime, job = _run_with_writer_contention(
+        tmp_path, timeout_seconds=1, hold_seconds=5.4
+    )
+    try:
+        document = container.jobs.public(job)
+        assert runtime.executions == [job]  # inference ran; publication did not
+        assert document["state"] == "FAILED"
+        assert document["error"]["code"] == "TIMEOUT"
+        _assert_no_publication(container, job)
+        assert _slot_owner(container) is None
+    finally:
+        asyncio.run(container.dispatcher.close())
+
+
+def test_cancel_persisted_before_the_deadline_wins_over_a_busy_writer(tmp_path) -> None:
+    # S08: the deadline path still resolves through cancel ordering.  The user
+    # cancel is durable before the writer lock is contended, so the expired
+    # busy wait must settle CANCELLED rather than replace the intent.
+    runtime = FakeRuntime()
+    container = build_container(
+        tmp_path, runtime=runtime, adapter=FakeAdapter(), clock=SystemClock()
+    )
+    job = _submit(container, "busy-writer-cancel-01")
+    _set_timeout(container, job, 1)
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Contended(Dispatcher):
+        async def _before_commit(self, job_id: str, fence: str) -> None:
+            entered.set()
+            await asyncio.to_thread(release.wait, 5)
+
+    dispatcher = Contended(container)
+    principal = container.settings.principal("operator")
+
+    def hold_writer() -> None:
+        with sqlite3.connect(container.db.path, timeout=5.0) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            release.set()
+            time.sleep(2.5)
+            writer.rollback()
+
+    async def tick_and_drain() -> None:
+        await dispatcher.tick()
+        await dispatcher.drain()
+
+    async def drive() -> None:
+        task = asyncio.create_task(tick_and_drain())
+        assert await asyncio.to_thread(entered.wait, 5)
+        # The cancel is committed while the publication is still paused.
+        assert container.jobs.request_cancel(principal, job)["state"] == "CANCELLING"
+        holder = threading.Thread(target=hold_writer)
+        holder.start()
+        await task
+        await asyncio.to_thread(holder.join, 5)
+
+    asyncio.run(drive())
+    try:
+        document = container.jobs.public(job)
+        assert runtime.executions == [job]
+        assert document["state"] == "CANCELLED"
+        assert document["error"] is None
+        _assert_no_publication(container, job)
+        assert _slot_owner(container) is None
+    finally:
+        asyncio.run(container.dispatcher.close())
+
+
 async def test_collection_does_not_stall_the_event_loop(tmp_path, monkeypatch) -> None:
     runtime = FakeRuntime()
     container = build_container(

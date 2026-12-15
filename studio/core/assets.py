@@ -700,6 +700,10 @@ class AssetRepository:
     ) -> list[dict[str, Any]]:
         validate_collected_artifacts(collected)
 
+        remaining: float | None = None
+        if deadline_monotonic is not None:
+            remaining = deadline_monotonic - self._clock.monotonic()
+
         def guard() -> None:
             # The claim deadline must survive the wait for SQLite's writer
             # lock: check once the lock is held and again just before COMMIT.
@@ -709,7 +713,10 @@ class AssetRepository:
             ):
                 raise CommitExpired()
 
-        with self._db.transaction(guard=guard) as connection:
+        # Waiting longer than the claim allows would only reach a deadline that
+        # has already passed; SQLite's busy timeout is bounded by it so the
+        # expiry is reported as CommitExpired instead of a publication failure.
+        with self._db.transaction(guard=guard, busy_timeout=remaining) as connection:
             now = format_timestamp(self._clock.now())
             updated = connection.execute(
                 "UPDATE jobs SET state = 'SUCCEEDED', revision = revision + 1,"

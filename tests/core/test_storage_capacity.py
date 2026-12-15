@@ -9,11 +9,14 @@ refuses the writer that does not fit and the store never over-commits.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -156,6 +159,194 @@ def test_failed_placement_returns_the_reservation(tmp_path: Path, monkeypatch) -
     assert store.usage() <= limit
 
 
+def test_a_written_temp_stays_reserved_until_the_rename(tmp_path: Path) -> None:
+    """S05: a temp copy is charged to the ledger, not to the capacity walk."""
+    store = _store(tmp_path, 2 * SIZE)
+    observed: dict[str, tuple[int, int]] = {}
+    finalise = store._finalise_temp
+
+    def observe(temp, target, **kwargs):
+        observed["before"] = (store.usage(), store.reserved_bytes)
+        finalise(temp, target, **kwargs)
+        observed["after"] = (store.usage(), store.reserved_bytes)
+
+    store._finalise_temp = observe
+    store.put_bytes(PAYLOAD)
+
+    # Under the temp name the bytes live in the reservation, so a concurrent
+    # walk cannot count them twice or lose them when the name changes.
+    assert observed["before"] == (0, SIZE)
+    assert observed["after"] == (SIZE, 0)
+    assert store.usage() == SIZE
+    assert store.reserved_bytes == 0
+
+
+def test_rename_during_the_capacity_scan_cannot_over_commit(tmp_path: Path) -> None:
+    """S05: the audit's synchronised rename/scan barrier.
+
+    Writer A owns a temp copy of one PNG and writer B passes the cheap
+    precheck before A starts writing.  B then walks the store while A renames
+    the temp, so the walk can no longer see the old name.  The bytes must stay
+    charged to A's reservation until the rename settles; otherwise both
+    writers save and the store ends at 158 bytes against a 157 byte cap.
+    """
+    limit = 2 * SIZE - 1
+    store = _store(tmp_path, limit)
+    first_before_write = threading.Event()
+    second_prechecked = threading.Event()
+    first_pre_rename = threading.Event()
+    scan_seen = threading.Event()
+    scanning_temp = threading.Event()
+    temporary: list[Path] = []
+    real_finalise = store._finalise_temp
+    real_check = store._check_capacity
+    real_usage = store.usage
+    real_write = objects_module._write_all
+    real_lstat = os.lstat
+    local = threading.local()
+
+    def pause_first_write(fd, data):
+        if not first_before_write.is_set():
+            first_before_write.set()
+            assert second_prechecked.wait(5)
+        real_write(fd, data)
+
+    def gate_second_precheck(size: int) -> None:
+        real_check(size)
+        if first_before_write.is_set() and not getattr(local, "gated", False):
+            local.gated = True
+            second_prechecked.set()
+            assert first_pre_rename.wait(5)
+
+    def pause_first_rename(temp, target, **kwargs):
+        if not temporary:
+            temporary.append(temp)
+            first_pre_rename.set()
+            assert scan_seen.wait(5)
+            real_finalise(temp, target, **kwargs)
+        else:
+            real_finalise(temp, target, **kwargs)
+
+    def scan() -> int:
+        total = real_usage()
+        if getattr(local, "gated", False) and not getattr(local, "scanned", False):
+            local.scanned = True
+            scan_seen.set()
+        return total
+
+    def stat_during_rename(path, *args, **kwargs):
+        # The walk reached the temp name; hold the lookup until the rename has
+        # removed it, exactly as the audit synchronised the two threads.
+        if temporary and Path(path) == temporary[0] and not scanning_temp.is_set():
+            scanning_temp.set()
+            scan_seen.set()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    real_lstat(path)
+                except OSError:
+                    break
+                time.sleep(0.005)
+        return real_lstat(path, *args, **kwargs)
+
+    store._finalise_temp = pause_first_rename
+    store._check_capacity = gate_second_precheck
+    store.usage = scan
+    saved: list = []
+    rejected: list[StorageError] = []
+
+    def writer() -> None:
+        try:
+            saved.append(store.put_bytes(PAYLOAD))
+        except StorageError as exc:
+            rejected.append(exc)
+
+    with (
+        patch("studio.storage.objects._write_all", side_effect=pause_first_write),
+        patch("studio.storage.objects.os.lstat", side_effect=stat_during_rename),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        first = pool.submit(writer)
+        assert first_before_write.wait(5)
+        second = pool.submit(writer)
+        first.result(timeout=30)
+        second.result(timeout=30)
+
+    # Exactly one placement fits: the second writer is refused, never both.
+    assert len(saved) == 1, saved
+    assert [exc.code for exc in rejected] == ["DISK_FULL"]
+    assert store.usage() <= limit
+    assert store.reserved_bytes == 0
+    assert _temp_files(store) == []
+
+
+def test_worker_staging_bytes_consume_budget_before_collect(tmp_path: Path) -> None:
+    """S05: bytes a worker writes into its staging tree are already budget."""
+    limit = SIZE + SIZE // 2
+    store = _store(tmp_path, limit)
+    staging = store.new_staging("worker-write-fence")
+    (staging / "out.png").write_bytes(PAYLOAD)
+
+    # The worker wrote without a reservation, but the walk still charges it.
+    assert store.usage() == SIZE
+    with pytest.raises(StorageError) as excinfo:
+        store.put_bytes(PAYLOAD)
+    assert excinfo.value.code == "DISK_FULL"
+
+    candidate = ArtifactCandidate(
+        relative_path="out.png",
+        role="source",
+        format="png",
+        media_type="image/png",
+        preview_kind=None,
+        parent_paths=(),
+        metadata={},
+    )
+    # Collecting needs the staging copy *and* the placed object at once.
+    with pytest.raises(StorageError) as excinfo:
+        store.collect([candidate], staging)
+    assert excinfo.value.code == "DISK_FULL"
+    assert store.reserved_bytes == 0
+    assert _temp_files(store) == []
+
+
+def test_failed_collect_returns_the_reservation_and_leaves_no_temp(tmp_path: Path) -> None:
+    limit = 4 * SIZE
+    store = _store(tmp_path, limit)
+    staging = store.new_staging("failed-collect-fence")
+    (staging / "one.png").write_bytes(PAYLOAD)
+    (staging / "two.png").write_bytes(PAYLOAD)
+    candidates = [
+        ArtifactCandidate(
+            relative_path=name,
+            role="source",
+            format="png",
+            media_type="image/png",
+            preview_kind=None,
+            parent_paths=(),
+            metadata={},
+        )
+        for name in ("one.png", "two.png")
+    ]
+    finalise = store._finalise_temp
+    calls = {"count": 0}
+
+    def fail_second(temp, target, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise StorageError("DISK_FULL", "The data filesystem is full")
+        finalise(temp, target, **kwargs)
+
+    store._finalise_temp = fail_second
+    with pytest.raises(StorageError) as excinfo:
+        store.collect(candidates, staging)
+    assert excinfo.value.code == "DISK_FULL"
+    # The first placement was discarded and the whole reservation returned.
+    assert store.reserved_bytes == 0
+    assert _temp_files(store) == []
+    assert [path for path in store.objects_dir.rglob("*") if path.is_file()] == []
+
+
 def test_collect_and_upload_share_the_reservation(tmp_path: Path) -> None:
     # Staging already holds SIZE.  Either a collection (one more SIZE) or an
     # upload (incoming SIZE plus object SIZE) can finish, but both together
@@ -219,6 +410,47 @@ def test_collect_and_upload_share_the_reservation(tmp_path: Path) -> None:
     assert store.usage() <= limit
     assert _temp_files(store) == []
     assert store.reserved_bytes == 0
+
+
+def test_mixed_upload_and_generation_share_the_budget(tmp_path: Path) -> None:
+    """S05: a normal import and a normal job settle exactly, never over cap."""
+    limit = 8 * SIZE
+    config = {"limits": {"store_bytes": limit + 1, "reserve_bytes": 1}}
+    with core_app(tmp_path, config=config) as (client, container):
+        imported = _import(client, "mixed-upload-0001")
+        assert imported.status_code == 201, imported.text
+
+        accepted = client.post(
+            "/v1/jobs",
+            headers={**OPERATOR, "Idempotency-Key": "mixed-generation-0001"},
+            json={
+                "project_id": "demo",
+                "model": {"id": "mock-image", "version": "1"},
+                "parameters": {"prompt": "mixed"},
+            },
+        )
+        assert accepted.status_code == 202, accepted.text
+        job_id = accepted.json()["id"]
+
+        async def drive() -> None:
+            await container.dispatcher.tick()
+            await container.dispatcher.drain()
+
+        asyncio.run(drive())
+
+        document = client.get(f"/v1/jobs/{job_id}", headers=OPERATOR).json()
+        assert document["state"] == "SUCCEEDED", document
+        assert document["artifact_ids"]
+        assert container.objects.usage() <= limit
+        assert container.objects.reserved_bytes == 0
+        assert _temp_files(container.objects) == []
+        assert list(container.objects.incoming_dir.iterdir()) == []
+
+        content = client.get(
+            f"/v1/assets/{imported.json()['id']}/content", headers=OPERATOR
+        )
+        assert content.status_code == 200
+        assert content.content == PAYLOAD
 
 
 # -- private inputs ---------------------------------------------------------
