@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from studio.contracts.adapter import Adapter
@@ -38,7 +38,20 @@ class RegistryError(RuntimeError):
 
 @dataclass(frozen=True)
 class ModelDefinition:
+    """One model as the catalogue currently advertises it.
+
+    ``document`` carries the *dynamic* declaration: availability, installation
+    and the observed capability schema may be refreshed after a health probe.
+    ``execution`` is the declaration captured at registration and is what the
+    execution digest is derived from, so a health-driven ``maximum``/``default``
+    change can never invalidate an already accepted queued job.
+    """
+
     document: Mapping[str, Any]
+    execution: Mapping[str, Any] | None = None
+    declared_availability: str | None = None
+    health: str = "ok"
+    cold_start_ready: bool = False
 
     @property
     def id(self) -> str:
@@ -103,10 +116,14 @@ class ModelDefinition:
     def digest(self) -> str:
         """Stable execution identity.
 
-        Health/installation diagnostics change at runtime and must not
-        invalidate an already accepted queued job, so they are normalised out.
+        Health/installation diagnostics and the observed capability schema
+        change at runtime and must not invalidate an already accepted queued
+        job, so the digest is taken from the registration-time ``execution``
+        document with those fields normalised out.  A genuine definition change
+        (for example a different timeout in the adapter's declaration) changes
+        the registration document and therefore the digest.
         """
-        document = dict(self.document)
+        document = dict(self.execution if self.execution is not None else self.document)
         document["availability"] = "normalised"
         document["installation"] = "normalised"
         canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
@@ -117,6 +134,27 @@ class ModelDefinition:
         return self.availability == "ready"
 
 
+def effective_availability(
+    declared: str, health: str, *, cold_start_ready: bool = False
+) -> str:
+    """Combine the declared availability with the latest backend observation.
+
+    A managed GPU model whose dedicated unit is intentionally stopped is a
+    valid cold state: the backend is unreachable (``offline``) but the adapter
+    has proved it can be started on demand, so the model stays ``ready``.
+    Reachable-but-unusable (``degraded``) and unproven offline backends are
+    ``unhealthy``.
+    """
+
+    if declared != "ready":
+        return declared
+    if health == "ok":
+        return "ready"
+    if health == "offline" and cold_start_ready:
+        return "ready"
+    return "unhealthy"
+
+
 def _normalise(document: Mapping[str, Any], *, source: str) -> ModelDefinition:
     missing = [field for field in REQUIRED_FIELDS if field not in document]
     if missing:
@@ -125,7 +163,12 @@ def _normalise(document: Mapping[str, Any], *, source: str) -> ModelDefinition:
         schema.validate("Model", dict(document))
     except Exception as exc:  # jsonschema.ValidationError
         raise RegistryError(f"{source} model violates the Model contract: {exc}") from exc
-    return ModelDefinition(document=dict(document))
+    body = dict(document)
+    return ModelDefinition(
+        document=body,
+        execution=dict(body),
+        declared_availability=str(body["availability"]),
+    )
 
 
 class ModelRegistry:
@@ -162,20 +205,70 @@ class ModelRegistry:
     def get(self, model_id: str, version: str) -> ModelDefinition | None:
         return self._models.get((model_id, version))
 
-    def apply_backend_health(self, health: Mapping[str, str]) -> None:
-        """Downgrade ready models whose backend is not healthy.
+    def refresh(self, adapters: Mapping[str, Adapter]) -> None:
+        """Replace the dynamic declaration with the adapter's current one.
+
+        Only the public/dynamic fields (availability, installation and the
+        capability schema) are refreshed; the registration-time execution
+        document and its digest stay frozen.  A model the adapter no longer
+        declares is kept: removing a definition is a restart-time decision, not
+        a health-refresh side effect.
+        """
+
+        for backend_id, adapter in adapters.items():
+            try:
+                documents = adapter.describe()
+            except Exception:  # a broken declaration must not break health
+                continue
+            for raw in documents:
+                if not isinstance(raw, Mapping):
+                    continue
+                document = dict(raw)
+                document.setdefault("backend_id", backend_id)
+                key = (str(document.get("id", "")), str(document.get("version", "")))
+                current = self._models.get(key)
+                if current is None:
+                    continue
+                try:
+                    refreshed = _normalise(document, source=f"backend {backend_id}")
+                except RegistryError:
+                    continue
+                self._models[key] = replace(
+                    current,
+                    document=refreshed.document,
+                    declared_availability=refreshed.declared_availability,
+                )
+
+    def apply_backend_health(
+        self,
+        health: Mapping[str, str],
+        *,
+        cold_start_ready: Mapping[str, bool] | None = None,
+    ) -> None:
+        """Apply the latest backend observation to the advertised availability.
 
         Only runtime diagnostics change; the execution digest is unaffected.
-        Disabled/unqualified declarations keep their explicit state.
+        A ``ready`` model on an ``offline`` backend stays ready when the adapter
+        proves the dedicated unit can be cold-started.  Disabled/unqualified
+        declarations keep their explicit state.
         """
+
+        cold = cold_start_ready or {}
         for key, model in list(self._models.items()):
             status = health.get(model.backend_id, "offline")
+            ready = bool(cold.get(model.backend_id, False))
+            declared = model.declared_availability or str(model.document["availability"])
             document = dict(model.document)
-            if status != "ok" and document.get("availability") == "ready":
-                document["availability"] = "unhealthy"
-            elif status == "ok" and document.get("availability") == "unhealthy":
-                document["availability"] = "ready"
-            self._models[key] = ModelDefinition(document=document)
+            document["availability"] = effective_availability(
+                declared, status, cold_start_ready=ready
+            )
+            self._models[key] = replace(
+                model,
+                document=document,
+                declared_availability=declared,
+                health=status,
+                cold_start_ready=ready,
+            )
 
     def all(self) -> tuple[ModelDefinition, ...]:
         return tuple(

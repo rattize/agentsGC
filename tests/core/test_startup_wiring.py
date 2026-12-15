@@ -59,6 +59,61 @@ def test_health_does_not_change_the_execution_digest(tmp_path) -> None:
         container.close()
 
 
+class ColdStartAdapter(HealthAdapter):
+    """Offline adapter that proves its dedicated unit can be cold-started."""
+
+    def __init__(self, *, ready: bool = True, status: str = "offline") -> None:
+        super().__init__(status)
+        self.ready = ready
+
+    def cold_start_ready(self) -> bool:
+        return self.ready
+
+
+def test_offline_cold_start_ready_keeps_the_model_ready(tmp_path) -> None:
+    container = build_container(
+        tmp_path,
+        runtime=FakeRuntime(),
+        adapter=ColdStartAdapter(ready=True),
+        clock=FakeClock(),
+    )
+    try:
+        asyncio.run(container.refresh_availability())
+        model = container.registry.get(MODEL["id"], MODEL["version"])
+        assert model.availability == "ready"
+        assert container.backend_health["mock"] == "offline"
+    finally:
+        container.close()
+
+
+def test_offline_without_the_cold_start_proof_is_unhealthy(tmp_path) -> None:
+    container = build_container(
+        tmp_path,
+        runtime=FakeRuntime(),
+        adapter=ColdStartAdapter(ready=False),
+        clock=FakeClock(),
+    )
+    try:
+        asyncio.run(container.refresh_availability())
+        assert container.registry.get(MODEL["id"], MODEL["version"]).availability == "unhealthy"
+    finally:
+        container.close()
+
+
+def test_degraded_health_is_unhealthy_even_with_the_cold_start_proof(tmp_path) -> None:
+    container = build_container(
+        tmp_path,
+        runtime=FakeRuntime(),
+        adapter=ColdStartAdapter(ready=True, status="degraded"),
+        clock=FakeClock(),
+    )
+    try:
+        asyncio.run(container.refresh_availability())
+        assert container.registry.get(MODEL["id"], MODEL["version"]).availability == "unhealthy"
+    finally:
+        container.close()
+
+
 class BoundAdapter(FakeAdapter):
     def runtime_binding(self) -> dict[str, object]:
         return {
@@ -132,6 +187,7 @@ def test_complete_binding_is_accepted(tmp_path) -> None:
     try:
         # A single complete binding is accepted.
         container.validate_backend_bindings()
+        assert container.invalid_backends == frozenset()
     finally:
         container.close()
 
@@ -160,5 +216,37 @@ def test_binding_mismatch_with_the_adapter_is_rejected(tmp_path) -> None:
     try:
         with pytest.raises(ConfigError):
             container.validate_backend_bindings()
+        assert container.invalid_backends == frozenset({"mock"})
+    finally:
+        container.close()
+
+
+def test_binding_mismatch_on_the_unit_is_rejected_and_recorded(tmp_path) -> None:
+    container = build_container(
+        tmp_path,
+        runtime=FakeRuntime(),
+        adapter=BoundAdapter(),
+        clock=FakeClock(),
+        config=_bound_config(
+            {
+                "mode": "fake",
+                "simulated": True,
+                # Runtime's own map is self-consistent, so only the adapter
+                # cross-check can catch the different unit.
+                "units": {"mock": "creation-other-worker.service"},
+                "backends": {
+                    "mock": {
+                        "unit": "creation-other-worker.service",
+                        "device_uuid": "GPU-0000",
+                        "endpoint": "http://127.0.0.1:8321",
+                    }
+                },
+            }
+        ),
+    )
+    try:
+        with pytest.raises(ConfigError):
+            container.validate_backend_bindings()
+        assert container.invalid_backends == frozenset({"mock"})
     finally:
         container.close()

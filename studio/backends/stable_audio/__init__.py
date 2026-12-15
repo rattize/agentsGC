@@ -396,6 +396,27 @@ class StableAudioAdapter:
             return configured
         return "unqualified"
 
+    def cold_start_ready(self) -> bool:
+        """Prove the managed unit can be started on demand without any I/O.
+
+        A configured/installed/ready model whose dedicated unit is currently
+        stopped is a valid cold state.  This signal is local evidence only:
+        the backend is enabled, has a dedicated unit and endpoint, readable
+        credentials and a pinned model revision.  It never contacts the
+        service, so it cannot start a unit or mask a genuinely degraded one
+        (health still reports ``offline``/``degraded``).
+        """
+
+        if not self._enabled:
+            return False
+        if self._client is None or not self._base_url:
+            return False
+        if not self._unit:
+            return False
+        if self._model_revision is None:
+            return False
+        return self._read_token() is not None
+
     def _installation(self) -> str:
         configured = self._settings.get("installation", "unknown")
         if configured in ("missing", "installed", "unknown"):
@@ -419,7 +440,21 @@ class StableAudioAdapter:
                 # configured service limit and the observed service limit.  The
                 # observed value is only available after ``health``/``load``;
                 # this method itself never performs I/O.
-                duration["maximum"] = self._effective_max_duration()
+                maximum = self._effective_max_duration()
+                duration["maximum"] = maximum
+                # The contract default (10 s) may exceed the service's observed
+                # limit.  Keep the advertised default inside [minimum, maximum]
+                # so REST and MCP never publish an unusable default.
+                default = duration.get("default")
+                minimum = duration.get("minimum", 0)
+                if (
+                    isinstance(default, (int, float))
+                    and not isinstance(default, bool)
+                ):
+                    if isinstance(minimum, (int, float)) and default < minimum:
+                        duration["default"] = minimum
+                    elif default > maximum:
+                        duration["default"] = maximum
         document = {
             "id": _MODEL_ID,
             "version": _MODEL_VERSION,

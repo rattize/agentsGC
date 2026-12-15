@@ -94,18 +94,20 @@ async def list_backends(
     scope = {"kind": "backends"}
     payload = pagination.decode(container.cursor_secret, cursor, scope=scope)
     after = str(payload.get("after", "")) if payload else ""
+    # One health probe per backend, applied to the registry immediately so a
+    # later /v1/models or submit sees the same availability and capability
+    # schema.  Invalid ownership bindings are never contacted.
+    await container.refresh_availability()
     items: list[dict[str, object]] = []
     for backend_id in sorted(container.adapters):
         if backend_id <= after:
             continue
-        adapter = container.adapters[backend_id]
         config = container.settings.backends.get(backend_id, {})
-        health = await adapter.health()
         items.append(
             {
                 "id": backend_id,
                 "type": str(config.get("type", "mock")),
-                "health": health,
+                "health": container.backend_health.get(backend_id, "offline"),
                 "enabled": bool(config.get("enabled", True)),
             }
         )
