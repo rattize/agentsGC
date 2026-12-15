@@ -9,23 +9,29 @@ artifact publication.  It never performs inference itself: the frozen
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from studio.contracts.runtime import Progress, Result, RuntimeFault
 from studio.core.assets import ArtifactInvalid, CommitConflict
 from studio.core.db import CommitExpired
 from studio.core.jobs import Claim
-from studio.storage.objects import StorageError
+from studio.storage.objects import ObjectStore, StorageError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from studio.core.container import Container
 
 logger = logging.getLogger("studio.dispatch")
 
+#: Every declared lane.  Scheduling order is ``CPU_LANES`` first, then the GPU
+#: lane in its own background tick.
 LANES = ("gpu", "cpu", "remote")
+#: Lanes scheduled synchronously in one tick.  The GPU lane runs in its own
+#: background tick so a held stop or slow observation cannot block them (T05).
+CPU_LANES = ("cpu", "remote")
 KNOWN_FAULTS = frozenset(
     {
         "MODEL_UNAVAILABLE",
@@ -48,6 +54,105 @@ WAIT_REASONS = frozenset(
 )
 
 
+class _FenceIO:
+    """Track in-flight filesystem I/O per staging fence.
+
+    ``asyncio.to_thread`` cannot be cancelled: a cancelled task leaves its OS
+    thread running.  Deleting a staging tree while a ``collect`` or
+    ``private_inputs`` copy for the same fence is still reading it would corrupt
+    the store, so the cleanup is deferred until the I/O really ends.
+
+    The tracker also lets ``Dispatcher.close`` keep the data-root lock until the
+    tracked worker threads finished (bounded by the cancel grace), so the next
+    owner never observes a half-written staging tree or object.
+    """
+
+    def __init__(self, objects: ObjectStore) -> None:
+        self._objects = objects
+        self._inflight: dict[str, int] = {}
+        self._deferred: set[str] = set()
+        self._idle = asyncio.Event()
+        self._idle.set()
+
+    @property
+    def inflight(self) -> int:
+        return sum(self._inflight.values())
+
+    async def run(
+        self,
+        fence: str,
+        func: Callable[..., Any],
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Run one store-mutating call in a worker thread and track it.
+
+        The worker future is shielded from the awaiting task's cancellation, so
+        the tracker observes the real completion instead of the (earlier)
+        cancellation of the coroutine.
+        """
+        loop = asyncio.get_running_loop()
+        future = loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
+        self._inflight[fence] = self._inflight.get(fence, 0) + 1
+        self._idle.clear()
+        future.add_done_callback(functools.partial(self._finished, fence))
+        return await asyncio.shield(future)
+
+    def _finished(self, fence: str, future: asyncio.Future[Any]) -> None:
+        # Retrieve the outcome: a cancelled caller no longer observes it and
+        # the event loop must not log an unretrieved exception.
+        try:
+            future.exception()
+        except BaseException:
+            pass
+        remaining = self._inflight.get(fence, 1) - 1
+        if remaining > 0:
+            self._inflight[fence] = remaining
+        else:
+            self._inflight.pop(fence, None)
+        if not self._inflight:
+            if self._deferred:
+                self.flush()
+            self._idle.set()
+
+    def cleanup(self, fence: str) -> None:
+        """Remove the staging tree, or defer while I/O for it is in flight."""
+        if self._inflight.get(fence):
+            self._deferred.add(fence)
+            return
+        self._clean(fence)
+
+    def _clean(self, fence: str) -> None:
+        self._deferred.discard(fence)
+        try:
+            self._objects.cleanup_staging(fence)
+        except Exception:  # pragma: no cover - defensive, sanitised
+            logger.error("staging cleanup failed code=INTERNAL")
+
+    def flush(self) -> None:
+        """Run every deferred cleanup whose I/O has ended."""
+        for fence in sorted(self._deferred):
+            if not self._inflight.get(fence):
+                self._clean(fence)
+
+    async def wait(self, timeout: float) -> bool:
+        """Wait for tracked I/O, bounded by ``timeout``.
+
+        Returns ``False`` when the grace expired with I/O still running; the
+        caller must not wait forever for an unkillable worker thread.
+        """
+        if not self._inflight:
+            self.flush()
+            return True
+        try:
+            await asyncio.wait_for(self._idle.wait(), timeout=max(0.0, timeout))
+        except TimeoutError:
+            return False
+        self.flush()
+        return True
+
+
 class Dispatcher:
     def __init__(
         self,
@@ -67,6 +172,13 @@ class Dispatcher:
         # Jobs whose cleanup could not be verified keep their slot assigned
         # until Runtime proves recovery.
         self._quarantined_jobs: set[str] = set()
+        # Per-job cancellation handlers run in their own tasks so a held GPU
+        # stop never blocks the CPU lane.
+        self._cancel_tasks: dict[str, asyncio.Task[Any]] = {}
+        # The GPU gate refresh and GPU lane scheduling run in the background for
+        # the same reason.
+        self._gpu_task: asyncio.Task[Any] | None = None
+        self._io = _FenceIO(container.objects)
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
@@ -85,11 +197,27 @@ class Dispatcher:
             except (asyncio.CancelledError, Exception):  # noqa: B014 - shutdown is best effort
                 pass
             self._loop = None
+        pending: list[asyncio.Task[Any]] = []
+        gpu = self._gpu_task
+        self._gpu_task = None
+        if gpu is not None:
+            gpu.cancel()
+            pending.append(gpu)
+        for task in list(self._cancel_tasks.values()):
+            task.cancel()
+            pending.append(task)
         for task in list(self._tasks.values()):
             task.cancel()
-        if self._tasks:
-            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+            pending.append(task)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
+        self._cancel_tasks.clear()
+        # Worker threads cannot be cancelled: keep the data-root lock until the
+        # tracked filesystem I/O really finished, bounded by the cancel grace so
+        # a stuck writer cannot hang shutdown.  A blocked database publication
+        # is not tracked here; it is aborted by the ownership check instead.
+        await self._io.wait(self.cancel_grace_seconds)
 
     @property
     def running(self) -> bool:
@@ -115,27 +243,87 @@ class Dispatcher:
 
     # -- one scheduling pass -------------------------------------------
     async def tick(self) -> None:
+        """One non-blocking scheduling pass.
+
+        CPU/remote work is scheduled before any GPU-only wait, cancellation
+        handlers run as their own tasks, and the GPU gate refresh plus GPU lane
+        scheduling happen in a background tick.  A held GPU stop or a slow
+        ``runtime.status()`` therefore never blocks CPU claim, execution,
+        completion or cancellation (T05).
+        """
         if self._closed:
             return
         expired = self.container.jobs.expire_wait_deadlines(self.container.clock.now())
         for job_id in expired:
             logger.info("job %s failed RESOURCE_WAIT_EXPIRED", job_id)
-        await self._handle_cancellations()
-        await self._refresh_gpu_gate()
-        for lane in LANES:
+        self._start_cancellations()
+        for lane in CPU_LANES:
             await self._schedule_lane(lane)
+        self._start_gpu_tick()
 
     async def drain(self) -> None:
-        """Await every execution task started so far (test/helper entry point)."""
-        while self._tasks:
-            tasks = list(self._tasks.values())
-            await asyncio.gather(*tasks, return_exceptions=True)
+        """Await every execution, cancellation and GPU-tick task so far.
+
+        Test/helper entry point; the production loop keeps ticking instead.
+        """
+        while True:
+            pending = [*self._tasks.values(), *self._cancel_tasks.values()]
+            gpu = self._gpu_task
+            if gpu is not None and not gpu.done():
+                pending.append(gpu)
+            if not pending:
+                return
+            await asyncio.gather(*pending, return_exceptions=True)
             # ``gather`` on an already-finished task does not yield, so the
-            # done callbacks that retire entries from ``_tasks`` would never
-            # run and the loop would spin forever.
+            # done callbacks that retire entries would never run and the loop
+            # would spin forever.
             await asyncio.sleep(0)
 
     wait_idle = drain
+
+    def _start_gpu_tick(self) -> None:
+        if self._closed:
+            return
+        current = self._gpu_task
+        if current is not None and not current.done():
+            return
+        task = asyncio.create_task(self._gpu_tick(), name="dispatcher-gpu")
+        self._gpu_task = task
+        task.add_done_callback(self._forget_gpu)
+
+    def _forget_gpu(self, task: asyncio.Task[Any]) -> None:
+        if self._gpu_task is task:
+            self._gpu_task = None
+
+    async def _gpu_tick(self) -> None:
+        try:
+            await self._refresh_gpu_gate()
+            await self._schedule_lane("gpu")
+        except asyncio.CancelledError:  # pragma: no cover - shutdown
+            raise
+        except Exception:  # pragma: no cover - defensive, sanitised
+            logger.error("gpu tick failed code=INTERNAL")
+
+    def _start_cancellations(self) -> None:
+        if self._closed:
+            return
+        for item in self.container.jobs.cancelling_jobs():
+            job_id = str(item["id"])
+            fence = str(item["fence"])
+            if fence in self._cancel_tasks:
+                continue
+            task = asyncio.create_task(
+                self._cancel_job(job_id, fence), name=f"cancel-{job_id}"
+            )
+            self._cancel_tasks[fence] = task
+            task.add_done_callback(self._forget_cancel(fence))
+
+    def _forget_cancel(self, fence: str):
+        def callback(task: asyncio.Task[Any]) -> None:
+            if self._cancel_tasks.get(fence) is task:
+                self._cancel_tasks.pop(fence, None)
+
+        return callback
 
     async def _refresh_gpu_gate(self) -> None:
         if self.container.runtime_degraded:
@@ -176,9 +364,16 @@ class Dispatcher:
                 await self._expire(claim, started=False)
                 return
             try:
-                plan = await asyncio.to_thread(self.container.jobs.build_plan, claim)
+                plan = await self._io.run(
+                    claim.fence, self.container.jobs.build_plan, claim
+                )
+            except asyncio.CancelledError:  # pragma: no cover - shutdown
+                # Preparation may still be writing staging/private inputs in a
+                # worker thread; the tracker defers the removal until it ends.
+                self._io.cleanup(claim.fence)
+                raise
             except RuntimeFault as fault:
-                self.container.objects.cleanup_staging(claim.fence)
+                self._io.cleanup(claim.fence)
                 code = fault.code if fault.code in KNOWN_FAULTS else "INTERNAL"
                 self.container.jobs.fail(
                     claim.job_id,
@@ -188,14 +383,14 @@ class Dispatcher:
                 )
                 continue
             except Exception:
-                self.container.objects.cleanup_staging(claim.fence)
+                self._io.cleanup(claim.fence)
                 self.container.jobs.fail(
                     claim.job_id, claim.fence, "INTERNAL", "The job could not be prepared"
                 )
                 continue
             await self._after_plan(claim, plan)
             if self._expired(claim):
-                self.container.objects.cleanup_staging(claim.fence)
+                self._io.cleanup(claim.fence)
                 await self._expire(claim, started=False)
                 return
             if lane == "gpu":
@@ -205,11 +400,11 @@ class Dispatcher:
                         timeout=self._remaining(claim),
                     )
                 except TimeoutError:
-                    self.container.objects.cleanup_staging(claim.fence)
+                    self._io.cleanup(claim.fence)
                     await self._expire(claim, started=False)
                     return
                 except RuntimeFault as fault:
-                    self.container.objects.cleanup_staging(claim.fence)
+                    self._io.cleanup(claim.fence)
                     if fault.code == "CLEANUP_UNVERIFIED":
                         self._enter_quarantine()
                         self.container.jobs.fail(
@@ -225,11 +420,11 @@ class Dispatcher:
                         self.container.jobs.requeue(claim.job_id, claim.fence, "gpu_offline")
                     return
                 except Exception:
-                    self.container.objects.cleanup_staging(claim.fence)
+                    self._io.cleanup(claim.fence)
                     self.container.jobs.requeue(claim.job_id, claim.fence, "gpu_offline")
                     return
                 if reason is not None:
-                    self.container.objects.cleanup_staging(claim.fence)
+                    self._io.cleanup(claim.fence)
                     wait_reason = str(reason)
                     if wait_reason not in WAIT_REASONS:
                         wait_reason = "gpu_offline"
@@ -237,7 +432,7 @@ class Dispatcher:
                     return
                 await self._after_admit(claim, plan)
                 if self._expired(claim):
-                    self.container.objects.cleanup_staging(claim.fence)
+                    self._io.cleanup(claim.fence)
                     await self._expire(claim, started=False)
                     return
                 self.container.jobs.note_claim(claim.job_id, lane)
@@ -297,7 +492,7 @@ class Dispatcher:
                 claim.job_id, claim.fence, "INTERNAL", "The job failed unexpectedly"
             )
         finally:
-            self.container.objects.cleanup_staging(claim.fence)
+            self._io.cleanup(claim.fence)
 
     async def _execute_inner(self, claim: Claim, plan) -> None:
         jobs = self.container.jobs
@@ -305,10 +500,18 @@ class Dispatcher:
             await self._expire(claim, started=False)
             return
         try:
-            async with asyncio.timeout(self._remaining(claim)):
-                result: Result = await self.container.runtime.execute(
-                    plan, self._emitter(claim.job_id, claim.fence)
-                )
+            try:
+                async with asyncio.timeout(self._remaining(claim)):
+                    result: Result = await self.container.runtime.execute(
+                        plan, self._emitter(claim.job_id, claim.fence)
+                    )
+            finally:
+                # T04: a successful cold load observes the service's real
+                # capability (for example the duration maximum).  Publish it
+                # even when the following generate fails, times out or is
+                # cancelled: the observation is independent of the outcome.
+                # This is a registry refresh only: no HTTP and no unit action.
+                await self._publish_observed_capability()
         except TimeoutError:
             await self._expire(claim, started=True)
             return
@@ -327,12 +530,6 @@ class Dispatcher:
             await self._fault(claim, RuntimeFault("INTERNAL", "The job failed"))
             return
 
-        # S06: a successful cold load observed the service's real capability
-        # (for example the duration maximum).  Publish it before collection and
-        # the success CAS so REST/MCP advertise it without a diagnostic
-        # ``GET /v1/backends``.  This is a registry refresh only: no HTTP and no
-        # unit action.
-        await self._publish_observed_capability()
         await self._after_execute(claim, result)
         if self._expired(claim):
             await self._expire(claim, started=True)
@@ -364,8 +561,10 @@ class Dispatcher:
             return
         try:
             # Collection and validation touch the filesystem; keep them off the
-            # event loop so other lanes and cancellation are not stalled.
-            collected = await asyncio.to_thread(
+            # event loop so other lanes and cancellation are not stalled.  The
+            # tracker defers the staging cleanup until this copy really ends.
+            collected = await self._io.run(
+                claim.fence,
                 self.container.objects.collect,
                 result.artifacts,
                 plan.staging,
@@ -419,6 +618,12 @@ class Dispatcher:
             )
             return
 
+        # T06: the successful CAS publishes through ``AssetRepository`` rather
+        # than the generic terminal transition, so the per-fence progress
+        # marker is cleared here explicitly.  A completed fence must not retain
+        # an entry in the in-process progress map.
+        self._clear_progress_marks(claim.job_id)
+
         # Confirm the durable commit so the warm worker's idle deadline starts
         # after publication rather than before it (GPU_LIFECYCLE idle rule).
         try:
@@ -428,6 +633,22 @@ class Dispatcher:
                 self._enter_quarantine()
         except Exception:
             pass
+
+    def _clear_progress_marks(self, job_id: str) -> None:
+        """Drop the per-fence progress markers of a terminal job (T06).
+
+        W4 exposes ``JobRepository.clear_progress_marks``; the private
+        equivalent is used until that method is present so the dispatcher does
+        not retain a completed fence's marker in either integration state.
+        """
+        jobs = self.container.jobs
+        clear = getattr(jobs, "clear_progress_marks", None)
+        if callable(clear):
+            clear(job_id)
+            return
+        legacy = getattr(jobs, "_clear_progress_marks", None)
+        if callable(legacy):
+            legacy(job_id)
 
     async def _publish_observed_capability(self) -> None:
         """Publish the capability observed by the load that just succeeded (S06).
@@ -608,10 +829,13 @@ class Dispatcher:
             return
         self.container.jobs.finish_cancelled(claim.job_id, claim.fence)
 
-    async def _handle_cancellations(self) -> None:
-        for item in self.container.jobs.cancelling_jobs():
-            job_id = str(item["id"])
-            fence = str(item["fence"])
+    async def _cancel_job(self, job_id: str, fence: str) -> None:
+        """Settle one persisted cancel intent in its own task (T05).
+
+        A held GPU stop or a slow ``runtime.status()`` must not delay the CPU
+        lane, so this never runs inside ``tick``.
+        """
+        try:
             try:
                 await self.container.runtime.cancel(fence)
             except Exception:
@@ -634,7 +858,7 @@ class Dispatcher:
                         allow_cancelling=True,
                     )
                     self._quarantined_jobs.add(job_id)
-                    continue
+                    return
                 except Exception:
                     pass
             try:
@@ -653,8 +877,12 @@ class Dispatcher:
                     allow_cancelling=True,
                 )
                 self._quarantined_jobs.add(job_id)
-                continue
+                return
             self.container.jobs.finish_cancelled(job_id, fence)
+        except asyncio.CancelledError:  # pragma: no cover - shutdown
+            raise
+        except Exception:  # pragma: no cover - defensive, sanitised
+            logger.error("cancel handling failed job_id=%s code=INTERNAL", job_id)
 
     def _enter_quarantine(self) -> None:
         if not self._gpu_quarantined:

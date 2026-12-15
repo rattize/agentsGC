@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from studio.core import resources
+from studio.core.storelock import StoreOwnership
 
 MIGRATIONS_DIR = resources.migrations_root()
 DIRECTORY_MODE = 0o700
@@ -55,11 +56,29 @@ class CommitExpired(RuntimeError):
 
 
 class Database:
-    """Thin, explicit wrapper around a single SQLite file."""
+    """Thin, explicit wrapper around a single SQLite file.
 
-    def __init__(self, path: Path, *, migrations_dir: Path | None = None) -> None:
+    ``ownership`` (the data-root :class:`~studio.core.storelock.StoreOwnership`)
+    guards every write transaction.  A writer that resumes after the lock was
+    handed off raises
+    :class:`~studio.core.storelock.StoreOwnershipLost` instead of committing
+    into the next owner's store.  Read-only ``connect()`` is unaffected.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        migrations_dir: Path | None = None,
+        ownership: StoreOwnership | None = None,
+    ) -> None:
         self.path = Path(path)
         self.migrations_dir = Path(migrations_dir or MIGRATIONS_DIR)
+        self.ownership = ownership
+
+    def _require_ownership(self) -> None:
+        if self.ownership is not None:
+            self.ownership.require()
 
     # -- layout ---------------------------------------------------------
     @property
@@ -143,7 +162,12 @@ class Database:
         whether the deadline (``CommitExpired``) rather than a transient lock
         ended the attempt; SQLite's busy timeout must not turn a deadline into
         an ordinary publication failure.
+
+        Ownership is required before the connection is opened and again
+        immediately before ``COMMIT``, so a ``to_thread`` writer that outlived
+        the shutdown cannot publish after the next Core took the data root.
         """
+        self._require_ownership()
         connection = self._connect()
         try:
             if busy_timeout is not None:
@@ -162,6 +186,7 @@ class Database:
                     # has consumed that budget even if the monotonic check is a
                     # few microseconds early, so the attempt is a deadline
                     # expiry rather than an ordinary publication failure.
+                    self._require_ownership()
                     try:
                         guard()
                     except CommitExpired:
@@ -177,6 +202,9 @@ class Database:
             yield connection
             if guard is not None:
                 guard()
+            # The hand-off may have happened while this writer was blocked:
+            # nothing may become durable once the lock is gone.
+            self._require_ownership()
         except BaseException:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
@@ -226,6 +254,7 @@ class Database:
 
     def initialize(self) -> int:
         """Apply every pending migration in order and return the new version."""
+        self._require_ownership()
         self.ensure_layout()
         version = self.schema_version()
         for migration_version, path in self.migrations():

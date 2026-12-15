@@ -24,7 +24,11 @@ from studio.core.jobs import JobRepository
 from studio.core.ratelimit import RateLimiter
 from studio.core.registry import ModelDefinition, ModelRegistry
 from studio.core.sessions import SessionStore
-from studio.core.storelock import StoreLock, ensure_private_directory
+from studio.core.storelock import (
+    StoreLock,
+    StoreOwnership,
+    ensure_private_directory,
+)
 from studio.runtime import build_runtime
 from studio.runtime.config import loopback_endpoint
 from studio.storage.objects import ObjectStore
@@ -36,13 +40,22 @@ class Container:
     def __init__(self, settings: Settings, *, clock: Clock | None = None) -> None:
         self.settings = settings
         self.clock: Clock = clock or SystemClock()
-        self.db = Database(settings.data_dir / "studio.db")
+        #: One flag for the whole data-root ownership period.  It gates every
+        #: store-mutating boundary (database transactions here, placement and
+        #: staging writes in the object store) so a worker thread that outlives
+        #: shutdown cannot mutate the next owner's store.
+        self.ownership = StoreOwnership()
+        self.db = Database(settings.data_dir / "studio.db", ownership=self.ownership)
         self.adapters: Mapping[str, Adapter] = build_adapters(settings.backends)
         self.runtime = build_runtime(settings.runtime, self.adapters)
         self.registry = ModelRegistry.from_adapters(self.adapters, settings.models)
         self.limiter = RateLimiter(self.clock)
         self.sessions = SessionStore(self.db, self.clock, settings)
         self.objects = ObjectStore(settings.data_dir, settings.limits)
+        # W2's staging/placement gates consult this flag.  Setting it here keeps
+        # the ownership decision in the composition root instead of spreading
+        # it through storage.
+        self.objects.ownership = self.ownership
         self.jobs = JobRepository(
             self.db,
             settings,
@@ -81,16 +94,24 @@ class Container:
         is created with ``0600``.  A concurrent Core on the same root raises
         :class:`~studio.core.storelock.StoreLocked` without touching the
         database, staging, objects or recovery state.
+
+        Ownership is activated only after the ``flock`` is held, so no writer
+        can consider the root owned before exclusion is real.
         """
         if self._store_lock is not None:
             return
         ensure_private_directory(self.settings.data_dir)
         lock = StoreLock(self.settings.data_dir)
         lock.acquire()
+        self.ownership.activate()
         self._store_lock = lock
 
     def release_store(self) -> None:
         if self._store_lock is not None:
+            # Close the ownership period *before* the lock is released: a
+            # still-running ``to_thread`` writer then fails its ownership check
+            # instead of committing after the next owner acquired the root.
+            self.ownership.deactivate()
             self._store_lock.release()
             self._store_lock = None
 

@@ -128,12 +128,18 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
         try:
             yield
         finally:
-            await container.dispatcher.close()
+            # Stop scheduling and let the dispatcher settle its tasks and
+            # tracked filesystem I/O *before* the data-root lock is released,
+            # so the next owner never observes a half-written staging tree or
+            # a writer that could still commit (T01).
             try:
-                await container.runtime.close()
-            except Exception:
-                pass
-            container.close()
+                await container.dispatcher.close()
+            finally:
+                try:
+                    await container.runtime.close()
+                except Exception:
+                    pass
+                container.close()
 
     application = FastAPI(
         title="Creation Studio API",
