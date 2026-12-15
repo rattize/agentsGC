@@ -21,6 +21,22 @@ FILE_MODE = 0o600
 
 DESTRUCTIVE_MARKERS = ("DROP TABLE", "DROP COLUMN", "ALTER TABLE")
 
+#: SQLite's configured busy timeout.  A guarded write may lower it to the
+#: remaining claim time, but never above this ceiling.
+MAX_BUSY_TIMEOUT_SECONDS = 5.0
+MAX_BUSY_TIMEOUT_MS = int(MAX_BUSY_TIMEOUT_SECONDS * 1000)
+
+
+def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+    """True when SQLite gave up on a contended writer lock, not on bad SQL."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        primary = code & 0xFF
+        if primary in (getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6)):
+            return True
+    text = str(exc).lower()
+    return "locked" in text or "busy" in text
+
 
 class DatabaseError(RuntimeError):
     """Raised for database state that the operator must resolve."""
@@ -30,9 +46,11 @@ class CommitExpired(RuntimeError):
     """A guarded write transaction lost its deadline before it could commit.
 
     Raised from inside :meth:`Database.transaction` after the writer lock is
-    acquired and again immediately before ``COMMIT``, so a deadline that
-    elapsed while waiting for SQLite's writer cannot still publish a result.
-    The transaction has already been rolled back when the caller sees it.
+    acquired and again immediately before ``COMMIT``, and also when the wait
+    for SQLite's writer lock (bounded by the remaining claim time) gives up, so
+    a deadline that elapsed while waiting for SQLite's writer cannot still
+    publish a result.  The transaction has already been rolled back when the
+    caller sees it.
     """
 
 
@@ -107,7 +125,10 @@ class Database:
 
     @contextmanager
     def transaction(
-        self, *, guard: Callable[[], None] | None = None
+        self,
+        *,
+        guard: Callable[[], None] | None = None,
+        busy_timeout: float | None = None,
     ) -> Iterator[sqlite3.Connection]:
         """Serialised write transaction.
 
@@ -115,10 +136,31 @@ class Database:
         more immediately before ``COMMIT``.  It may raise to abort the
         transaction (for example :class:`CommitExpired`), in which case every
         row written so far is rolled back and nothing becomes durable.
+
+        ``busy_timeout`` (seconds) bounds how long SQLite waits for a
+        contended writer lock, never above :data:`MAX_BUSY_TIMEOUT_SECONDS`.
+        When that wait itself expires and ``guard`` is set, the guard decides
+        whether the deadline (``CommitExpired``) rather than a transient lock
+        ended the attempt; SQLite's busy timeout must not turn a deadline into
+        an ordinary publication failure.
         """
         connection = self._connect()
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            if busy_timeout is not None:
+                milliseconds = max(
+                    1, min(MAX_BUSY_TIMEOUT_MS, int(max(0.0, float(busy_timeout)) * 1000))
+                )
+                connection.execute(f"PRAGMA busy_timeout = {milliseconds}")
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if guard is not None and _is_busy_error(exc):
+                    # The writer lock wait expired.  The guard owns the
+                    # deadline decision; it raises CommitExpired when the claim
+                    # is over, otherwise the busy error stays a publication
+                    # failure for the caller.
+                    guard()
+                raise
             if guard is not None:
                 guard()
             yield connection

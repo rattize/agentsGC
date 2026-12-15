@@ -74,29 +74,26 @@ class StorageError(Exception):
 class _Reservation:
     """A byte reservation against the shared store budget.
 
-    ``amount`` is the number of bytes reserved but not yet on disk.  Once a
-    chunk is written the caller materialises it: the same bytes move from the
-    ledger into :meth:`ObjectStore.usage`, so ``usage() + reserved_bytes``
-    always accounts for every byte a writer is holding.  A reservation is held
-    while its bytes exist and released on success, error, discard, disconnect
-    and staging cleanup.
+    ``amount`` is the number of bytes a writer owns that
+    :meth:`ObjectStore.usage` does not count yet: placement temps, private
+    input copies and (while a body is streaming) upload intake.  A byte stays
+    reserved for its whole life under a temporary name and is only settled
+    after the rename to its final name succeeded, so ``usage() +
+    reserved_bytes`` counts every byte exactly once even while another writer
+    walks the store.  A reservation is released on success, error, discard,
+    disconnect and staging cleanup.
     """
 
-    __slots__ = ("_store", "_amount", "_materialised", "_released")
+    __slots__ = ("_store", "_amount", "_released")
 
     def __init__(self, store: ObjectStore) -> None:
         self._store = store
         self._amount = 0
-        self._materialised = 0
         self._released = False
 
     @property
     def amount(self) -> int:
         return self._amount
-
-    @property
-    def materialised(self) -> int:
-        return self._materialised
 
     def ensure(self, size: int, *, step: int = 0) -> None:
         """Reserve at least ``size`` bytes that are not on disk yet."""
@@ -112,10 +109,21 @@ class _Reservation:
         self._store._extend(self, extra)
 
     def materialise(self, size: int) -> None:
-        """Move ``size`` reserved bytes to the on-disk side of the ledger."""
+        """Move ``size`` reserved bytes to the on-disk side of the ledger.
+
+        Only used by upload intake, whose file keeps one stable name for its
+        whole life: the walk always sees it, so counting it in ``usage()`` and
+        dropping the reservation cannot hide the bytes.
+        """
         if int(size) <= 0:
             return
         self._store._materialise(self, int(size))
+
+    def settle(self, size: int) -> None:
+        """The ``size`` bytes are now visible under their final name."""
+        if int(size) <= 0:
+            return
+        self._store._settle(self, int(size))
 
     def release(self) -> None:
         self._store._release(self)
@@ -305,12 +313,43 @@ class ObjectStore:
 
     # -- capacity -------------------------------------------------------
     def usage(self) -> int:
-        """Every byte the store holds: objects, quarantine, staging, incoming."""
+        """Settled bytes the store holds: objects, intake, staging, quarantine.
+
+        Placement temps (``objects/<xx>/.tmp-*``) and private input copies still
+        under a temp name are owned by a reservation until the rename settles
+        them, so they are counted from the ledger instead.  Counting them here
+        as well would charge one byte twice, and counting a temp that is renamed
+        mid-walk would lose it entirely.  Upload intake keeps its name for its
+        whole life, so it is counted here, and every other worker-written byte
+        in staging is charged as soon as it lands.
+        """
         total = 0
-        for base in (self.objects_dir, self.quarantine_dir, self.staging_dir):
+        for base, scope in (
+            (self.objects_dir, "objects"),
+            (self.staging_dir, "staging"),
+        ):
             if not base.exists():
                 continue
             for directory, dirnames, files in os.walk(base):
+                dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+                path = Path(directory)
+                if path == self.incoming_dir:
+                    # Intake keeps its name for the whole upload, so the walk
+                    # always sees the bytes the ledger materialised.
+                    reserved_temp = False
+                elif scope == "objects":
+                    reserved_temp = True
+                else:
+                    reserved_temp = path.name == "inputs"
+                for name in files:
+                    if reserved_temp and name.startswith(TEMP_PREFIX):
+                        continue
+                    try:
+                        total += os.lstat(os.path.join(directory, name)).st_size
+                    except OSError:
+                        continue
+        if self.quarantine_dir.exists():
+            for directory, dirnames, files in os.walk(self.quarantine_dir):
                 dirnames[:] = [name for name in dirnames if not name.startswith(".")]
                 for name in files:
                     try:
@@ -321,7 +360,7 @@ class ObjectStore:
 
     @property
     def reserved_bytes(self) -> int:
-        """Reserved bytes that are not on disk yet."""
+        """Bytes a writer owns that :meth:`usage` does not count yet."""
         with self._lock:
             return self._reserved
 
@@ -368,7 +407,21 @@ class ObjectStore:
             if size > reservation._amount:
                 raise StorageError("INTERNAL", "A write exceeded its reservation")
             reservation._amount -= size
-            reservation._materialised += size
+            self._reserved -= size
+
+    def _settle(self, reservation: _Reservation, size: int) -> None:
+        """Drop ``size`` bytes that are now visible under their final name.
+
+        Called only after the rename succeeded, while the ledger lock is free,
+        so a concurrent capacity walk either still sees the bytes reserved or
+        already sees the settled file; it can never miss both.
+        """
+        with self._lock:
+            if reservation._released:
+                raise StorageError("INTERNAL", "A storage reservation was released")
+            if size > reservation._amount:
+                raise StorageError("INTERNAL", "A write exceeded its reservation")
+            reservation._amount -= size
             self._reserved -= size
 
     def _release(self, reservation: _Reservation) -> None:
@@ -524,8 +577,6 @@ class ObjectStore:
                     raise StorageError("ARTIFACT_INVALID", "An artifact changed while being copied")
                 digest.update(chunk)
                 _write_all(descriptor, chunk)
-                if reservation is not None:
-                    reservation.materialise(len(chunk))
             os.fsync(descriptor)
         except StorageError:
             os.close(descriptor)
@@ -547,12 +598,36 @@ class ObjectStore:
             raise StorageError("ARTIFACT_INVALID", "An artifact changed while being copied")
         return key, target, temp, written, digest.hexdigest()
 
-    def _finalise_temp(self, temp: Path, target: Path) -> None:
+    def _finalise_temp(
+        self,
+        temp: Path,
+        target: Path,
+        *,
+        reservation: _Reservation | None = None,
+        size: int = 0,
+    ) -> None:
         try:
             os.replace(temp, target)
-            _fsync_dir(target.parent)
         except OSError as exc:
             _unlink(temp)
+            _unlink(target)
+            _rmdir_if_empty(target.parent)
+            if exc.errno in (28, 122):
+                raise StorageError("DISK_FULL", "The data filesystem is full") from None
+            raise StorageError("ARTIFACT_INVALID", "An artifact could not be stored") from None
+        if reservation is not None:
+            # The rename owns the bytes now; settle them so ``usage()`` counts
+            # them exactly once.  A failure here leaves an unregistered target,
+            # which is removed rather than quarantined later.
+            try:
+                self._settle(reservation, int(size))
+            except StorageError:
+                _unlink(target)
+                _rmdir_if_empty(target.parent)
+                raise
+        try:
+            _fsync_dir(target.parent)
+        except OSError as exc:
             # A successful rename followed by a failed directory fsync leaves an
             # unregistered target.  Remove it so recovery never has to guess.
             _unlink(target)
@@ -571,7 +646,7 @@ class ObjectStore:
             source_fd, expected_bytes, reservation
         )
         try:
-            self._finalise_temp(temp, target)
+            self._finalise_temp(temp, target, reservation=reservation, size=written)
         except BaseException:
             _unlink(temp)
             raise
@@ -616,9 +691,8 @@ class ObjectStore:
                 raise StorageError("INTERNAL", "The file could not be stored") from None
             else:
                 os.close(descriptor)
-            reservation.materialise(len(data))
             try:
-                self._finalise_temp(temp, target)
+                self._finalise_temp(temp, target, reservation=reservation, size=len(data))
             except BaseException:
                 _unlink(temp)
                 raise
@@ -704,7 +778,9 @@ class ObjectStore:
                             for key_name, value in candidate.metadata.items():
                                 if str(key_name) not in media.CORE_METADATA_KEYS:
                                     metadata[str(key_name)] = value
-                            self._finalise_temp(temp, target)
+                            self._finalise_temp(
+                                temp, target, reservation=reservation, size=written
+                            )
                         except BaseException:
                             _unlink(temp)
                             _unlink(target)
@@ -750,22 +826,18 @@ class ObjectStore:
     # -- private worker inputs -----------------------------------------
     @contextmanager
     def _input_reservation(self, fence: str) -> Iterator[_Reservation]:
-        """The per-fence reservation that lives until the staging cleanup."""
+        """The per-fence reservation held for the duration of one copy pass."""
         with self._lock:
             reservation = self._staging_reservations.get(fence)
-            created = reservation is None
             if reservation is None:
                 reservation = _Reservation(self)
                 self._staging_reservations[fence] = reservation
         try:
             yield reservation
-        except BaseException:
-            if created and reservation.materialised == 0:
-                with self._lock:
-                    if self._staging_reservations.get(fence) is reservation:
-                        self._staging_reservations.pop(fence, None)
-                reservation.release()
-            raise
+        finally:
+            # Every copy either settled under its final name or was unlinked,
+            # so the pass never keeps capacity past its own lifetime.
+            self._release_staging(fence)
 
     def private_inputs(self, fence: str, inputs: Mapping[str, Path]) -> dict[str, Path]:
         """Copy originals into a private, read-only per-job input directory."""
@@ -792,10 +864,12 @@ class ObjectStore:
                 opened.append((str(asset_id), descriptor, int(info.st_size)))
                 total += int(info.st_size)
             with self._input_reservation(fence) as reservation:
-                # Reserve every copy before the first byte is written.
+                # Reserve every copy before the first byte is written.  The
+                # copy keeps its reservation under the temp name and is
+                # settled only once it appears as ``inputs/<asset>``.
                 reservation.ensure(total)
                 copies: dict[str, Path] = {}
-                for asset_id, descriptor, _size in opened:
+                for asset_id, descriptor, size in opened:
                     target = base / asset_id
                     temp = base / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
                     writer = os.open(
@@ -807,7 +881,6 @@ class ObjectStore:
                         os.lseek(descriptor, 0, os.SEEK_SET)
                         while chunk := os.read(descriptor, CHUNK_BYTES):
                             _write_all(writer, chunk)
-                            reservation.materialise(len(chunk))
                         os.fsync(writer)
                     except BaseException:
                         _unlink(temp)
@@ -819,6 +892,7 @@ class ObjectStore:
                     except BaseException:
                         _unlink(temp)
                         raise
+                    reservation.settle(size)
                     copies[asset_id] = target
                 _fsync_dir(base)
                 return copies

@@ -257,9 +257,18 @@ def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
     layout: _ScanlineLayout | None = None
     saw_idat = False
     saw_iend = False
+    saw_plte = False
     decompressor = zlib.decompressobj()
     expanded = 0
     expected_limit = MAX_PIXELS * 8 + 1024 * 1024
+
+    def inflate(data: bytes) -> bytes:
+        # A corrupt deflate stream is a media defect, never a server error.
+        try:
+            return decompressor.decompress(data, 1024 * 1024)
+        except zlib.error:
+            raise InvalidMedia("PNG image data is not valid") from None
+
     while position < size:
         if position + 12 > size:
             raise InvalidMedia("PNG chunk header is truncated")
@@ -284,13 +293,31 @@ def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
             if compression != 0 or filter_method != 0 or interlace not in (0, 1):
                 raise InvalidMedia("PNG compression settings are not valid")
             layout = _ScanlineLayout(width, height, bit_depth, color_type, interlace)
+        elif tag == b"PLTE":
+            if ihdr is None or layout is None:
+                raise InvalidMedia("PNG PLTE appears before IHDR")
+            if saw_plte:
+                raise InvalidMedia("PNG PLTE is duplicated")
+            if saw_idat:
+                raise InvalidMedia("PNG PLTE appears after IDAT")
+            if color_type in (0, 4):
+                raise InvalidMedia("PNG PLTE is not allowed for a greyscale image")
+            if length == 0 or length % 3 != 0 or length > 256 * 3:
+                raise InvalidMedia("PNG PLTE is not valid")
+            entries = length // 3
+            if color_type == 3 and entries > (1 << ihdr[2]):
+                raise InvalidMedia("PNG PLTE has more entries than the bit depth allows")
+            saw_plte = True
         elif tag == b"IDAT":
             if ihdr is None or layout is None:
                 raise InvalidMedia("PNG IDAT appears before IHDR")
+            if ihdr[3] == 3 and not saw_plte:
+                # An indexed image is meaningless without its palette.
+                raise InvalidMedia("PNG palette is missing")
             saw_idat = True
             remaining = data
             while True:
-                chunk = decompressor.decompress(remaining, 1024 * 1024)
+                chunk = inflate(remaining)
                 expanded += len(chunk)
                 if expanded > expected_limit:
                     raise InvalidMedia("PNG image data exceeds the supported limit")
@@ -307,14 +334,20 @@ def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
         position += 12 + length
     if ihdr is None or layout is None or not saw_idat or not saw_iend:
         raise InvalidMedia("PNG is truncated or incomplete")
+    if ihdr[3] == 3 and not saw_plte:
+        raise InvalidMedia("PNG palette is missing")
     while True:
-        chunk = decompressor.decompress(b"", 1024 * 1024)
+        chunk = inflate(b"")
         if not chunk:
             break
         expanded += len(chunk)
         if expanded > expected_limit:
             raise InvalidMedia("PNG image data exceeds the supported limit")
         layout.feed(chunk)
+    try:
+        decompressor.flush()
+    except zlib.error:
+        raise InvalidMedia("PNG image data is not valid") from None
     if not decompressor.eof:
         raise InvalidMedia("PNG image data is incomplete")
     layout.finish()
