@@ -74,3 +74,10 @@ over-reject or lose a working path:
 - A16 (real GPU/NVML/systemd), a real Stable Audio instance and the A14
   product-specific MCP clients remain operator activities; no standard test
   contacts them.
+- Stable Audio capability parity between REST and MCP is structural: the MCP
+  `get_model` tool returns the `GET /v1/models/{id}/{version}` body verbatim,
+  and `tests/e2e/test_mcp_stdio.py` asserts schema equality over the real
+  stdio transport for the mock model.  A managed Stable Audio instance cannot
+  be placed behind a real MCP subprocess without an operator-provisioned
+  service, so R01 pins REST against the adapter declaration and leaves the
+  transport parity to A14.
