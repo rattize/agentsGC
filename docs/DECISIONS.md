@@ -181,3 +181,67 @@ Audio adapter exposes its configured binding for this validation.
 `model: {id, version}` or the `model_id` + `model_version` pair, one of them
 required.  `inspect_asset` selects the first PNG preview by content/MIME
 (including `kind="waveform"`) within the 512 KiB cap.
+
+## D24 — Managed cold start and dynamic diagnostics
+
+A configured/installed/ready model with a dedicated managed unit may be
+accepted while the unit is stopped.  Offline health is not a permanent
+downgrade when the adapter proves it can cold-start (enabled, dedicated
+unit/endpoint, readable credentials, pinned revision); Runtime starts the unit
+at execution and the adapter then performs the authenticated health, cache and
+revision checks before load.  Health/observed-schema refreshes update the
+public catalogue but not the registration-time execution digest, so a queued
+job survives a dynamic `maximum`/`default` change while a genuine definition
+change still invalidates it.  Missing credentials, a disabled backend or a
+binding mismatch are rejected before any unit action.
+
+## D25 — Withdrawn execution admission
+
+If the latest sample invalidates the admission decision between `admit` and
+`execute`, Runtime raises an internal `AdmissionWithdrawn` (a `RuntimeFault`
+with `wait_reason`) before starting or reusing a worker.  Core requeues the job
+with that wait reason; no unit, load or adapter call occurs.  The public error
+enum is unchanged.
+
+## D26 — Stop attribution
+
+A stop is verified only when the unit is explicitly inactive, the recursive
+cgroup is empty, and residual compute is either absent or provably disjoint
+from the PIDs attributed before the stop.  A failed or empty-while-active
+pre-stop cgroup read is not proof; surviving compute then yields
+`CLEANUP_UNVERIFIED` and quarantine.  Startup reclaim and multiple units follow
+the same rule and never signal an unrelated PID.
+
+## D27 — Shared capacity reservation
+
+Object placement, upload intake, private input copies and collection reserve
+bytes atomically against `store_bytes - reserve_bytes`, counting objects,
+quarantine, staging and incoming.  Reserved bytes are materialised as they are
+written, so concurrent writers cannot pass the same quota check; over-cap is
+`DISK_FULL`/503 with no partial file.  Reservations are released on success,
+error, discard, disconnect, staging cleanup and restart recovery.
+
+## D28 — Legacy queued rows
+
+Rows from before `0003_job_execution_snapshot.sql` keep the `model_digest`
+frozen at acceptance.  At claim Core compares that digest with the current
+definition; only a match may backfill the current execution snapshot, and the
+plan always keeps the stored `model_json`.  A mismatch, unavailable model or
+unavailable backend fails closed with `MODEL_UNAVAILABLE` and is never
+backfilled.  The old backend settings are unknowable; a matching model digest
+is the only evidence that adopting today's settings is equivalent.  Otherwise
+the user must resubmit with a fresh idempotency key.
+
+## D29 — Session scope
+
+`GET /v1/session` enforces the declared `session` scope: an operator cookie or
+a bearer with that scope returns 200, an authenticated principal without it
+returns 403, and missing/invalid authentication returns 401.  `DELETE` keeps
+its cookie-only 403.  This makes the documented 403 reachable without changing
+the contract.
+
+## D30 — Safe provenance audit
+
+An unknown adapter-provided parent path is recorded with a safe reason, the
+artifact role and ordinal; the raw path is never retained.  Known in-result
+parents and same-project input links keep their normal provenance.

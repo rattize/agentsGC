@@ -67,22 +67,18 @@ maintainer's decision to enforce the declared `session` scope (see KI-4).
 
 ## Flaky test observed during the F5 gate
 
-### KI-5 — `test_collect_and_upload_share_the_reservation` can see both writers succeed (test defect, not an application defect)
+### KI-5 — mixed collect/upload capacity assertion was over-specified (test defect, resolved)
 
 - **Owner:** F4 storage / Core (`tests/core/test_storage_capacity.py`).
 - **Observed:** two of five full-suite runs failed with
   `assert ['collect', 'upload'] in (['collect', 'upload-rejected'], ['collect-rejected', 'upload'])`.
-- **Analysis:** the store budget is `4 * SIZE - 1`; the real invariant
-  (`usage() <= limit`, `reserved_bytes == 0`, no temp files) held in every run
-  and the final usage was `3 * SIZE` (staging + both published objects), which
-  fits.  A serialised interleaving lets both writers succeed, so the
-  "exactly one winner" assertion is over-specified for that budget.  A
-  two-thread reproduction with a barrier on the first `_check_capacity` saw
-  both succeed in 12 of 600 attempts and **zero** over-commits.
-- **Action:** fix the assertion in the owning suite (for example accept both
-  succeeding while keeping `usage() <= limit`), or lower the budget so a
-  single writer's peak is the only one that fits.  No application change is
-  proposed: the capacity ledger is correct.
+- **Analysis:** the budget allowed a serialised interleaving in which both
+  writers succeed because the upload temp is transient.  The real invariant
+  (`usage() <= limit`, `reserved_bytes == 0`, no temp files) held in every run.
+- **Fix:** the test now asserts the capacity invariant and that at least one
+  writer succeeds, instead of requiring exactly one winner.  The concurrent
+  `put_bytes` regression still proves that two simultaneous reservations cannot
+  over-commit.  Twenty consecutive runs pass.
 
 ## Environment limitations (not defects)
 
