@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,8 +28,16 @@ DESTRUCTIVE_MARKERS = ("DROP TABLE", "DROP COLUMN", "ALTER TABLE")
 MAX_BUSY_TIMEOUT_SECONDS = 5.0
 MAX_BUSY_TIMEOUT_MS = int(MAX_BUSY_TIMEOUT_SECONDS * 1000)
 
+#: Process-wide guard that serialises the final ownership check plus ``COMMIT``
+#: with the data-root hand-off.  ``Container.release_store`` takes the same
+#: guard before it deactivates ownership and releases the ``flock``, so a
+#: writer that already passed its last check always finishes its commit first:
+#: the next owner can never acquire the store and then observe (or race) a
+#: transaction that was still becoming durable.
+_COMMIT_GUARD = threading.RLock()
 
-def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+
+def is_busy_error(exc: sqlite3.OperationalError) -> bool:
     """True when SQLite gave up on a contended writer lock, not on bad SQL."""
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int):
@@ -62,7 +71,9 @@ class Database:
     guards every write transaction.  A writer that resumes after the lock was
     handed off raises
     :class:`~studio.core.storelock.StoreOwnershipLost` instead of committing
-    into the next owner's store.  Read-only ``connect()`` is unaffected.
+    into the next owner's store.  Read-only ``connect()`` is unaffected.  The
+    final ownership check and ``COMMIT`` run inside :meth:`commit_guard`, which
+    the hand-off also takes before it releases the root.
     """
 
     def __init__(
@@ -79,6 +90,21 @@ class Database:
     def _require_ownership(self) -> None:
         if self.ownership is not None:
             self.ownership.require()
+
+    @contextmanager
+    def commit_guard(self) -> Iterator[None]:
+        """Serialise a durable commit with the data-root hand-off.
+
+        The guard is held across the final ownership check and ``COMMIT`` and
+        is process-wide, so every :class:`Database` in the process shares it.
+        :meth:`~studio.core.container.Container.release_store` acquires the
+        same guard before deactivating ownership and releasing the ``flock``.
+        A writer that already passed its last ownership check therefore always
+        finishes committing before the next Core can acquire the root, and a
+        writer that has not yet passed it fails the check inside the guard.
+        """
+        with _COMMIT_GUARD:
+            yield
 
     # -- layout ---------------------------------------------------------
     @property
@@ -164,8 +190,10 @@ class Database:
         an ordinary publication failure.
 
         Ownership is required before the connection is opened and again
-        immediately before ``COMMIT``, so a ``to_thread`` writer that outlived
-        the shutdown cannot publish after the next Core took the data root.
+        immediately before ``COMMIT``, inside :meth:`commit_guard`, so a
+        ``to_thread`` writer that outlived the shutdown cannot publish after
+        the next Core took the data root and the hand-off cannot release the
+        root underneath a writer that already passed its check.
         """
         self._require_ownership()
         connection = self._connect()
@@ -178,7 +206,7 @@ class Database:
             try:
                 connection.execute("BEGIN IMMEDIATE")
             except sqlite3.OperationalError as exc:
-                if guard is not None and _is_busy_error(exc):
+                if guard is not None and is_busy_error(exc):
                     # The writer lock wait expired.  The guard owns the
                     # deadline decision; it raises CommitExpired when the claim
                     # is over.  When the busy timeout itself was bounded by the
@@ -202,15 +230,16 @@ class Database:
             yield connection
             if guard is not None:
                 guard()
-            # The hand-off may have happened while this writer was blocked:
-            # nothing may become durable once the lock is gone.
-            self._require_ownership()
+            # The final ownership check and the commit are one critical
+            # section: the hand-off takes the same guard, so nothing can become
+            # durable after the next owner acquired the root.
+            with self.commit_guard():
+                self._require_ownership()
+                connection.execute("COMMIT")
         except BaseException:
             if connection.in_transaction:
                 connection.execute("ROLLBACK")
             raise
-        else:
-            connection.execute("COMMIT")
         finally:
             connection.close()
 

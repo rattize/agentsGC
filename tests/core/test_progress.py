@@ -10,6 +10,8 @@ terminal path, a requeue or a new claim.
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from studio.contracts.runtime import Progress
@@ -253,3 +255,78 @@ def test_clear_progress_marks_is_public_and_idempotent(tmp_path: Path) -> None:
     assert container.jobs.record_progress(
         job, claim.fence, Progress("RUNNING", "after_clear", 55.0)
     )
+
+
+def test_concurrent_expiry_never_deletes_a_fresh_marker(tmp_path: Path) -> None:
+    """U05: another fence's expiry cannot remove a marker written after it.
+
+    The re-audit paused job B's marker expiry after it had selected job A's old
+    marker.  A then recorded a new ordinary progress (the old marker was
+    already stale, so its own expiry dropped it), B resumed and deleted A's
+    *new* marker, and A's next same-tick update passed (revision +2).
+
+    Marker expiry, the throttle decision, the write and terminal cleanup are
+    one critical section: A's fresh write is serialised after B's expiry, so it
+    cannot be the marker B removes.  A accepts exactly one normal update in the
+    tick and its next same-tick update is refused (revision +1).
+    """
+    clock = FakeClock()
+    core = build_container(
+        tmp_path, runtime=FakeRuntime(), adapter=FakeAdapter(), clock=clock
+    )
+    try:
+        first = _submit(core, "progress-r4-first")
+        second = _submit(core, "progress-r4-second")
+        a = _claim(core, first)
+        b = _claim(core, second, slot="cpu:1")
+        emit = core.jobs.record_progress
+        assert emit(first, a.fence, Progress("RUNNING", "start", 1.0))
+        before = core.jobs.public(first)["revision"]
+        clock.advance(2)
+
+        key = (first, a.fence)
+        selected = threading.Event()
+        proceed = threading.Event()
+        updated = threading.Event()
+        accepted: dict[str, bool] = {}
+        barrier = threading.local()
+
+        class PauseBeforePop(dict):
+            def pop(self, item, default=None):
+                if getattr(barrier, "pausing", False) and item == key:
+                    selected.set()
+                    assert proceed.wait(5)
+                return super().pop(item, default)
+
+        core.jobs._progress_marks = PauseBeforePop(core.jobs._progress_marks)
+
+        def expire_from_b() -> bool:
+            barrier.pausing = True
+            return emit(second, b.fence, Progress("RUNNING", "other-job", 1.0))
+
+        def update_a() -> None:
+            accepted["first"] = emit(
+                first, a.fence, Progress("RUNNING", "normal-1", 10.0)
+            )
+            updated.set()
+
+        pending_a = None
+        with ThreadPoolExecutor(2) as workers:
+            pending_b = workers.submit(expire_from_b)
+            try:
+                assert selected.wait(3), "the stale marker was never selected"
+                pending_a = workers.submit(update_a)
+                # B owns the marker critical section: A's fresh write waits for
+                # it instead of interleaving with the expiry decision.
+                assert not updated.wait(0.2), "the progress write interleaved with expiry"
+            finally:
+                proceed.set()
+            assert pending_b.result(5)
+            pending_a.result(5)
+
+        assert accepted["first"] is True
+        # The fresh marker is still there and throttles the same tick.
+        assert not emit(first, a.fence, Progress("RUNNING", "normal-2", 20.0))
+        assert core.jobs.public(first)["revision"] == before + 1
+    finally:
+        core.close()

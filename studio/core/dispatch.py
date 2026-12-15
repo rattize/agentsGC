@@ -12,12 +12,13 @@ import asyncio
 import functools
 import inspect
 import logging
+import sqlite3
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from studio.contracts.runtime import Progress, Result, RuntimeFault
 from studio.core.assets import ArtifactInvalid, CommitConflict
-from studio.core.db import CommitExpired
+from studio.core.db import CommitExpired, is_busy_error
 from studio.core.jobs import Claim
 from studio.storage.objects import ObjectStore, StorageError
 
@@ -52,19 +53,29 @@ KNOWN_FAULTS = frozenset(
 WAIT_REASONS = frozenset(
     {"gpu_offline", "gpu_external", "gpu_thermal", "gpu_quarantined", "gpu_memory"}
 )
+#: Reserved tracker keys for store work that is not tied to one staging fence.
+#: They keep the wait-deadline write and a lane claim inside the same
+#: shutdown-visible I/O tracker as collection, private inputs and publication.
+TICK_IO = "dispatch:tick"
+CLAIM_IO = "dispatch:claim"
+RECOVERY_IO = "dispatch:gpu-recovery"
 
 
 class _FenceIO:
-    """Track in-flight filesystem I/O per staging fence.
+    """Track in-flight store I/O per staging fence (and for the dispatcher).
 
     ``asyncio.to_thread`` cannot be cancelled: a cancelled task leaves its OS
     thread running.  Deleting a staging tree while a ``collect`` or
     ``private_inputs`` copy for the same fence is still reading it would corrupt
-    the store, so the cleanup is deferred until the I/O really ends.
+    the store, so the cleanup is deferred until the I/O really ends.  The
+    success-publication transaction is tracked under the same fence key, so a
+    staging tree is only removed after the copy *and* the publication ended.
 
     The tracker also lets ``Dispatcher.close`` keep the data-root lock until the
-    tracked worker threads finished (bounded by the cancel grace), so the next
-    owner never observes a half-written staging tree or object.
+    tracked worker threads finished, so the next owner never observes a
+    half-written staging tree, object or uncommitted publication.  The
+    dispatcher's own database writes (wait-deadline expiry, lane claims) use
+    reserved keys (:data:`TICK_IO`, :data:`CLAIM_IO`) for the same reason.
     """
 
     def __init__(self, objects: ObjectStore) -> None:
@@ -136,19 +147,24 @@ class _FenceIO:
             if not self._inflight.get(fence):
                 self._clean(fence)
 
-    async def wait(self, timeout: float) -> bool:
-        """Wait for tracked I/O, bounded by ``timeout``.
+    async def wait(self, timeout: float | None) -> bool:
+        """Wait for tracked I/O, optionally bounded by ``timeout``.
 
-        Returns ``False`` when the grace expired with I/O still running; the
-        caller must not wait forever for an unkillable worker thread.
+        ``None`` waits until every tracked worker really finished: the data
+        root must not be handed to the next owner while a store write is still
+        running.  A bounded call returns ``False`` when the grace expired with
+        I/O still running; the caller must not release the store lock then.
         """
         if not self._inflight:
             self.flush()
             return True
-        try:
-            await asyncio.wait_for(self._idle.wait(), timeout=max(0.0, timeout))
-        except TimeoutError:
-            return False
+        if timeout is None:
+            await self._idle.wait()
+        else:
+            try:
+                await asyncio.wait_for(self._idle.wait(), timeout=max(0.0, timeout))
+            except TimeoutError:
+                return False
         self.flush()
         return True
 
@@ -214,10 +230,14 @@ class Dispatcher:
         self._tasks.clear()
         self._cancel_tasks.clear()
         # Worker threads cannot be cancelled: keep the data-root lock until the
-        # tracked filesystem I/O really finished, bounded by the cancel grace so
-        # a stuck writer cannot hang shutdown.  A blocked database publication
-        # is not tracked here; it is aborted by the ownership check instead.
-        await self._io.wait(self.cancel_grace_seconds)
+        # tracked store I/O really finished.  The cancel grace bounds the first
+        # wait only; a writer that is still running after it must not lose the
+        # store, so shutdown keeps waiting for the real I/O to end (a timed-out
+        # wait must never lead to releasing ownership underneath it).
+        if not await self._io.wait(self.cancel_grace_seconds):
+            # Sanitised: no path, SQL, prompt or exception text.
+            logger.warning("shutdown waiting for store I/O code=SHUTDOWN_IO_WAIT")
+            await self._io.wait(None)
 
     @property
     def running(self) -> bool:
@@ -253,13 +273,35 @@ class Dispatcher:
         """
         if self._closed:
             return
-        expired = self.container.jobs.expire_wait_deadlines(self.container.clock.now())
+        expired = await self._expire_wait_deadlines()
         for job_id in expired:
             logger.info("job %s failed RESOURCE_WAIT_EXPIRED", job_id)
         self._start_cancellations()
         for lane in CPU_LANES:
             await self._schedule_lane(lane)
         self._start_gpu_tick()
+
+    async def _expire_wait_deadlines(self) -> list[str]:
+        """Run the wait-deadline write off the event loop (U06).
+
+        The expiry opens a write transaction, so a contended SQLite writer
+        would otherwise stall every API request that shares this loop.  It is
+        tracked by ``_io`` so shutdown does not hand the data root to the next
+        owner while it is still in flight.
+        """
+        try:
+            return await self._io.run(
+                TICK_IO,
+                self.container.jobs.expire_wait_deadlines,
+                self.container.clock.now(),
+            )
+        except sqlite3.OperationalError as exc:
+            if not is_busy_error(exc):
+                raise
+            # A busy writer is transient: keep the tick alive and retry on the
+            # next one.  Sanitised: no SQL, path or exception text.
+            logger.info("wait-deadline expiry deferred code=DB_BUSY")
+            return []
 
     async def drain(self) -> None:
         """Await every execution, cancellation and GPU-tick task so far.
@@ -340,23 +382,43 @@ class Dispatcher:
         elif self._gpu_quarantined and state in ("IDLE", "RESIDENT_IDLE"):
             self._gpu_quarantined = False
             # Runtime has proved recovery, so quarantined slots can be freed.
+            # These are durable writes: keep them off the event loop like every
+            # other tick write (U06).
             for job_id in sorted(self._quarantined_jobs):
-                self.container.jobs.release_slot(job_id)
+                await self._io.run(
+                    RECOVERY_IO, self.container.jobs.release_slot, job_id
+                )
             self._quarantined_jobs.clear()
-            self.container.jobs.audit("gpu_recovered")
+            await self._io.run(RECOVERY_IO, self.container.jobs.audit, "gpu_recovered")
 
     async def _schedule_lane(self, lane: str) -> None:
         if lane == "gpu" and self._gpu_quarantined:
             return
-        for slot_id in self.container.jobs.free_slots(lane):
+        try:
+            slots = self.container.jobs.free_slots(lane)
+        except sqlite3.OperationalError as exc:
+            if not is_busy_error(exc):
+                raise
+            logger.info("lane scheduling deferred lane=%s code=DB_BUSY", lane)
+            return
+        for slot_id in slots:
             if self._closed or (lane == "gpu" and self._gpu_quarantined):
                 return
-            claim = await asyncio.to_thread(
-                self.container.jobs.claim,
-                lane,
-                slot_id,
-                update_policy=(lane != "gpu"),
-            )
+            try:
+                claim = await self._io.run(
+                    f"{CLAIM_IO}:{lane}",
+                    self.container.jobs.claim,
+                    lane,
+                    slot_id,
+                    update_policy=(lane != "gpu"),
+                )
+            except sqlite3.OperationalError as exc:
+                if not is_busy_error(exc):
+                    raise
+                # Another lane (or the publication CAS) owns the writer lock.
+                # Do not abort the tick: the slot is retried on the next one.
+                logger.info("lane claim deferred lane=%s code=DB_BUSY", lane)
+                return
             if claim is None:
                 return
             await self._after_claim(claim)
@@ -586,7 +648,11 @@ class Dispatcher:
                 self.container.objects.discard(collected)
                 await self._expire(claim, started=True)
                 return
-            await asyncio.to_thread(
+            # The success CAS is tracked store I/O: a writer thread that is
+            # still committing when shutdown starts must finish before the data
+            # root is handed to the next owner (U01).
+            await self._io.run(
+                claim.fence,
                 self.container.assets.publish_success,
                 job_id=claim.job_id,
                 fence=claim.fence,
