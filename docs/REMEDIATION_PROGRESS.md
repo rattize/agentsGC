@@ -299,3 +299,22 @@ Integration notes:
   product MCP clients (OpenCode/Codex/Claude Code), real SSH/TLS and a physical
   `ENOSPC`/power-loss recovery exercise.  None is claimed by this record.
 
+
+### Final merged gate at `2bac20c`
+
+The W1–W4 merges (`db86c13`, `63199fb`, `421e5c2`, `4d42bfb`), the T03
+integration assertion correction (`fe561d7`), the T01–T06 decisions
+(`194cbf5`) and the W5 QA merge (`2bac20c`) were re-run on the same HEAD:
+
+- `contracts/validate.py`: **OK**.
+- `uv run --locked --no-sync pytest -q`: **831 passed, 4 skipped** (241.81 s).
+- MCP: **123 passed**; web typecheck/build **OK**, **54 tests passed**.
+- Browser (Chromium/Firefox × 1280×900/480×800): **4 passed**.
+- Real stdio MCP + wheel packaging: **6 passed**.
+- `uvx --offline ruff check --select F821 studio mcp/src mcp/tests tests contracts audit`:
+  **clean**.
+
+The four skips are the opt-in browser cases, executed separately above.  The
+audit diagnostic `audit/recheck-0d9a9ea/verify.py` still exits 1 at its
+old-defect assertions; the corrected observations are recorded above and are
+asserted by `tests/integration/test_recheck3_regressions.py`.
