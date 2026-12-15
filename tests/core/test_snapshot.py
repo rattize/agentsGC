@@ -67,6 +67,39 @@ def _build(root: Path, *, adapter=None, runtime=None, config=None):
     )
 
 
+def _seed_legacy_job(legacy: Database, model: ModelDefinition, *, job_id: str) -> None:
+    """Insert a pre-0003 queued row: frozen model, digest, NULL snapshot."""
+    now = format_timestamp(FakeClock().now())
+    with legacy.transaction() as connection:
+        connection.execute(
+            "INSERT INTO projects(id, name, active) VALUES ('demo', 'Demo', 1)"
+        )
+        connection.execute(
+            "INSERT INTO principals(id, role, scopes_json, active)"
+            " VALUES ('operator', 'operator', '[]', 1)"
+        )
+        connection.execute(
+            "INSERT INTO jobs(id, project_id, principal_id, accept_seq, model_id,"
+            " model_version, model_digest, model_json, backend_id, modality, mock,"
+            " lane, state, priority, priority_rank, revision, wait_reason,"
+            " progress_json, error_json, parameters_json, request_json, input_count,"
+            " fence, timeout_seconds, wait_deadline_at, created_at, updated_at)"
+            " VALUES (?, 'demo', 'operator', 1, 'mock-image', '1', ?, ?, 'mock',"
+            " 'image', 1, 'cpu', 'QUEUED', 'normal', 1, 0, NULL, ?, NULL, ?, ?, 0,"
+            " NULL, 60, NULL, ?, ?)",
+            (
+                job_id,
+                model.digest(),
+                json.dumps(model.to_public(), sort_keys=True),
+                json.dumps({"stage": "queued", "percent": None}),
+                json.dumps({"prompt": "legacy"}),
+                json.dumps({"prompt": "legacy"}),
+                now,
+                now,
+            ),
+        )
+
+
 async def _claim_and_run(container, runtime: FakeRuntime) -> None:
     await container.dispatcher.tick()
     await container.dispatcher.drain()
@@ -223,36 +256,8 @@ async def test_legacy_database_migrates_and_backfills_the_snapshot(tmp_path) -> 
             "mock-image", "image", ["png"], lane="cpu", timeout_seconds=60
         )
     )
-    now = format_timestamp(FakeClock().now())
     job_id = "00000000-0000-4000-8000-000000000001"
-    with legacy.transaction() as connection:
-        connection.execute(
-            "INSERT INTO projects(id, name, active) VALUES ('demo', 'Demo', 1)"
-        )
-        connection.execute(
-            "INSERT INTO principals(id, role, scopes_json, active)"
-            " VALUES ('operator', 'operator', '[]', 1)"
-        )
-        connection.execute(
-            "INSERT INTO jobs(id, project_id, principal_id, accept_seq, model_id,"
-            " model_version, model_digest, model_json, backend_id, modality, mock,"
-            " lane, state, priority, priority_rank, revision, wait_reason,"
-            " progress_json, error_json, parameters_json, request_json, input_count,"
-            " fence, timeout_seconds, wait_deadline_at, created_at, updated_at)"
-            " VALUES (?, 'demo', 'operator', 1, 'mock-image', '1', ?, ?, 'mock',"
-            " 'image', 1, 'cpu', 'QUEUED', 'normal', 1, 0, NULL, ?, NULL, ?, ?, 0,"
-            " NULL, 60, NULL, ?, ?)",
-            (
-                job_id,
-                model.digest(),
-                json.dumps(model.to_public(), sort_keys=True),
-                json.dumps({"stage": "queued", "percent": None}),
-                json.dumps({"prompt": "legacy"}),
-                json.dumps({"prompt": "legacy"}),
-                now,
-                now,
-            ),
-        )
+    _seed_legacy_job(legacy, model, job_id=job_id)
 
     runtime = FakeRuntime()
     container = _build(root, runtime=runtime)
@@ -268,3 +273,47 @@ async def test_legacy_database_migrates_and_backfills_the_snapshot(tmp_path) -> 
         ).fetchone()
     assert row["snapshot_fingerprint"]
     assert json.loads(row["execution_snapshot_json"])["model_digest"] == model.digest()
+
+
+async def test_legacy_row_with_a_changed_definition_fails_closed(tmp_path) -> None:
+    """R09: a NULL fingerprint must not bypass the stored model digest."""
+    root = tmp_path / "legacy"
+    data = root / "data"
+    data.mkdir(parents=True)
+    old_migrations = root / "old-migrations"
+    old_migrations.mkdir()
+    for name in ("0001_init.sql", "0002_session_credential.sql"):
+        shutil.copy(REPO_ROOT / "migrations" / name, old_migrations / name)
+
+    legacy = Database(data / "studio.db", migrations_dir=old_migrations)
+    assert legacy.initialize() == 2
+
+    # The row was accepted against a 30s definition; the current adapter
+    # advertises the default 60s, so the stored digest no longer matches.
+    accepted = ModelDefinition(
+        document=model_document(
+            "mock-image", "image", ["png"], lane="cpu", timeout_seconds=30
+        )
+    )
+    job_id = "00000000-0000-4000-8000-000000000002"
+    _seed_legacy_job(legacy, accepted, job_id=job_id)
+
+    runtime = FakeRuntime()
+    container = _build(root, runtime=runtime)
+    assert container.db.schema_version() == 3
+    await _claim_and_run(container, runtime)
+
+    document = container.jobs.public(job_id)
+    assert document["state"] == "FAILED"
+    assert document["error"]["code"] == "MODEL_UNAVAILABLE"
+    assert document["artifact_ids"] == []
+    assert runtime.executions == []
+    assert runtime.admit_calls == []
+    with container.db.connect() as connection:
+        row = connection.execute(
+            "SELECT execution_snapshot_json, snapshot_fingerprint FROM jobs WHERE id = ?",
+            (job_id,),
+        ).fetchone()
+    # No backfill happened for an unprovable legacy row.
+    assert row["snapshot_fingerprint"] is None
+    assert row["execution_snapshot_json"] is None

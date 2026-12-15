@@ -374,37 +374,49 @@ class JobRepository:
         backend = self._settings.backends.get(str(row["backend_id"]))
         if backend is None or backend.get("enabled", True) is False:
             return "MODEL_UNAVAILABLE"
-        stored = row["snapshot_fingerprint"]
-        if stored is None:
-            # A row accepted before the fingerprint migration adopts the
-            # current configuration at claim time (see _backfill_snapshot).
-            return None
+        # A legacy row accepted before the snapshot migration still carries the
+        # model digest frozen at acceptance.  Compare it before trusting a NULL
+        # fingerprint: a definition that changed since acceptance must fail
+        # closed instead of adopting the new configuration.
         if str(row["model_digest"]) != model.digest():
             return "MODEL_UNAVAILABLE"
+        stored = row["snapshot_fingerprint"]
+        if stored is None:
+            # Only a matching digest may adopt the current execution snapshot
+            # at claim time (see _backfill_snapshot).  The plan still uses the
+            # stored model_json, never the current definition.
+            return None
         if stored != json_sha256(self._execution_snapshot(model)):
             return "MODEL_UNAVAILABLE"
         return None
 
-    def _backfill_snapshot(self, row) -> None:
-        """Persist a fingerprint for a legacy (pre-migration) queued row."""
+    def _backfill_snapshot(self, row) -> bool:
+        """Persist a fingerprint for a legacy (pre-migration) queued row.
+
+        Returns ``False`` when the model definition no longer matches the
+        digest stored with the row, so the caller can fail closed instead of
+        running against an unprovable configuration.  The update itself is
+        conditional on the same digest so a concurrent definition change
+        cannot be adopted between the check and the write.
+        """
         if row["snapshot_fingerprint"] is not None:
-            return
+            return True
         model = self._registry.get(str(row["model_id"]), str(row["model_version"]))
-        if model is None:
-            return
+        if model is None or str(row["model_digest"]) != model.digest():
+            return False
         snapshot = self._execution_snapshot(model)
         with self._db.transaction() as connection:
-            connection.execute(
-                "UPDATE jobs SET execution_snapshot_json = ?, snapshot_fingerprint = ?,"
-                " model_digest = ?"
-                " WHERE id = ? AND snapshot_fingerprint IS NULL",
+            updated = connection.execute(
+                "UPDATE jobs SET execution_snapshot_json = ?, snapshot_fingerprint = ?"
+                " WHERE id = ? AND snapshot_fingerprint IS NULL AND model_digest = ?",
                 (
                     canonical_json(snapshot),
                     json_sha256(snapshot),
-                    model.digest(),
                     row["id"],
+                    model.digest(),
                 ),
             )
+        return updated.rowcount == 1
 
     def _idempotency_row(self, connection, principal_id: str, key: str):
         return connection.execute(
@@ -811,7 +823,10 @@ class JobRepository:
             code = self._snapshot_error(row)
             if code is not None:
                 raise RuntimeFault(code, "The requested model is unavailable")
-            self._backfill_snapshot(row)
+            if not self._backfill_snapshot(row):
+                # The model definition changed between the snapshot check and
+                # the legacy backfill; fail closed rather than adopt it.
+                raise RuntimeFault("MODEL_UNAVAILABLE", "The requested model is unavailable")
             inputs: dict[str, Path] = {}
             originals: dict[str, Path] = {}
             for item in connection.execute(
