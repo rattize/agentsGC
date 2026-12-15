@@ -102,6 +102,32 @@ advertised `duration.default` is clamped into `[minimum, maximum]`, so a service
 limit below the contract default (for example 3 s) is published consistently to
 REST and MCP (MCP reads the REST catalogue).
 
+### HTTP readiness after a unit start
+
+`systemctl start` returning does not mean the HTTP listener accepts
+connections: a cold process can be active while it still imports the model.
+`load()` therefore retries **only the readiness probe** (`GET /health` plus
+`GET /models`) and only while no HTTP response has been received at all.
+
+| Configuration key | Default | Meaning |
+|---|---|---|
+| `readiness_seconds` | `5` | Maximum readiness window; the actual wait is `min(readiness_seconds, max(0, timeout_seconds - 1 s))` |
+
+The window never outlives the claim deadline, the delay between probes is
+awaited with `asyncio.sleep` (so a cancellation during readiness stops
+cleanly), and `0` still performs one probe before failing closed.
+
+| Observation during readiness | Result |
+|---|---|
+| transient connection refusal, then an authenticated `ok` probe | exactly one `POST /models/load`, then one generation POST |
+| persistent refusal/stop until the window ends | `MODEL_UNAVAILABLE`, zero load and generation POSTs; Runtime stops the owned unit |
+| missing/malformed token file | `MODEL_UNAVAILABLE` before any request |
+| reachable service answers `401`/`403` | `MODEL_UNAVAILABLE` immediately, no retry, no load POST |
+| reachable but degraded (empty catalogue, uncached, revision mismatch, no CUDA) | decided by the first complete probe, no retry |
+
+A lost `POST /audio/generate` acknowledgement stays `UPSTREAM_UNKNOWN` and is
+never retried; readiness never changes that rule.
+
 ### Cold start
 
 A configured/installed/ready model whose dedicated unit is **stopped** is a
@@ -124,6 +150,14 @@ instead of accepting a job that fails later.  A transiently stopped unit is not
 a rejection.  After `GET /v1/backends` observes a recovered service, the registry
 is refreshed so `/v1/models`, submit and MCP see the current availability and
 capability schema immediately.
+
+A successful cold `load()` also publishes the capability it observed (for
+example `duration.maximum` and a `default` inside it) through Core's registry
+refresh before the job's artifacts are collected.  REST `GET /v1/models/...`
+and MCP therefore advertise the real bounds immediately, and a later submit
+above the advertised maximum is rejected with `422 INVALID_INPUT` instead of
+being silently clamped by the adapter.  No diagnostic `GET /v1/backends` is
+required for that update.
 
 After `health()`/`load()`, `adapter.last_health` is a mapping (or `None`):
 
@@ -167,7 +201,7 @@ change.
 | `describe` | none (configuration only; never starts inference) |
 | `cold_start_ready` | none (enabled/unit/endpoint/credentials/revision only) |
 | `health` | `GET /health`, `GET /models` with the bearer token; verifies CUDA, cache, repo and revision |
-| `load` | `GET /health`, `GET /models`, then `POST /models/load` |
+| `load` | `GET /health`, `GET /models` (retried inside `readiness_seconds`), then one `POST /models/load` |
 | `run` | exactly one `POST /audio/generate`, then `GET /jobs/{id}` polling |
 | collect | `GET /artifacts/{id}/metadata`, then `GET /artifacts/{id}?format=wav` (and `ogg` when requested) |
 | `cancel` | `POST /jobs/{id}/cancel`, then `GET /jobs/{id}` confirmation |
@@ -180,6 +214,9 @@ Hardening rules implemented by the adapter:
 - the request body is JSON with an explicit `Content-Length` and a 16 KiB cap;
 - a lost `POST /audio/generate` response maps to `UPSTREAM_UNKNOWN` and is
   **never retried**; the adapter still sends exactly one POST;
+- a cold listener that never answers inside `readiness_seconds`, an explicitly
+  rejected token (`401`/`403`) or a reachable-but-degraded service fails with
+  `MODEL_UNAVAILABLE` before any `POST /models/load` or generation POST;
 - `409` maps to `UPSTREAM_ERROR`, `429` to `MODEL_UNAVAILABLE`, and upstream
   `400`/`422` to `UPSTREAM_ERROR` (the adapter validates public parameters
   itself, so an upstream rejection is a contract problem, not caller input);
@@ -234,3 +271,9 @@ staging directories.  No sockets, CUDA, model weights or external network are
 used.  The fixture documents the endpoint shapes the adapter is allowed to
 call; changing the adapter's upstream assumptions requires updating both the
 fixture and the tests.
+
+`tests/backends/test_stable_audio_readiness.py` covers the bounded, cancellable
+readiness window (delayed listener, persistent refusal, rejected credentials,
+claim deadline, cancellation and the single generation POST), and
+`tests/core/test_capability_refresh.py` proves the observed capability reaches
+REST/MCP without a diagnostic `GET /v1/backends`.

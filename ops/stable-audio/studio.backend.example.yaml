@@ -35,6 +35,14 @@ backends:
     service_max_duration: 30
     poll_interval_seconds: 0.5
     cancel_confirm_seconds: 10
+    # HTTP readiness window after Runtime starts the dedicated unit.  A cold
+    # process can be active before it accepts connections; load() retries only
+    # the authenticated /health + /models probe inside this window, bounded by
+    # min(readiness_seconds, timeout_seconds - 1 s) so it never outlives the
+    # claim deadline.  The wait is cancellable, and a persistent refusal,
+    # rejected credentials or a reachable-but-degraded service fails closed with
+    # MODEL_UNAVAILABLE before any /models/load or generation POST.
+    readiness_seconds: 5
     # The model is only advertised as ready after the operator records a
     # measured peak and marks the instance ready.  Replace this example value
     # with the A16 measurement for the dedicated instance.

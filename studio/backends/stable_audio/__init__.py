@@ -54,6 +54,14 @@ _MIN_DURATION = 0.5
 _MAX_STEPS = 32
 _MAX_REQUEST_BYTES = 16 * 1024
 _DEFAULT_MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
+#: Default HTTP readiness window after a managed unit start (``readiness_seconds``).
+_DEFAULT_READINESS_SECONDS = 5.0
+#: Never spend the whole claim deadline waiting for the listener: collection,
+#: publication and the terminal CAS still need time.
+_READINESS_SAFETY_MARGIN_SECONDS = 1.0
+#: Delay between readiness probes.  Short enough for a cold start, and always
+#: awaited so a cancellation during the window stops cleanly.
+_READINESS_POLL_SECONDS = 0.05
 _TERMINAL_STATES = frozenset(
     {
         "succeeded",
@@ -274,6 +282,9 @@ class StableAudioAdapter:
         self._service_max_duration = _as_float(
             settings.get("service_max_duration"), _MAX_DURATION, minimum=0.0
         )
+        self._readiness_seconds = _as_float(
+            settings.get("readiness_seconds"), _DEFAULT_READINESS_SECONDS, minimum=0.0
+        )
         self._observed_max_duration: float | None = None
         self._timeout_seconds = _as_int(settings.get("timeout_seconds"), 600)
         self._max_artifact_bytes = _as_int(
@@ -343,6 +354,16 @@ class StableAudioAdapter:
     @property
     def base_url(self) -> str | None:
         return self._base_url
+
+    @property
+    def readiness_seconds(self) -> float:
+        """Configured HTTP readiness window (``readiness_seconds``, default 5 s).
+
+        ``load`` bounds the actual wait by the claim deadline, so this is the
+        maximum, not a promise to block that long.
+        """
+
+        return self._readiness_seconds
 
     def runtime_binding(self) -> dict[str, object]:
         """Ownership tuple Core/Runtime must validate before enabling GPU work.
@@ -634,6 +655,54 @@ class StableAudioAdapter:
         self._last_health = snapshot
         return snapshot.status
 
+    # -- readiness ------------------------------------------------------
+    def _readiness_window(self, plan: Plan) -> float:
+        """Bound the readiness wait by the configured window and the deadline.
+
+        ``plan.timeout_seconds`` is the claim deadline Runtime supervises; the
+        safety margin keeps collection, publication and the terminal CAS inside
+        it.  A zero result still performs one probe, so a test or an expired
+        claim fails closed instead of blocking.
+        """
+
+        deadline_budget = max(
+            0.0, float(plan.timeout_seconds) - _READINESS_SAFETY_MARGIN_SECONDS
+        )
+        return max(0.0, min(self._readiness_seconds, deadline_budget))
+
+    @staticmethod
+    def _transport_refusal(snapshot: _HealthSnapshot) -> bool:
+        """True when no HTTP response was received at all.
+
+        A missing response is the only transient state worth retrying: a
+        reachable service that answers 401/403 or reports ``degraded`` has made
+        a readiness decision and must fail immediately.
+        """
+
+        return snapshot.health_code is None and snapshot.models_code is None
+
+    async def _probe_until_ready(self, plan: Plan) -> _HealthSnapshot:
+        """Retry only the readiness probe, bounded and cancellable.
+
+        ``systemctl start`` returning does not mean the HTTP listener is
+        accepting connections yet.  Each iteration is the same authenticated
+        ``GET /health`` + ``GET /models`` pair used by ``health``; only a
+        transport refusal is retried, and ``asyncio.sleep`` keeps the wait
+        cancellable.
+        """
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._readiness_window(plan)
+        while True:
+            snapshot = await self._probe()
+            self._last_health = snapshot
+            if not self._transport_refusal(snapshot):
+                return snapshot
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return snapshot
+            await asyncio.sleep(min(_READINESS_POLL_SECONDS, remaining))
+
     # -- errors ---------------------------------------------------------
     @staticmethod
     def _map_status(status: int) -> RuntimeFault:
@@ -665,12 +734,33 @@ class StableAudioAdapter:
 
     # -- lifecycle ------------------------------------------------------
     async def load(self, plan: Plan) -> None:
+        """Qualify the service, wait for readiness, then load exactly once.
+
+        The readiness probe is retried only for a transient transport refusal,
+        bounded by :meth:`_readiness_window` and cancellable.  Missing or
+        malformed credentials and an explicit 401/403 fail immediately, and a
+        reachable-but-degraded service is decided by the first complete probe
+        rather than by retrying forever.  Exactly one ``POST /models/load`` is
+        sent after readiness; generation is never retried on an uncertain
+        acknowledgement.
+        """
+
         self._require_model(plan)
         client, headers = self._require_headers()
-        snapshot = await self._probe()
-        self._last_health = snapshot
-        if snapshot.health_code is None and snapshot.models_code is None:
-            raise RuntimeFault("UPSTREAM_ERROR", "The audio service is unavailable")
+        snapshot = await self._probe_until_ready(plan)
+        if self._transport_refusal(snapshot):
+            # The listener never answered inside the readiness window: the
+            # managed unit did not become usable, so no load or generation may
+            # be attempted.
+            raise RuntimeFault(
+                "MODEL_UNAVAILABLE", "The audio service did not become ready in time"
+            )
+        if snapshot.health_code in (401, 403) or snapshot.models_code in (401, 403):
+            # A reachable service rejected the credentials: retrying cannot help
+            # and must not reach the load or generation endpoints.
+            raise RuntimeFault(
+                "MODEL_UNAVAILABLE", "The audio service rejected the credentials"
+            )
         if snapshot.health_code is not None and snapshot.health_code != 200:
             raise self._map_status(snapshot.health_code)
         if snapshot.models_code is not None and snapshot.models_code != 200:

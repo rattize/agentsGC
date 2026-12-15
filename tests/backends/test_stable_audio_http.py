@@ -273,6 +273,11 @@ def make_adapter(tmp_path: Path, upstream: Upstream, **overrides: object) -> Sta
         "request_timeout_seconds": 5,
         "poll_interval_seconds": 0.001,
         "cancel_confirm_seconds": 0.05,
+        # No readiness wait by default: these tests deliberately drive
+        # unreachable or refusing transports and must stay fast.  The explicit
+        # delayed/persistent readiness regressions in
+        # ``test_stable_audio_readiness.py`` override it.
+        "readiness_seconds": 0,
     }
     settings.update(overrides)
     return StableAudioAdapter(
@@ -457,7 +462,7 @@ async def test_redirects_are_not_followed(tmp_path) -> None:
     assert len(upstream.generate_requests) == 1
 
 
-async def test_connect_error_is_upstream_error(tmp_path) -> None:
+async def test_persistent_connect_error_is_model_unavailable(tmp_path) -> None:
     upstream = Upstream()
     upstream.health_error = httpx.ConnectError("connection refused")
     adapter = make_adapter(tmp_path, upstream)
@@ -467,7 +472,14 @@ async def test_connect_error_is_upstream_error(tmp_path) -> None:
             await adapter.load(plan)
     finally:
         await adapter.aclose()
-    assert caught.value.code == "UPSTREAM_ERROR"
+    # S01: a listener that never answers inside the readiness window is an
+    # unavailable model, not an upstream error, and nothing was loaded or
+    # generated.
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    assert not any(
+        request.url.path == "/models/load" for request in upstream.requests
+    )
+    assert upstream.generate_requests == []
 
 
 async def test_read_timeout_after_post_is_unknown(tmp_path) -> None:
