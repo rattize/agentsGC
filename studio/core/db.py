@@ -157,9 +157,20 @@ class Database:
                 if guard is not None and _is_busy_error(exc):
                     # The writer lock wait expired.  The guard owns the
                     # deadline decision; it raises CommitExpired when the claim
-                    # is over, otherwise the busy error stays a publication
-                    # failure for the caller.
-                    guard()
+                    # is over.  When the busy timeout itself was bounded by the
+                    # remaining claim time (not by the 5 s ceiling), the wait
+                    # has consumed that budget even if the monotonic check is a
+                    # few microseconds early, so the attempt is a deadline
+                    # expiry rather than an ordinary publication failure.
+                    try:
+                        guard()
+                    except CommitExpired:
+                        raise
+                    if (
+                        busy_timeout is not None
+                        and float(busy_timeout) <= MAX_BUSY_TIMEOUT_SECONDS
+                    ):
+                        raise CommitExpired() from None
                 raise
             if guard is not None:
                 guard()
