@@ -116,8 +116,11 @@ connections: a cold process can be active while it still imports the model.
 
 The same deadline governs every GET and the load decision:
 
-- each individual GET is bounded by the time left in the window, and no further
-  GET is sent once the deadline has passed;
+- each individual GET is bounded by the time left in the window
+  (`min(request_timeout_seconds, remaining)`); once the deadline is reached no
+  further GET is sent, and any request still issued with no window left gets a
+  1 ms budget instead of the configured timeout, so a slow `/health` can never
+  buy the catalogue a full request timeout beyond the window;
 - a response that arrives **after** the deadline is not accepted (`expired` in
   `last_health`) and never reaches `POST /models/load` or generation, even when
   a transport does not enforce the per-request timeout itself;
@@ -137,7 +140,7 @@ service that is already listening, and fails closed instead of blocking.
 |---|---|
 | transient connection refusal, then an authenticated `ok` probe | exactly one `POST /models/load`, then one generation POST |
 | persistent refusal/stop until the window ends | `MODEL_UNAVAILABLE`, zero load and generation POSTs; Runtime stops the owned unit |
-| `/health` or `/models` answers after the window | `MODEL_UNAVAILABLE`, zero load and generation POSTs |
+| `/health` or `/models` answers after the window | `MODEL_UNAVAILABLE`, zero load and generation POSTs; a `/health` that consumed the window skips the catalogue GET |
 | missing/malformed token file | `MODEL_UNAVAILABLE` before any request |
 | reachable service answers `401`/`403` (or any non-200) on `/health` | `MODEL_UNAVAILABLE` immediately, the status is kept, `/models` is **not** sent, no retry, no load POST |
 | `/models` fails or is slow after a `200` `/health` | reachable-but-degraded: `MODEL_UNAVAILABLE`, no retry, no load POST |

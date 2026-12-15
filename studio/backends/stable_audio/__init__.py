@@ -62,6 +62,10 @@ _READINESS_SAFETY_MARGIN_SECONDS = 1.0
 #: Delay between readiness probes.  Short enough for a cold start, and always
 #: awaited so a cancellation during the window stops cleanly.
 _READINESS_POLL_SECONDS = 0.05
+#: Smallest positive per-request budget.  A GET that is still issued with no
+#: window left (or a sub-millisecond remainder) gets this instead of the
+#: configured timeout, so it can never outlive the readiness window.
+_MIN_REQUEST_TIMEOUT_SECONDS = 0.001
 _TERMINAL_STATES = frozenset(
     {
         "succeeded",
@@ -580,17 +584,20 @@ class StableAudioAdapter:
 
         A positive readiness deadline shrinks every individual GET to the time
         left inside the window, so one slow response cannot outlive it.  The
-        configured request timeout applies when there is no deadline (``health``
-        probes without a readiness window) or for the documented zero-window
-        single probe.
+        configured request timeout applies only when there is no deadline
+        (``health`` probes without a readiness window).  A request that is
+        still issued with no window left (or a sub-millisecond remainder) gets
+        the smallest positive budget instead of the configured timeout, so it
+        can never spend more than the readiness window; the probe also skips
+        the catalogue GET entirely once the deadline has passed.
         """
 
         if deadline is None:
             return self._read_timeout
         remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0:
-            return self._read_timeout
-        return min(self._read_timeout, remaining)
+        return max(
+            _MIN_REQUEST_TIMEOUT_SECONDS, min(self._read_timeout, remaining)
+        )
 
     async def _get(
         self,
@@ -685,9 +692,10 @@ class StableAudioAdapter:
                 qualified=qualified,
             )
 
-        if deadline is not None and loop.time() > deadline:
-            # The health answer arrived after the window: do not spend another
-            # request and do not accept the probe.
+        if deadline is not None and loop.time() >= deadline:
+            # The health answer consumed the window: do not spend another
+            # request and do not accept the probe.  The catalogue is only
+            # requested while some window time is left.
             return _HealthSnapshot(
                 "degraded",
                 health_code=health_code,
@@ -720,7 +728,7 @@ class StableAudioAdapter:
 
         models_code = models_response.status_code
         models_document = _json_object(models_response) if models_code == 200 else None
-        expired = deadline is not None and loop.time() > deadline
+        expired = deadline is not None and loop.time() >= deadline
 
         cached: bool | None = None
         revision: str | None = None

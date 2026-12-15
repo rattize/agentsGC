@@ -833,11 +833,88 @@ async def test_per_request_timeout_is_min_of_read_timeout_and_remaining(
     try:
         loop = asyncio.get_running_loop()
         assert adapter._request_timeout(None) == 2.0
-        remaining = adapter._request_timeout(loop.time() + 0.25)
-        assert 0 < remaining <= 0.25
+        for remainder in (0.25, 0.01, 0.0005):
+            budget = adapter._request_timeout(loop.time() + remainder)
+            assert 0 < budget <= max(remainder, 0.001)
+            assert budget <= 2.0
         assert adapter._request_timeout(loop.time() + 30) == 2.0
-        # An already expired window falls back to the ordinary request timeout;
-        # the probe stops before sending another request.
-        assert adapter._request_timeout(loop.time() - 1) == 2.0
+        # An already expired window never falls back to the configured timeout:
+        # the request gets the smallest positive budget, and the probe also
+        # skips the catalogue GET entirely.
+        assert adapter._request_timeout(loop.time() - 1) == 0.001
     finally:
         await adapter.aclose()
+
+
+class TimeoutEnforcingListener:
+    """Delay one path and emulate a transport enforcing the per-request budget.
+
+    ``httpx.MockTransport`` does not enforce timeouts itself, so the handler
+    reads the budget the adapter attached to the request and raises the same
+    ``ReadTimeout`` a real transport would raise once the delay exceeds it.
+    """
+
+    def __init__(
+        self,
+        upstream: Upstream,
+        *,
+        delays: dict[str, float],
+    ) -> None:
+        self.upstream = upstream
+        self.delays = delays
+        self.budgets: dict[str, list[float]] = {}
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        delay = self.delays.get(path)
+        if delay is None:
+            return self.upstream(request)
+        budget = (request.extensions.get("timeout") or {}).get("read")
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool):
+            self.budgets.setdefault(path, []).append(float(budget))
+            if delay > budget:
+                await asyncio.sleep(max(float(budget), 0.0))
+                raise httpx.ReadTimeout("read timed out", request=request)
+        await asyncio.sleep(delay)
+        return self.upstream(request)
+
+
+async def test_health_consuming_the_window_skips_or_times_out_the_catalogue(
+    tmp_path,
+) -> None:
+    """A slow ``/health`` cannot buy the catalogue a full request timeout."""
+
+    upstream = Upstream()
+    adapter = make_adapter(
+        tmp_path, upstream, readiness_seconds=0.05, request_timeout_seconds=5
+    )
+    listener = TimeoutEnforcingListener(
+        upstream, delays={"/health": 0.04, "/models": 2.0}
+    )
+    _arm(adapter, listener)
+    plan = stable_plan(tmp_path, timeout_seconds=5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await adapter.load(plan)
+    finally:
+        elapsed = time.monotonic() - started
+        await adapter.aclose()
+
+    assert caught.value.code == "MODEL_UNAVAILABLE"
+    # The whole probe stays inside the 50 ms window (plus scheduling slack), not
+    # the configured 5 s request timeout.
+    assert elapsed < 0.5
+    models_budgets = listener.budgets.get("/models", [])
+    assert len(models_budgets) <= 1
+    # If the catalogue GET was issued at all, its budget was the time left in
+    # the window, never the configured timeout.
+    assert all(0 < budget <= 0.05 for budget in models_budgets)
+    assert _paths(upstream).count("/models") <= 1
+    assert "/models/load" not in _paths(upstream)
+    assert upstream.generate_requests == []
+    snapshot = adapter.last_health
+    assert snapshot is not None
+    # Either the catalogue GET was skipped (expired) or it timed out (degraded).
+    assert snapshot["expired"] is True or snapshot["status"] == "degraded"
+    assert snapshot["qualified"] is False
