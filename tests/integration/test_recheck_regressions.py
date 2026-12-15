@@ -655,15 +655,20 @@ def _patched_app(tmp_path: Path, config: dict):
     return app, app.state.container
 
 
-def _hold_writer_lock(data_dir: Path, entered: threading.Event, hold: float) -> None:
+def _hold_writer_lock(
+    data_dir: Path, entered: threading.Event, hold: float, locked: threading.Event
+) -> None:
     with sqlite3.connect(db_path(data_dir)) as writer:
         writer.execute("BEGIN IMMEDIATE")
+        locked.set()
         assert entered.wait(5)
         time.sleep(hold)
         writer.rollback()
 
 
-def _install_writer_fixture(container) -> tuple[threading.Event, threading.Event, threading.Event]:
+def _install_writer_fixture(
+    container,
+) -> tuple[threading.Event, threading.Event, threading.Event]:
     """Pause the dispatcher, then enter publication and block on the writer lock."""
 
     barrier = threading.Event()
@@ -696,13 +701,15 @@ def test_expired_claim_cannot_publish_after_writer_contention(tmp_path) -> None:
     with TestClient(app) as api:
         accepted = submit_ok(api, OPERATOR, "r05-writer-contention")
         assert barrier.wait(5)
+        locked = threading.Event()
         writer = threading.Thread(
-            target=_hold_writer_lock, args=(data_dir, entered, 1.25)
+            target=_hold_writer_lock, args=(data_dir, entered, 1.25, locked)
         )
         writer.start()
-        # The dispatcher passes its pre-publication expiry check and blocks in
+        # The writer lock is held before publication can enter it; the
+        # dispatcher passes its pre-publication expiry check and then blocks in
         # BEGIN IMMEDIATE while the claim deadline elapses.
-        time.sleep(0.05)
+        assert locked.wait(5)
         allow.set()
         writer.join(timeout=20)
         assert not writer.is_alive()
@@ -727,11 +734,12 @@ def test_contended_but_unexpired_claim_still_publishes(tmp_path) -> None:
     with TestClient(app) as api:
         accepted = submit_ok(api, OPERATOR, "r05-short-contention")
         assert barrier.wait(5)
+        locked = threading.Event()
         writer = threading.Thread(
-            target=_hold_writer_lock, args=(data_dir, entered, 0.2)
+            target=_hold_writer_lock, args=(data_dir, entered, 0.2, locked)
         )
         writer.start()
-        time.sleep(0.05)
+        assert locked.wait(5)
         allow.set()
         writer.join(timeout=20)
         assert not writer.is_alive()
