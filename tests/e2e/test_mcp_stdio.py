@@ -698,6 +698,123 @@ def test_mcp_error_parity(tmp_path: Path) -> None:
             assert _error_code(unavailable) == "MODEL_UNAVAILABLE"
 
 
+def test_mcp_reports_the_qualified_maximum_after_a_failed_generation(
+    tmp_path: Path,
+) -> None:
+    """T04: a failed generate after a qualified load is still advertised.
+
+    The first 1 s job qualifies the service (health + catalogue + a successful
+    load) and then the upstream generate fails.  The observed 3 s maximum must
+    still reach REST and the real stdio MCP ``get_model``, a 4 s request must be
+    rejected with the same ``INVALID_INPUT`` error on both surfaces, and reading
+    the capability must not add a probe, unit start or generate POST.
+    """
+
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
+    with audio_http_server(tmp_path) as server:
+        server.upstream.fail_generate = True
+        with mcp(server.base_url, token_path) as client:
+            client.initialize()
+            before = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert before["input_schema"]["properties"]["duration"]["maximum"] == 30.0
+
+            submitted = httpx.post(
+                f"{server.base_url}/v1/jobs",
+                headers={**OPERATOR, "Idempotency-Key": "t04-mcp-failed-generate"},
+                json={
+                    "project_id": "demo",
+                    "model": {"id": AUDIO_MODEL, "version": "1"},
+                    "parameters": {"prompt": "t04 mcp", "duration": 1},
+                },
+                timeout=30,
+            )
+            assert submitted.status_code == 202, submitted.text
+            job_id = submitted.json()["id"]
+            deadline = time.monotonic() + 30
+            job = submitted.json()
+            while job["state"] not in (
+                "SUCCEEDED",
+                "FAILED",
+                "CANCELLED",
+                "INTERRUPTED",
+            ):
+                assert time.monotonic() < deadline, job
+                time.sleep(0.05)
+                job = httpx.get(
+                    f"{server.base_url}/v1/jobs/{job_id}",
+                    headers=OPERATOR,
+                    timeout=30,
+                ).json()
+            assert job["state"] == "FAILED", job
+            assert job["error"]["code"] == "UPSTREAM_ERROR"
+            assert job["artifact_ids"] == []
+
+            rest = httpx.get(
+                f"{server.base_url}/v1/models/{AUDIO_MODEL}/1",
+                headers=OPERATOR,
+                timeout=30,
+            )
+            assert rest.status_code == 200, rest.text
+            mcp_model = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert mcp_model == rest.json()
+            duration = mcp_model["input_schema"]["properties"]["duration"]
+            assert duration["maximum"] == 3.0
+            assert duration["default"] == 3.0
+            assert duration["minimum"] <= duration["default"] <= duration["maximum"]
+
+            # The same over-limit request is rejected on both surfaces.
+            rest_four = httpx.post(
+                f"{server.base_url}/v1/jobs",
+                headers={**OPERATOR, "Idempotency-Key": "t04-mcp-over-limit-rest"},
+                json={
+                    "project_id": "demo",
+                    "model": {"id": AUDIO_MODEL, "version": "1"},
+                    "parameters": {"prompt": "too long", "duration": 4},
+                },
+                timeout=30,
+            )
+            assert rest_four.status_code == 422, rest_four.text
+            assert rest_four.json()["code"] == "INVALID_INPUT"
+            mcp_four = client.call_tool(
+                "submit_job",
+                {
+                    "project_id": "demo",
+                    "model": {"id": AUDIO_MODEL, "version": "1"},
+                    "parameters": {"prompt": "too long", "duration": 4},
+                    "idempotency_key": "t04-mcp-over-limit-mcp",
+                },
+            )
+            assert mcp_four.get("isError") is True, mcp_four
+            assert _error_code(mcp_four) == "INVALID_INPUT"
+
+            # No extra probe, load or generate was caused by reading/publishing.
+            paths = [request.url.path for request in server.upstream.requests]
+            assert paths.count("/models/load") == 1
+            assert paths.count("/audio/generate") == 1
+            assert server.unit.start_calls == 1
+            requests_after_job = len(server.upstream.requests)
+            again = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert again == mcp_model
+            assert len(server.upstream.requests) == requests_after_job
+
+
 def test_mcp_get_model_publishes_the_observed_audio_maximum(tmp_path: Path) -> None:
     """S06: a successful managed load reaches REST and MCP immediately.
 

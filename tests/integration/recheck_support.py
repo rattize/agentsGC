@@ -17,7 +17,7 @@ import struct
 import threading
 import time
 import zlib
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -62,6 +62,11 @@ class AudioUpstream:
         self.token = token
         self.max_duration = max_duration
         self.cuda = True
+        #: T03/T04 controls: an explicit upstream failure of one endpoint.  The
+        #: qualification (health + catalogue) still succeeds, so the adapter has
+        #: observed the real capability before the failure is injected.
+        self.fail_generate = False
+        self.fail_load = False
         self.requests: list[httpx.Request] = []
         self.job_states = ["queued", "running", "succeeded"]
         self.job_index = 0
@@ -100,6 +105,8 @@ class AudioUpstream:
         if path == "/models":
             return httpx.Response(200, json={"models": self.models})
         if path == "/models/load":
+            if self.fail_load:
+                return httpx.Response(500, json={"detail": "load failed"})
             return httpx.Response(
                 200,
                 json={"model": "medium", "loaded": True, "revision": AUDIO_REVISION},
@@ -107,6 +114,8 @@ class AudioUpstream:
         if path == "/models/unload":
             return httpx.Response(409, json={"detail": "not loaded"})
         if path == "/audio/generate":
+            if self.fail_generate:
+                return httpx.Response(500, json={"detail": "generation failed"})
             return httpx.Response(
                 202,
                 json={
@@ -409,11 +418,12 @@ def gpu_stack(
     unit: FakeUnitController | None = None,
     idle_seconds: float = 0,
     limits: Mapping[str, int] | None = None,
+    models: Sequence[Mapping[str, Any]] | None = None,
 ) -> Iterator[GpuStack]:
     """Real app + runtime with an observable GPU lane and a fake unit."""
 
     config = base_config(
-        models=GPU_IMAGE_MODELS,
+        models=models if models is not None else GPU_IMAGE_MODELS,
         limits=limits,
         runtime={"idle_seconds": idle_seconds, **FAST_GRACE},
     )

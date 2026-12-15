@@ -75,6 +75,16 @@ case in `tests/e2e/test_mcp_stdio.py`; the map is
 [RECHECK2_REGRESSIONS.md](RECHECK2_REGRESSIONS.md).  This QA package found no new
 application defect while writing those regressions.
 
+## Recheck of `0d9a9ea` (T01–T06)
+
+The W1–W4 corrections are integrated.  The independent diagnostic still aborts
+where it asserts the old defect, so its exit status is not acceptance.  T01–T06
+are asserted by `tests/integration/test_recheck3_regressions.py`, the graceful
+hand-off case in `test_process_lifecycle.py` and the failed-generation MCP case
+in `tests/e2e/test_mcp_stdio.py`; the map is
+[RECHECK3_REGRESSIONS.md](RECHECK3_REGRESSIONS.md).  This QA package found no
+new application defect while writing those regressions.
+
 ## Flaky test observed during the F5 gate
 
 ### KI-5 — mixed collect/upload capacity assertion was over-specified (test defect, resolved)
