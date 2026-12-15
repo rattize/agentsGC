@@ -179,6 +179,7 @@ class JobRepository:
         *,
         cursor_secret: Callable[[], bytes],
         objects: ObjectStore | None = None,
+        submission_check: Callable[[ModelDefinition], str | None] | None = None,
     ) -> None:
         self._db = db
         self._settings = settings
@@ -187,6 +188,7 @@ class JobRepository:
         self._clock = clock
         self._cursor_secret = cursor_secret
         self._objects = objects
+        self._submission_check = submission_check
         self._progress_marks: dict[tuple[str, str], tuple[str, float]] = {}
 
     # -- submission -----------------------------------------------------
@@ -217,6 +219,10 @@ class JobRepository:
         backend = settings.backends.get(model.backend_id)
         if backend is None or backend.get("enabled", True) is False:
             raise ApiError(503, "MODEL_UNAVAILABLE", "The requested model is unavailable")
+        if self._submission_check is not None:
+            blocker = self._submission_check(model)
+            if blocker is not None:
+                raise ApiError(503, blocker, "The requested model is unavailable")
 
         snapshot = self._execution_snapshot(model)
         snapshot_fingerprint = json_sha256(snapshot)

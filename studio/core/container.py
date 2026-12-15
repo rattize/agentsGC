@@ -22,7 +22,7 @@ from studio.core.db import Database
 from studio.core.dispatch import Dispatcher
 from studio.core.jobs import JobRepository
 from studio.core.ratelimit import RateLimiter
-from studio.core.registry import ModelRegistry
+from studio.core.registry import ModelDefinition, ModelRegistry
 from studio.core.sessions import SessionStore
 from studio.core.storelock import StoreLock, ensure_private_directory
 from studio.runtime import build_runtime
@@ -50,6 +50,7 @@ class Container:
             self.clock,
             cursor_secret=lambda: self.cursor_secret,
             objects=self.objects,
+            submission_check=self.submission_blocker,
         )
         self.assets = AssetRepository(
             self.db,
@@ -62,6 +63,11 @@ class Container:
         self.dispatcher = Dispatcher(self)
         self.runtime_degraded = False
         self.runtime_error: str | None = None
+        #: Backends whose configured ownership binding did not match the
+        #: adapter declaration.  They are never probed or started.
+        self.invalid_backends: frozenset[str] = frozenset()
+        #: Latest observed health per backend (``ok``/``degraded``/``offline``).
+        self.backend_health: dict[str, str] = {}
         self._cursor_secret: bytes | None = settings.cursor_secret
         self._store_lock: StoreLock | None = None
         self._started = False
@@ -102,20 +108,73 @@ class Container:
         self._started = True
 
     async def refresh_availability(self) -> None:
-        """Apply backend health to the advertised model availability."""
+        """Probe each backend once and apply the result to the catalogue.
+
+        The adapter's ``describe`` output is refreshed at the same time so the
+        public capability schema (for example an observed ``maximum``) matches
+        the service that was just observed.  Invalid ownership bindings are not
+        probed at all and stay unavailable.
+        """
         health: dict[str, str] = {}
+        cold: dict[str, bool] = {}
         for backend_id, adapter in self.adapters.items():
+            if backend_id in self.invalid_backends:
+                health[backend_id] = "offline"
+                cold[backend_id] = False
+                continue
             try:
                 health[backend_id] = await adapter.health()
             except Exception:
                 health[backend_id] = "offline"
-        self.registry.apply_backend_health(health)
+            cold[backend_id] = self.cold_start_ready(backend_id)
+        self.registry.refresh(self.adapters)
+        self.registry.apply_backend_health(health, cold_start_ready=cold)
+        self.backend_health = health
+
+    def cold_start_ready(self, backend_id: str) -> bool:
+        """Ask the adapter whether it can be started on demand.
+
+        Only adapters that declare the explicit signal participate; the mock
+        and other CPU adapters keep the previous availability semantics.
+        """
+        adapter = self.adapters.get(backend_id)
+        probe = getattr(adapter, "cold_start_ready", None)
+        if not callable(probe):
+            return False
+        try:
+            return bool(probe())
+        except Exception:
+            return False
+
+    def submission_blocker(self, model: ModelDefinition) -> str | None:
+        """Return a public error code when a submit can never cold-start.
+
+        A transiently stopped dedicated unit is not a blocker: the adapter's
+        cold-start proof is local (enabled, unit, endpoint, credentials, pinned
+        revision) and performs no network I/O.  Missing credentials, a disabled
+        backend, an invalid ownership binding or no dedicated unit are.
+        """
+        backend_id = model.backend_id
+        if backend_id in self.invalid_backends:
+            return "MODEL_UNAVAILABLE"
+        config = self.settings.backends.get(backend_id) or {}
+        if config.get("enabled", True) is False:
+            return "MODEL_UNAVAILABLE"
+        adapter = self.adapters.get(backend_id)
+        if adapter is None:
+            return "MODEL_UNAVAILABLE"
+        probe = getattr(adapter, "cold_start_ready", None)
+        if callable(probe) and not self.cold_start_ready(backend_id):
+            return "MODEL_UNAVAILABLE"
+        return None
 
     def validate_backend_bindings(self) -> None:
         """Reject enabled backends without a unique dedicated unit/endpoint.
 
         Runtime validates its own map; this cross-checks the adapter's declared
         ownership so a backend cannot be routed to another profile's worker.
+        The complete set of invalid backend ids is recorded before raising so
+        the application can keep those backends unprobed and unavailable.
         """
         from studio.core.config import ConfigError
 
@@ -125,6 +184,15 @@ class Container:
             runtime.get("backends") if isinstance(runtime.get("backends"), Mapping) else {}
         )
         seen: dict[str, str] = {}
+        invalid: set[str] = set()
+        first_error: str | None = None
+
+        def reject(backend_id: str, message: str) -> None:
+            nonlocal first_error
+            invalid.add(backend_id)
+            if first_error is None:
+                first_error = message
+
         for backend_id, adapter in self.adapters.items():
             binding = getattr(adapter, "runtime_binding", None)
             if not callable(binding):
@@ -136,24 +204,46 @@ class Container:
             if not enabled:
                 continue
             if not unit:
-                raise ConfigError(f"backend {backend_id} has no dedicated unit")
+                reject(backend_id, f"backend {backend_id} has no dedicated unit")
+                continue
             if unit in seen:
-                raise ConfigError(
-                    f"backends {seen[unit]} and {backend_id} share unit {unit}"
+                reject(
+                    backend_id,
+                    f"backends {seen[unit]} and {backend_id} share unit {unit}",
                 )
-            seen[unit] = backend_id
+                reject(seen[unit], f"backends {seen[unit]} and {backend_id} share unit {unit}")
+            else:
+                seen[unit] = backend_id
             for field, adapter_field in (
+                ("unit", "unit"),
                 ("device_uuid", "device_uuid"),
                 ("endpoint", "base_url"),
             ):
                 expected = configured.get(field)
                 actual = info.get(adapter_field)
+                if field == "unit" and not expected:
+                    expected = unit
                 if not expected:
-                    raise ConfigError(f"backend {backend_id} has no {field} binding")
+                    reject(backend_id, f"backend {backend_id} has no {field} binding")
+                    continue
+                if field == "unit":
+                    # The dedicated unit is the ownership target; it must be
+                    # declared by the adapter and match exactly.  A missing
+                    # declaration is not a wildcard.
+                    if actual is None or str(actual) != str(expected):
+                        reject(
+                            backend_id,
+                            f"backend {backend_id} unit does not match its adapter",
+                        )
+                    continue
                 if actual is not None and str(actual) != str(expected):
-                    raise ConfigError(
-                        f"backend {backend_id} {field} does not match its adapter"
+                    reject(
+                        backend_id,
+                        f"backend {backend_id} {field} does not match its adapter",
                     )
+        self.invalid_backends = frozenset(invalid)
+        if first_error is not None:
+            raise ConfigError(first_error)
 
     def mark_runtime_degraded(self, code: str) -> None:
         self.runtime_degraded = True

@@ -7,6 +7,13 @@
 # requires an operator-provisioned dedicated instance (separate port, token,
 # output directory, SQLite and a read-only model cache mount).  The existing
 # Stable Audio service must stay independently usable.
+#
+# Cold start: while the dedicated unit is stopped the service is unreachable by
+# design.  The adapter proves a valid cold state locally when `enabled` is true,
+# `unit`/`base_url` are set, the `token_file` is readable and `model_revision`
+# is pinned; the model then stays `ready` and the first submit starts exactly
+# that unit.  Missing credentials, a disabled backend or an invalid ownership
+# binding is rejected with 503 before any unit action.
 
 profile: managed
 
@@ -57,7 +64,9 @@ runtime:
   thermal_release_c: 75
   # Ownership binding: exactly one dedicated unit and loopback endpoint per
   # enabled GPU backend.  Runtime refuses missing/duplicate/shared bindings and
-  # never stops an unassigned unit.
+  # never stops an unassigned unit.  Core also cross-checks these values against
+  # the adapter's declaration (unit, device_uuid, base_url): a mismatch skips
+  # Runtime.start entirely and keeps the invalid backend unprobed.
   units:
     stable-audio: creation-stable-audio.service
   backends:

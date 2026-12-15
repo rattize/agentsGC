@@ -145,6 +145,55 @@ async def test_unrelated_configuration_change_still_runs(tmp_path) -> None:
     assert runtime.executions == [job]
 
 
+class ObservedSchemaAdapter(FakeAdapter):
+    """A healthy adapter whose observed service limit changes at runtime."""
+
+    def __init__(self, maximum: int = 30) -> None:
+        super().__init__(lane="cpu")
+        self.maximum = maximum
+
+    def describe(self):
+        documents = []
+        for raw in super().describe():
+            document = dict(raw)
+            schema = json.loads(json.dumps(document["input_schema"]))
+            schema["properties"]["seed"]["maximum"] = self.maximum
+            document["input_schema"] = schema
+            documents.append(document)
+        return tuple(documents)
+
+
+async def test_observed_schema_refresh_does_not_invalidate_a_queued_job(tmp_path) -> None:
+    adapter = ObservedSchemaAdapter(maximum=30)
+    runtime = FakeRuntime()
+    container = _build(tmp_path, adapter=adapter, runtime=runtime)
+    await container.refresh_availability()
+    model = container.registry.get("mock-image", "1")
+    digest = model.digest()
+    job = _submit(container, "observed-schema-01")
+    with container.db.connect() as connection:
+        fingerprint = connection.execute(
+            "SELECT snapshot_fingerprint FROM jobs WHERE id = ?", (job,)
+        ).fetchone()[0]
+
+    # The service reports a smaller limit; health stays ok.
+    adapter.maximum = 3
+    await container.refresh_availability()
+
+    refreshed = container.registry.get("mock-image", "1")
+    assert refreshed.input_schema["properties"]["seed"]["maximum"] == 3
+    assert refreshed.digest() == digest
+    with container.db.connect() as connection:
+        stored = connection.execute(
+            "SELECT snapshot_fingerprint FROM jobs WHERE id = ?", (job,)
+        ).fetchone()[0]
+    assert stored == fingerprint
+
+    await _claim_and_run(container, runtime)
+    assert container.jobs.public(job)["state"] == "SUCCEEDED"
+    assert runtime.executions == [job]
+
+
 async def test_replay_after_config_change_returns_the_original_job(tmp_path) -> None:
     first = _build(tmp_path)
     original = _submit(first, "snapshot-replay-01")
