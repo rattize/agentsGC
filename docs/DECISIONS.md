@@ -314,3 +314,58 @@ A missing or incomplete GPU sample before any unit start/load/run is
 A persistent outage reaches the existing GPU wait deadline and
 `RESOURCE_WAIT_EXPIRED`.  Quarantine and `CLEANUP_UNVERIFIED` ordering is
 unchanged.
+
+## D39 — Store ownership lease
+
+One `StoreOwnership` flag is activated only after the data-root `flock` is held
+and deactivated before it is released.  Every write transaction and every
+object/staging placement requires it; a `to_thread` writer that resumes after a
+graceful hand-off raises `StoreOwnershipLost` instead of committing into the
+next owner's store.  The dispatcher stops scheduling, settles its tasks and
+waits (bounded by the cancel grace) for tracked filesystem I/O before the
+lifespan releases the lock; a blocked DB publication is aborted by the lease
+rather than hanging shutdown.
+
+## D40 — Staging output budget before write
+
+`ObjectStore.new_staging(fence)` registers a process-local write gate for the
+fence.  `studio.backends.paths.write_artifact` reserves the bytes against the
+shared ledger before writing and raises `DISK_FULL` when
+`usage() + reserved_bytes + size` exceeds `store_bytes - reserve_bytes`.
+Workers that bypass the helper are still charged by `usage()` and rejected by
+collection, but the pre-write guarantee applies to the adapter write boundary.
+
+## D41 — One readiness deadline
+
+A managed cold start uses one monotonic readiness deadline for every GET and
+for the load decision.  Each request is bounded by
+`min(request_timeout_seconds, remaining)` (never the configured timeout after
+expiry); only a connection refusal before any response is retried.  An explicit
+`/health` non-200 answer is preserved and `/models` is not requested; a late
+response is `expired` and never reaches load or generate.
+
+## D42 — Qualified capability
+
+The Stable Audio adapter advertises the observed duration bound only while
+`qualified` is true: a successful load or a fully `ok` authenticated probe.
+A failed load clears and keeps it false; a failed generation does not revoke a
+successful load.  The dispatcher refreshes the registry in a `finally` around
+`runtime.execute`, so REST/MCP publish the qualified bound even when the first
+generation fails.
+
+## D43 — CPU lanes independent of GPU state
+
+Only a GPU fence owns the managed worker and the GPU slot.  `RuntimeService`
+`finish`/`cancel` bypass the GPU lock for CPU/remote fences, and the dispatcher
+schedules CPU/remote lanes synchronously while cancellation handlers and the
+GPU gate/lane run in background tasks.  A held GPU stop or slow observation
+therefore cannot delay CPU claim, execution, completion or cancellation; GPU
+exclusivity, stop verification and quarantine-before-restart are unchanged.
+
+## D44 — Progress limit per fence
+
+The 1 Hz normal-progress limit is keyed by `(job_id, fence)`, not by stage, so
+changing the stage cannot bypass it.  Genuine state transitions remain
+immediate.  Markers are cleared on every terminal transition, on a cleared
+fence (requeue/restart), on a new claim and after a successful publication, so
+a completed or superseded fence retains no history.
