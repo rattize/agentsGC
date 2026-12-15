@@ -13,6 +13,18 @@ When ``CREATION_TEST_LOADING_BARRIER`` points at a file the mock adapter's
 ``load`` is held until that file is removed.  This is the only test seam used
 by the process helper; it exists so a real REST client can observe the durable
 ``LOADING`` state before the worker is killed.
+
+``CREATION_TEST_PUBLISH_BARRIER`` holds the real ``AssetRepository.publish_success``
+call in the success-publication thread until the file is removed.  It exists so
+the graceful-hand-off regression can prove that a first process releases the
+data-root lock while its publication writer is still blocked, and that the old
+writer cannot commit after a second real process acquired the store.
+
+``CREATION_TEST_SHUTDOWN_FILE`` asks the helper to set uvicorn's
+``should_exit`` flag, which runs the same graceful ASGI lifespan shutdown a
+``SIGTERM`` to a real service triggers.  The helper runs uvicorn on a worker
+thread (the parent needs the ready line), so uvicorn's own signal handlers are
+not installed; the file is the equivalent operator action for this fixture.
 """
 
 from __future__ import annotations
@@ -40,6 +52,20 @@ def _hold_loading(barrier: Path) -> None:
     MockAdapter.load = load  # type: ignore[method-assign]
 
 
+def _hold_publication(barrier: Path) -> None:
+    from studio.core.assets import AssetRepository
+
+    original_publish = AssetRepository.publish_success
+
+    def publish_success(self, **kwargs):  # type: ignore[no-untyped-def]
+        barrier.write_text("entered", encoding="utf-8")
+        while barrier.exists():
+            time.sleep(0.02)
+        return original_publish(self, **kwargs)
+
+    AssetRepository.publish_success = publish_success  # type: ignore[method-assign]
+
+
 def serve(data_dir: Path, config_path: Path, port: int) -> int:
     import uvicorn
 
@@ -48,6 +74,9 @@ def serve(data_dir: Path, config_path: Path, port: int) -> int:
     barrier = os.environ.get("CREATION_TEST_LOADING_BARRIER")
     if barrier:
         _hold_loading(Path(barrier))
+    publish_barrier = os.environ.get("CREATION_TEST_PUBLISH_BARRIER")
+    if publish_barrier:
+        _hold_publication(Path(publish_barrier))
 
     app = create_app(data_dir=data_dir, config_path=config_path, profile="mock")
     server = uvicorn.Server(
@@ -71,10 +100,13 @@ def serve(data_dir: Path, config_path: Path, port: int) -> int:
         return 1
     actual = int(server.servers[0].sockets[0].getsockname()[1])
     print(json.dumps({"ready": True, "port": actual}), flush=True)
-    # The parent terminates this process; keep the main thread alive while the
+    shutdown = os.environ.get("CREATION_TEST_SHUTDOWN_FILE")
+    # The parent drives the graceful stop; keep the main thread alive while the
     # uvicorn thread owns the event loop.
     while thread.is_alive():
-        thread.join(timeout=0.5)
+        if shutdown and Path(shutdown).exists() and not server.should_exit:
+            server.should_exit = True
+        thread.join(timeout=0.05)
     return 0
 
 

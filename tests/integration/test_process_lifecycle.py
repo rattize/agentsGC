@@ -14,6 +14,7 @@ barrier and observes the durable state through REST before killing the server.
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import json
 import os
 import select
@@ -23,7 +24,6 @@ import sys
 import time
 from pathlib import Path
 from typing import Self
-
 import httpx
 import pytest
 
@@ -276,6 +276,97 @@ def test_second_real_process_on_the_same_root_refuses_and_preserves_state(
         assert kept["state"] == "SUCCEEDED"
         assert download(client, OPERATOR, kept["artifact_ids"][0]).status_code == 200
         assert first.process is not None and first.process.poll() is None
+
+
+def test_graceful_shutdown_hands_off_without_a_stale_writer(tmp_path: Path) -> None:
+    """T01: a real second process owns the store while the old writer waits.
+
+    The first process is stopped gracefully (uvicorn's lifespan shutdown, the
+    same path a SIGTERM to a real service runs) while its success-publication
+    thread is held at a barrier.  Shutdown releases the data-root lock so a
+    second real process can start; releasing the old writer afterwards must not
+    change a single SQLite row or store file.
+    """
+    config_path = write_config(tmp_path / "studio.yaml", base_config(models=MODELS))
+    data_dir = tmp_path / "data"
+    barrier = tmp_path / "publish-barrier"
+    shutdown = tmp_path / "graceful-shutdown"
+
+    first = RealServer(
+        data_dir,
+        config_path,
+        env={
+            "CREATION_TEST_PUBLISH_BARRIER": str(barrier),
+            "CREATION_TEST_SHUTDOWN_FILE": str(shutdown),
+        },
+    )
+    first.__enter__()
+    try:
+        with first.client() as client:
+            job = submit_ok(
+                client, OPERATOR, "process-handoff-publish-01", model="mock-image"
+            )
+            deadline = time.monotonic() + 30
+            while not barrier.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert barrier.exists(), "the publication barrier was never reached"
+            assert first.process is not None and first.process.poll() is None
+
+            # Graceful stop: the helper runs the ASGI lifespan shutdown, which
+            # cancels the dispatcher but cannot cancel the blocked OS thread.
+            shutdown.write_text("stop", encoding="utf-8")
+            acquired = False
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                descriptor = os.open(data_dir / "studio.lock", os.O_RDWR)
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    pass
+                else:
+                    acquired = True
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
+                finally:
+                    os.close(descriptor)
+                if acquired:
+                    break
+                time.sleep(0.05)
+            assert acquired, "the first process never released the store lock"
+            assert first.process.poll() is None, (
+                "the old writer had already finished; the hand-off was not in flight"
+            )
+            before = _snapshot(data_dir)
+            jobs = {row[0]: row[1] for row in before["jobs"]}
+            assert jobs[job["id"]] == "POST_PROCESSING"
+            assert before["assets"] == []
+
+        # A second real process acquires the released root while the writer waits.
+        with RealServer(data_dir, config_path) as second, second.client() as client:
+            acquired_snapshot = _snapshot(data_dir)
+            jobs = {row[0]: row[1] for row in acquired_snapshot["jobs"]}
+            assert jobs[job["id"]] == "INTERRUPTED"
+            assert acquired_snapshot["assets"] == []
+
+            # Release the old writer only after the new owner took the store.
+            barrier.unlink()
+            assert first.process is not None
+            assert first.process.wait(timeout=30) == 0
+            after = _snapshot(data_dir)
+            assert after == acquired_snapshot, (
+                "the old writer changed the new owner's store"
+            )
+            assert after["assets"] == []
+
+            # The new owner still serves a normal job after the stale write.
+            fresh = submit_ok(
+                client, OPERATOR, "process-handoff-after-01", prompt="after"
+            )
+            fresh = _wait_state(client, fresh["id"], ("SUCCEEDED",))
+            assert fresh["artifact_ids"]
+            assert download(client, OPERATOR, fresh["artifact_ids"][0]).status_code == 200
+    finally:
+        barrier.unlink(missing_ok=True)
+        first.stop()
 
 
 def test_sigkill_restart_interrupts_running_resumes_queued_and_preserves_succeeded(
