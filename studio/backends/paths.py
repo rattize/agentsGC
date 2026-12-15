@@ -9,14 +9,21 @@ registers a budget gate for the fence (see :mod:`studio.storage.staging`), so
 the bytes are reserved against ``limits.store_bytes`` before the first one is
 written.
 
-``spawn_worker`` is the supported boundary for a worker that must write below
-``plan.staging`` directly from a native child process.  It looks up the same
-gate and asks it to reserve the worker's whole output quota before the child
-starts; the child runs with ``RLIMIT_FSIZE`` equal to that quota in its own
-session/process group, and the gate monitors the staging tree while it runs.
-The returned process wrapper settles the reservation on ``wait``/
-``communicate`` and raises ``RuntimeFault("DISK_FULL", ...)`` when the worker
-hit the quota.  One native worker owns a fence at a time; while it runs, a
+``spawn_worker`` is the supported boundary for a native child process.  It
+looks up the same gate, reserves the worker's whole output quota before the
+child starts, and makes ``plan.staging`` read-only for the child (inputs stay
+readable).  The child receives one write descriptor in
+``CREATION_WORKER_OUTPUT_FD`` and sends framed artifact messages (see
+:mod:`studio.storage.staging`): a big-endian ``uint32`` header length, a UTF-8
+JSON header ``{"path": "<relative path>", "size": N}`` and exactly ``N``
+payload bytes.  Core checks the aggregate size against the fence quota before
+reading each payload, writes accepted bytes into a private output area, and
+moves them into ``plan.staging`` only after the leader and every member of its
+process group/session are gone.  The returned process wrapper settles the
+reservation on ``wait``/``communicate`` and raises
+``RuntimeFault("DISK_FULL", ...)`` when a frame would cross the quota.  A child
+that tries to create a file in ``plan.staging`` directly is denied before a
+byte is written.  One native worker owns a fence at a time; while it runs, a
 ``write_artifact`` to the same fence is refused rather than settled into a
 tree the ledger cannot see.  With no gate registered (a fake plan or a bare
 temporary directory) both helpers degrade to a direct write and to
@@ -38,9 +45,22 @@ from typing import Any
 
 from studio.contracts.runtime import RuntimeFault
 from studio.storage.objects import StorageError
-from studio.storage.staging import staging_limit, staging_write
+from studio.storage.staging import (
+    NATIVE_OUTPUT_FD_ENV,
+    NATIVE_OUTPUT_PROTOCOL_ENV,
+    NATIVE_OUTPUT_PROTOCOL_VERSION,
+    staging_limit,
+    staging_write,
+)
 
-__all__ = ["artifact_sha256", "spawn_worker", "write_artifact"]
+__all__ = [
+    "NATIVE_OUTPUT_FD_ENV",
+    "NATIVE_OUTPUT_PROTOCOL_ENV",
+    "NATIVE_OUTPUT_PROTOCOL_VERSION",
+    "artifact_sha256",
+    "spawn_worker",
+    "write_artifact",
+]
 
 
 def artifact_sha256(data: bytes) -> str:
@@ -107,16 +127,19 @@ def write_artifact(staging: Path, relative_path: str, data: bytes) -> Path:
 async def spawn_worker(
     staging: Path, argv: Sequence[str], **kwargs: Any
 ) -> Any:
-    """Start a native worker that may write directly below ``staging``.
+    """Start a native worker behind the Core-owned framed output boundary.
 
     This is the supported native boundary.  When a staging gate is registered
     for ``staging`` (``ObjectStore.new_staging`` registers one per fence), the
-    gate reserves the worker's whole output quota, starts ``argv`` in a new
-    session/process group with ``RLIMIT_FSIZE`` equal to that quota, and
-    returns a process wrapper whose ``wait``/``communicate`` settle the
-    reservation.  The wrapper raises ``RuntimeFault("DISK_FULL", ...)`` if the
-    child was killed or the staging tree passed the quota, and it kills the
-    group and releases the reservation on cancellation or exception.
+    gate reserves the worker's whole output quota, makes ``staging`` read-only
+    for the child, and starts ``argv`` in a new session/process group.  The
+    child writes artifacts as frames to the descriptor named by
+    ``CREATION_WORKER_OUTPUT_FD`` (protocol version in
+    ``CREATION_WORKER_OUTPUT_PROTOCOL``); it must not create files below
+    ``staging``.  The returned process wrapper's ``wait``/``communicate``
+    reap the whole group, move accepted files into ``staging`` and settle the
+    reservation.  A frame that would cross the quota raises
+    ``RuntimeFault("DISK_FULL", ...)`` and publishes nothing.
 
     Without a gate (fake plans, unit tests) this is exactly
     ``asyncio.create_subprocess_exec(*argv, **kwargs)``.
