@@ -554,3 +554,12 @@ execution, product MCP clients (OpenCode/Codex/Claude Code) and real SSH/TLS.
 None.  The V01–V07 regressions pass on the integrated base, and no new
 application defect was found while writing them.  KI-6 (Stable Audio GET
 reusing the POST `Content-Length`) remains resolved by `f7d3521`.
+
+### Integration
+
+The package was merged into `main` as `891c56d` (parents `7818819` and
+`7d2bae5`).  The merged tree re-ran `contracts/validate.py` (**OK**), the
+standard suite (`895 passed, 4 skipped`, 256.92 s, browser opt-in only) and
+`ruff --select F821` (**clean**); the MCP, web, browser, stdio and wheel gates
+above were run on the identical `fix/v5-qa` tree and are unchanged by the
+merge.
