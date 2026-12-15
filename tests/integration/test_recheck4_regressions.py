@@ -542,11 +542,41 @@ def test_native_worker_exact_fit_settles_and_publishes(tmp_path: Path) -> None:
     assert _temp_files(container.objects) == []
 
 
+async def test_stable_audio_exact_fit_settles_inside_the_budget(tmp_path: Path) -> None:
+    """A normal Stable Audio WAV plus its placement copy fits exactly."""
+    wav = fixtures.wav_tone()
+    budget = 2 * len(wav)
+    async with _audio_app(
+        tmp_path,
+        readiness_seconds=1.0,
+        limits={"store_bytes": budget + 1, "reserve_bytes": 1},
+    ) as (_app, container, _unit, upstream, adapter, api):
+        adapter._client = httpx.AsyncClient(
+            base_url="http://127.0.0.1:9",
+            transport=httpx.MockTransport(upstream),
+            trust_env=False,
+        )
+        with _capacity_sampler(container.objects) as peak:
+            job_id = await _submit_audio(api, "u02-stable-audio-exact-fit")
+            final = await _wait_terminal_async(api, job_id)
+
+    assert final["state"] == "SUCCEEDED", final
+    assert final["artifact_ids"]
+    assert peak["value"] <= budget, peak
+    assert container.objects.usage() == len(wav)
+    assert container.objects.reserved_bytes == 0
+    assert container.objects.capacity_used() == len(wav)
+    assert _staging_entries(container.objects) == []
+    assert _temp_files(container.objects) == []
+
+
 # ---------------------------------------------------------------------------
 # U03 — a real loopback HTTP exchange is bounded by the whole window
 # ---------------------------------------------------------------------------
 @asynccontextmanager
-async def _audio_app(tmp_path: Path, *, readiness_seconds: float):
+async def _audio_app(
+    tmp_path: Path, *, readiness_seconds: float, limits: dict | None = None
+):
     """Real app + Runtime + Stable Audio adapter, without a TestClient."""
     config = _audio_config(
         tmp_path,
@@ -555,6 +585,8 @@ async def _audio_app(tmp_path: Path, *, readiness_seconds: float):
         idle_seconds=0,
         readiness_seconds=readiness_seconds,
     )
+    if limits:
+        config["limits"].update(dict(limits))
     app = create_app(
         data_dir=tmp_path / "data",
         config_path=write_config(tmp_path / "studio.yaml", config),
