@@ -15,12 +15,41 @@ not fit, so the adapter never creates an over-budget file.
 
 A native child process cannot call :func:`staging_write`, so the same gate
 exposes :meth:`StagingSpawn.spawn`.  ``studio.backends.paths.spawn_worker`` is
-the supported boundary for a worker that must write below ``plan.staging``
-directly: it asks the gate to reserve the worker's whole output quota, starts
-the child with a file-size limit and its own process group, and watches the
-staging tree while it runs.  The gate hides the native tree from ``usage()``
-while the quota is reserved, so ``usage() + reserved_bytes`` accounts for the
-worker exactly once.  A worker that starts a process without going through
+the supported boundary for a native worker.  The child never writes into
+``plan.staging``: the gate makes that tree read-only (inputs stay readable) and
+gives the child one write descriptor for framed artifact messages.  The whole
+fence quota is reserved in the shared ledger before the child starts, so
+``usage() + reserved_bytes`` accounts for the worker's possible output at every
+instant.
+
+Native output protocol (version ``1``)
+--------------------------------------
+
+The child receives the descriptor number in ``CREATION_WORKER_OUTPUT_FD`` and
+``CREATION_WORKER_OUTPUT_PROTOCOL=1`` in its environment.  It sends one frame
+per artifact on that descriptor::
+
+    uint32  header length H      big-endian, 1..65536
+    bytes   header               UTF-8 JSON object:
+                                 {"path": "<relative POSIX path>", "size": N}
+    bytes   payload              exactly N bytes
+
+``path`` is relative to ``plan.staging``; absolute paths, ``..``, empty parts,
+backslashes, NULs, duplicate paths, paths below ``inputs/`` and Core temporary
+names are rejected.  ``N`` is the payload length.  Core checks the aggregate
+``sum(N)`` against the fence quota *before* reading a payload.  A frame that
+would cross the quota is rejected with
+:class:`studio.contracts.runtime.RuntimeFault` ``DISK_FULL``; Core kills the
+whole process group and publishes nothing.  A malformed frame is
+``ARTIFACT_INVALID``.
+
+Core writes accepted payloads into a private output area (not part of
+``usage()``; the fence reservation covers it).  Only after the leader and every
+remaining member of its process group/session are gone does Core move the
+accepted files into ``plan.staging`` under their relative paths, restore the
+staging permissions, and settle the reservation.  A child that tries to create
+a file in ``plan.staging`` directly is denied by the read-only tree before a
+byte is written.  A worker that starts a process without going through
 :func:`spawn_worker` is still charged by ``usage()`` after the fact (and
 rejected at collection), but it is not stopped while it runs.
 
@@ -47,7 +76,20 @@ from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Iterator, Protocol
 
+#: Environment variable holding the child's write descriptor number.
+NATIVE_OUTPUT_FD_ENV = "CREATION_WORKER_OUTPUT_FD"
+#: Environment variable holding the framed output protocol version.
+NATIVE_OUTPUT_PROTOCOL_ENV = "CREATION_WORKER_OUTPUT_PROTOCOL"
+#: The only framed output protocol version Core accepts.
+NATIVE_OUTPUT_PROTOCOL_VERSION = "1"
+#: Largest accepted frame header (JSON).  A frame header is tiny in practice.
+NATIVE_OUTPUT_HEADER_MAX = 64 * 1024
+
 __all__ = [
+    "NATIVE_OUTPUT_FD_ENV",
+    "NATIVE_OUTPUT_HEADER_MAX",
+    "NATIVE_OUTPUT_PROTOCOL_ENV",
+    "NATIVE_OUTPUT_PROTOCOL_VERSION",
     "StagingGate",
     "StagingSpawn",
     "StagingWrite",
@@ -78,12 +120,15 @@ class StagingWrite(Protocol):
 class StagingSpawn(Protocol):
     """The native-worker half of a staging gate.
 
-    ``spawn`` reserves the worker's output quota, starts ``argv`` as a new
-    session/process group with ``RLIMIT_FSIZE`` set to that quota, and returns a
-    process-like wrapper.  The wrapper's ``wait``/``communicate`` settle the
-    reservation and raise
-    :class:`studio.contracts.runtime.RuntimeFault` ``DISK_FULL`` when the child
-    hit the quota.  Only one native worker may run per staging fence at a time.
+    ``spawn`` reserves the worker's output quota, makes the staging tree
+    read-only for the child, starts ``argv`` as a new session/process group,
+    and passes one write descriptor for framed artifact messages (see the
+    module docstring).  The returned wrapper's ``wait``/``communicate`` reap
+    the whole group, move accepted files into staging and settle the
+    reservation; they raise
+    :class:`studio.contracts.runtime.RuntimeFault` ``DISK_FULL`` when a frame
+    would cross the quota.  Only one native worker may run per staging fence at
+    a time.
     """
 
     async def spawn(self, argv: Sequence[str], **kwargs: object) -> object: ...

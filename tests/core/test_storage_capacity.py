@@ -695,6 +695,22 @@ def test_second_upload_over_the_remaining_budget_returns_503(
 # -- recovery ---------------------------------------------------------------
 
 
+def test_cleanup_removes_a_read_only_native_fence(tmp_path: Path) -> None:
+    """A native fence left read-only is still reclaimed by Core cleanup."""
+    store = _store(tmp_path, 64)
+    staging = store.new_staging("readonly-cleanup")
+    (staging / "fragment.bin").write_bytes(b"x" * 48)
+    os.chmod(staging, 0o500)
+    try:
+        assert store.cleanup_all_staging() == 1
+        assert not staging.exists()
+        assert store.usage() == 0
+        assert store.reserved_bytes == 0
+    finally:
+        if staging.exists():
+            os.chmod(staging, 0o700)
+
+
 def test_restart_reclaims_incoming_and_staging_and_clears_reservations(
     tmp_path: Path,
 ) -> None:

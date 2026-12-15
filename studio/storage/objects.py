@@ -6,6 +6,7 @@ Layout under the data directory::
     objects/.pending/<key>    deletion markers retried after a restart
     objects/incoming/         bounded upload staging (never public)
     staging/<fence>/          per-job scratch directory owned by the runtime
+    .native/<fence>/          Core-owned framed native output (never public)
     quarantine/<name>         unregistered objects found during recovery
 
 Every published file is copied through a Core-owned temporary file, validated
@@ -14,6 +15,13 @@ Runtime output is never trusted: symlinks, hardlinks, absolute paths and ``..``
 escapes are rejected before a single byte reaches the store.  Collection walks
 the staging tree with directory file descriptors so a path swap cannot redirect
 the copy to another file.
+
+A native child spawned through the staging gate never writes into
+``staging/<fence>``: that tree is made read-only and the child sends framed
+artifacts on a Core-owned descriptor (see :mod:`studio.storage.staging`).  Core
+checks the aggregate frame size against the reserved fence quota before reading
+a payload and moves accepted files into staging only after the leader and every
+member of its process group/session are gone.
 """
 
 from __future__ import annotations
@@ -21,8 +29,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import os
 import re
+import select
 import shutil
 import signal
 import stat
@@ -38,6 +48,10 @@ from studio.contracts.runtime import ArtifactCandidate, RuntimeFault
 from studio.core import media
 from studio.core.config import LimitsSettings
 from studio.storage.staging import (
+    NATIVE_OUTPUT_FD_ENV,
+    NATIVE_OUTPUT_HEADER_MAX,
+    NATIVE_OUTPUT_PROTOCOL_ENV,
+    NATIVE_OUTPUT_PROTOCOL_VERSION,
     register_staging_limit,
     unregister_staging_limit,
     unregister_staging_tree,
@@ -69,13 +83,13 @@ QUARANTINE_MAX_AGE_SECONDS = 30 * 24 * 60 * 60
 #: memory/IO budget, not a per-principal quota.
 UPLOAD_CONCURRENCY = 4
 
-#: How often the native worker monitor re-walks the staging tree.  The kernel
-#: ``RLIMIT_FSIZE`` bound catches a single oversized file; this walk is what
-#: bounds a worker that splits its output over several files.
+#: How often the native worker monitor re-walks the staging tree.  Framed
+#: output goes to Core's private area, so any growth here is a direct write
+#: that bypassed the read-only boundary; the monitor is a defence in depth.
 NATIVE_MONITOR_INTERVAL = 0.02
 
-#: How long an aborted native worker gets to die after ``SIGKILL`` before the
-#: boundary stops waiting for it.  The process group is already signalled.
+#: How long an aborted native worker group gets to die after ``SIGKILL`` before
+#: the boundary stops waiting for it.  The whole group is already signalled.
 NATIVE_REAP_TIMEOUT = 10.0
 
 STORAGE_CODES = frozenset(
@@ -227,9 +241,18 @@ def _fsize_limiter(quota: int) -> Callable[[], None]:
 
 
 async def _spawn_limited(
-    argv: Sequence[str], quota: int, options: Mapping[str, object]
+    argv: Sequence[str],
+    quota: int,
+    options: Mapping[str, object],
+    *,
+    env: Mapping[str, str] | None = None,
+    pass_fds: Sequence[int] = (),
 ) -> asyncio.subprocess.Process:
-    """Start ``argv`` in its own session with a file-size limit of ``quota``."""
+    """Start ``argv`` in its own session with a file-size limit of ``quota``.
+
+    ``pass_fds`` keeps the Core-owned output descriptor open in the child and
+    ``env`` carries its number (and the protocol version) to the child.
+    """
     args = [
         item if isinstance(item, (str, bytes)) else os.fspath(item)  # type: ignore[arg-type]
         for item in argv
@@ -238,9 +261,152 @@ async def _spawn_limited(
     if "preexec_fn" in kwargs:
         raise ValueError("spawn_worker owns the child's resource limits")
     kwargs["start_new_session"] = True
+    if env is not None:
+        kwargs["env"] = dict(env)
     if os.name == "posix":
+        inherited = tuple(kwargs.pop("pass_fds", ())) + tuple(pass_fds)
+        if inherited:
+            kwargs["pass_fds"] = tuple(dict.fromkeys(inherited))
+            kwargs["close_fds"] = True
         kwargs["preexec_fn"] = _fsize_limiter(quota)
     return await asyncio.create_subprocess_exec(*args, **kwargs)
+
+
+class _ProtocolError(Exception):
+    """A native worker sent bytes that do not match the framed protocol."""
+
+
+class _Aborted(Exception):
+    """The output reader was told to stop (cancellation or cleanup)."""
+
+
+def _group_alive(pgid: int) -> bool:
+    """Whether the process group ``pgid`` still has at least one member."""
+    if not hasattr(os, "killpg"):  # pragma: no cover - non-POSIX
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _group_has_live_members(
+    pgid: int, *, session_must_match: bool = False
+) -> bool | None:
+    """Whether ``pgid`` still has a non-zombie member.
+
+    ``killpg(pgid, 0)`` keeps succeeding while the reaped leader is still a
+    zombie (for example while the asyncio child watcher is about to collect
+    it).  The synchronous cleanup path cannot reap the leader without racing
+    that watcher, so it uses ``/proc`` to distinguish a live descendant from
+    the leader's zombie.  ``None`` means ``/proc`` is unavailable.
+
+    With ``session_must_match`` the scan only counts a member whose session
+    equals the group id.  ``spawn_worker`` always starts the child with
+    ``start_new_session``, so this rejects a recycled group id owned by an
+    unrelated process before Core sends it a signal.
+    """
+    try:
+        entries = os.listdir("/proc")
+    except OSError:  # pragma: no cover - non-Linux
+        return None
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as handle:
+                stat_line = handle.read()
+        except OSError:
+            continue
+        # The command name may contain spaces and parentheses; fields after the
+        # final ')' are state, ppid, pgrp, session, ...
+        try:
+            tail = stat_line.rsplit(b")", 1)[1].split()
+            state = tail[0]
+            pgrp = int(tail[2])
+            session = int(tail[3])
+        except (IndexError, ValueError):
+            continue
+        if pgrp != pgid or state == b"Z":
+            continue
+        if session_must_match and session != pgid:
+            continue
+        return True
+    return False
+
+
+def _force_rmtree(path: Path) -> None:
+    """Remove ``path`` even when a native fence left its directories read-only."""
+    root = Path(path)
+    if not root.exists() and not root.is_symlink():
+        return
+    for directory, _dirnames, files in os.walk(root, topdown=False, followlinks=False):
+        for name in files:
+            _chmod(Path(directory) / name, 0o600)
+        _chmod(Path(directory), 0o700)
+    _chmod(root, 0o700)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def _chmod(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode, follow_symlinks=False)
+    except (OSError, NotImplementedError):
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
+def _tree_paths(root: Path) -> list[Path]:
+    """Every regular file/directory below ``root`` without following links."""
+    paths: list[Path] = []
+    stack = [Path(root)]
+    while stack:
+        current = stack.pop()
+        paths.append(current)
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif entry.is_file(follow_symlinks=False):
+                    paths.append(Path(entry.path))
+            except OSError:
+                continue
+    return paths
+
+
+def _make_tree_readonly(root: Path) -> list[tuple[Path, int]]:
+    """Remove write permission from ``root`` and return the original modes."""
+    saved: list[tuple[Path, int]] = []
+    try:
+        for path in _tree_paths(root):
+            try:
+                mode = stat.S_IMODE(os.lstat(path).st_mode)
+            except OSError:
+                continue
+            saved.append((path, mode))
+            _chmod(path, mode & ~0o222)
+    except BaseException:
+        _restore_tree_modes(saved)
+        raise
+    return saved
+
+
+def _restore_tree_modes(saved: Sequence[tuple[Path, int]]) -> None:
+    for path, mode in reversed(saved):
+        _chmod(path, mode)
 
 
 class _NativeProcess:
@@ -249,9 +415,12 @@ class _NativeProcess:
     Behaves like the ``asyncio.subprocess.Process`` it wraps (``pid``,
     ``returncode``, ``wait``, ``communicate``; every other attribute is
     forwarded) but settles the staging reservation before it reports the exit.
-    A worker that hit its quota -- killed by the monitor, stopped by
-    ``RLIMIT_FSIZE`` or found over quota at exit -- is removed from the staging
-    tree and reported as ``RuntimeFault("DISK_FULL", ...)``.
+    The child cannot write into ``plan.staging``: its framed output arrives on
+    a Core-owned descriptor, is checked against the fence quota, and is moved
+    into the staging tree only after the leader and every process-group member
+    are gone.  A worker that hit its quota, bypassed the protocol or tried to
+    write into the read-only tree is removed and reported as
+    ``RuntimeFault("DISK_FULL", ...)``.
     """
 
     __slots__ = (
@@ -263,6 +432,14 @@ class _NativeProcess:
         "_baseline",
         "_process",
         "_monitor",
+        "_reader",
+        "_read_fd",
+        "_output_dir",
+        "_accepted",
+        "_accepted_paths",
+        "_accepted_total",
+        "_stop_reader",
+        "_reader_failure",
         "_settled",
         "_failure",
         "_killed",
@@ -277,6 +454,8 @@ class _NativeProcess:
         quota: int,
         baseline: int,
         process: asyncio.subprocess.Process,
+        read_fd: int,
+        output_dir: Path,
     ) -> None:
         self._process = process
         self._store = store
@@ -286,6 +465,14 @@ class _NativeProcess:
         self._quota = int(quota)
         self._baseline = int(baseline)
         self._monitor: asyncio.Task[None] | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._read_fd: int | None = int(read_fd)
+        self._output_dir = Path(output_dir)
+        self._accepted: list[tuple[str, Path, int]] = []
+        self._accepted_paths: set[str] = set()
+        self._accepted_total = 0
+        self._stop_reader = threading.Event()
+        self._reader_failure: RuntimeFault | None = None
         self._settled = False
         self._failure: RuntimeFault | None = None
         self._killed = False
@@ -304,27 +491,178 @@ class _NativeProcess:
     def __getattr__(self, name: str) -> object:
         return getattr(self._process, name)
 
+    # -- framed output --------------------------------------------------
+    def _read_exact(self, count: int, *, allow_eof: bool = False) -> bytes:
+        """Read exactly ``count`` bytes from the child's output descriptor."""
+        data = bytearray()
+        while len(data) < count:
+            if self._stop_reader.is_set():
+                raise _Aborted()
+            descriptor = self._read_fd
+            if descriptor is None:
+                raise _ProtocolError("the output descriptor was closed")
+            try:
+                ready, _, _ = select.select([descriptor], [], [], 0.05)
+            except (OSError, ValueError):
+                raise _Aborted() from None
+            if not ready:
+                continue
+            try:
+                chunk = os.read(descriptor, count - len(data))
+            except InterruptedError:  # pragma: no cover - rare
+                continue
+            except OSError:
+                raise _Aborted() from None
+            if not chunk:
+                if not data and allow_eof:
+                    return b""
+                raise _ProtocolError("the output frame was truncated")
+            data += chunk
+        return bytes(data)
+
+    def _consume_frames(self) -> None:
+        """Read framed artifacts until EOF; enforce the aggregate quota."""
+        while True:
+            raw_length = self._read_exact(4, allow_eof=True)
+            if not raw_length:
+                return
+            header_length = int.from_bytes(raw_length, "big")
+            if header_length <= 0 or header_length > NATIVE_OUTPUT_HEADER_MAX:
+                raise _ProtocolError("the output frame header is not valid")
+            try:
+                header = json.loads(self._read_exact(header_length).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise _ProtocolError("the output frame header is not valid") from None
+            if not isinstance(header, dict):
+                raise _ProtocolError("the output frame header is not valid")
+            relative = header.get("path")
+            size = header.get("size")
+            if (
+                not isinstance(relative, str)
+                or len(relative) > 4096
+                or not isinstance(size, int)
+                or isinstance(size, bool)
+                or size <= 0
+            ):
+                raise _ProtocolError("the output frame header is not valid")
+            try:
+                parts = self._store._parts(relative)
+            except StorageError:
+                raise _ProtocolError("the output path is not valid") from None
+            if any(part.startswith(".") for part in parts):
+                raise _ProtocolError("the output path is not valid")
+            if parts[0] == "inputs" or parts[-1].startswith(TEMP_PREFIX):
+                raise _ProtocolError("the output path is not valid")
+            if relative in self._accepted_paths:
+                raise _ProtocolError("the output path was reused")
+            if self._accepted_total + size > self._quota:
+                # Checked before a payload byte is read or written.
+                raise StorageError("DISK_FULL", "The configured storage is full")
+            target = self._output_dir.joinpath(*parts)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                descriptor = os.open(
+                    target,
+                    os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_WRONLY
+                    | getattr(os, "O_NOFOLLOW", 0)
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                )
+            except OSError:
+                raise _ProtocolError("the output path is not available") from None
+            try:
+                remaining = size
+                while remaining:
+                    chunk = self._read_exact(min(remaining, CHUNK_BYTES))
+                    _write_all(descriptor, chunk)
+                    remaining -= len(chunk)
+                os.fsync(descriptor)
+            except BaseException:
+                os.close(descriptor)
+                _unlink(target)
+                raise
+            else:
+                os.close(descriptor)
+            self._accepted.append((relative, target, size))
+            self._accepted_paths.add(relative)
+            self._accepted_total += size
+
+    async def _read_output(self) -> None:
+        try:
+            await asyncio.to_thread(self._consume_frames)
+        except _Aborted:
+            return
+        except StorageError as exc:
+            self._reader_failure = RuntimeFault(exc.code, exc.public_message)
+            self._killed = True
+            self._kill_group()
+        except _ProtocolError:
+            self._reader_failure = RuntimeFault(
+                "ARTIFACT_INVALID", "The worker output protocol is not valid"
+            )
+            self._killed = True
+            self._kill_group()
+        except OSError as exc:
+            self._reader_failure = RuntimeFault(
+                "DISK_FULL" if exc.errno in (28, 122) else "INTERNAL",
+                "The configured storage is full"
+                if exc.errno in (28, 122)
+                else "The worker output could not be read",
+            )
+            self._killed = True
+            self._kill_group()
+        except BaseException:
+            self._reader_failure = RuntimeFault(
+                "INTERNAL", "The worker output could not be read"
+            )
+            self._killed = True
+            self._kill_group()
+
+    def _close_read_fd(self) -> None:
+        descriptor = self._read_fd
+        self._read_fd = None
+        if descriptor is None:
+            return
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+    async def _finish_reader(self) -> None:
+        reader = self._reader
+        self._reader = None
+        if reader is not None:
+            try:
+                await asyncio.wait_for(reader, NATIVE_REAP_TIMEOUT)
+            except BaseException:
+                self._stop_reader.set()
+                self._kill_group()
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(reader, NATIVE_REAP_TIMEOUT)
+        self._close_read_fd()
+
+    # -- process group ownership ---------------------------------------
     async def _monitor_loop(self) -> None:
-        """Kill the process group once the staging tree passes the quota."""
+        """Kill the group if the child writes into the read-only tree."""
         while True:
             await asyncio.sleep(NATIVE_MONITOR_INTERVAL)
-            if self._process.returncode is not None:
-                return
             if (
                 self._store._native_reservations.get(self._fence)
                 is not self._reservation
             ):
                 # Cleanup or a restart released the fence: stop watching.
                 return
-            # The fence may already hold private inputs or earlier artifacts;
-            # only the worker's own growth is charged to its quota.
-            if self._store._tree_bytes(self._root) - self._baseline > self._quota:
+            # The protocol writes only to Core's output area, never staging.
+            # Any growth here is a direct write that bypassed the boundary.
+            if self._store._tree_bytes(self._root) > self._baseline:
                 self._killed = True
                 self._kill_group()
                 return
 
     def _kill_group(self) -> None:
-        self._store._kill_native_process(self._process)
+        self._store._signal_native_group(self._process)
 
     async def _stop_monitor(self) -> None:
         monitor = self._monitor
@@ -335,41 +673,108 @@ class _NativeProcess:
         with contextlib.suppress(BaseException):
             await monitor
 
+    async def _reap_group(self) -> None:
+        """Kill and wait for every remaining process-group member.
+
+        The leader is reaped first so its zombie cannot keep ``killpg(pgid,
+        0)`` alive while Core waits for the descendants to disappear.
+        """
+        pgid = self._process.pid
+        if self._process.returncode is None:
+            if _group_alive(pgid):
+                self._kill_group()
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(self._process.wait(), NATIVE_REAP_TIMEOUT)
+        if not _group_alive(pgid):
+            return
+        self._kill_group()
+        deadline = time.monotonic() + NATIVE_REAP_TIMEOUT
+        while time.monotonic() < deadline:
+            if not _group_alive(pgid):
+                return
+            await asyncio.sleep(0.01)
+
+    def _move_output(self) -> None:
+        """Move accepted files into staging after the group is gone."""
+        for relative, source, _size in self._accepted:
+            parts = self._store._parts(relative)
+            target = self._root.joinpath(*parts)
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                if target.exists() or target.is_symlink():
+                    raise StorageError(
+                        "ARTIFACT_INVALID", "The worker output path was reused"
+                    )
+                os.replace(source, target)
+            except StorageError:
+                raise
+            except OSError as exc:
+                if exc.errno in (28, 122):
+                    raise StorageError(
+                        "DISK_FULL", "The data filesystem is full"
+                    ) from None
+                raise StorageError(
+                    "ARTIFACT_INVALID", "The worker output could not be stored"
+                ) from None
+        directories = {
+            self._root.joinpath(*self._store._parts(relative)[:-1])
+            for relative, _source, _size in self._accepted
+        }
+        for directory in directories:
+            try:
+                _fsync_dir(directory)
+            except OSError:
+                pass
+        self._store._remove_native_output(self._fence)
+
     async def _settle(self, *, abort: bool) -> RuntimeFault | None:
-        """Stop the monitor, settle the ledger and classify the exit."""
+        """Reap the group, move accepted output and settle the ledger."""
         if self._settled:
             return self._failure
         await self._stop_monitor()
-        if abort and self._process.returncode is None:
+        if abort:
+            self._stop_reader.set()
             self._killed = True
-            self._kill_group()
-            with contextlib.suppress(BaseException):
-                await asyncio.wait_for(self._process.wait(), NATIVE_REAP_TIMEOUT)
+        await self._reap_group()
+        await self._finish_reader()
         code = self._process.returncode
         growth = self._store._tree_bytes(self._root) - self._baseline
-        over = self._killed or growth > self._quota
+        failure = self._reader_failure
+        over = self._killed or failure is not None or growth > 0
         if code is not None and code != 0 and growth >= self._quota:
-            # The child stopped exactly at the quota: the kernel file-size
-            # limit turned its write into EFBIG/SIGXFSZ.
+            # The kernel file-size limit turned a bypass write into EFBIG.
             over = True
         if code is not None and code == -getattr(signal, "SIGXFSZ", 25):
             over = True
         if over or abort:
+            self._store._restore_native_modes(self._fence)
+            self._store._remove_native_output(self._fence)
             # Drop the worker's tree while it is still excluded from usage(),
-            # so no capacity sample ever counts the over-budget bytes.  Core's
-            # own cleanup_staging stays idempotent.
-            shutil.rmtree(self._root, ignore_errors=True)
+            # so no capacity sample ever counts the over-budget bytes.
+            _force_rmtree(self._root)
+        else:
+            try:
+                self._store._restore_native_modes(self._fence)
+                self._move_output()
+            except StorageError as exc:
+                failure = RuntimeFault(exc.code, exc.public_message)
+                over = True
+                self._store._remove_native_output(self._fence)
+                _force_rmtree(self._root)
         self._store._close_native(self._fence, self._root, self._reservation)
         self._settled = True
-        self._failure = (
-            RuntimeFault("DISK_FULL", "The configured storage is full")
-            if over and not abort
-            else None
-        )
+        if abort:
+            self._failure = None
+        elif over:
+            self._failure = failure or RuntimeFault(
+                "DISK_FULL", "The configured storage is full"
+            )
+        else:
+            self._failure = None
         return self._failure
 
     async def wait(self) -> int:
-        """Wait for the worker and settle the reservation it held."""
+        """Wait for the worker, its whole group and its output to settle."""
         if self._settled:
             if self._failure is not None:
                 raise self._failure
@@ -461,29 +866,67 @@ class _StoreStagingGate:
     async def spawn(
         self, argv: Sequence[str], **kwargs: object
     ) -> _NativeProcess:
-        """Start a native worker that may write directly below ``self.root``.
+        """Start a native worker behind the framed output boundary.
 
         The whole output quota is reserved before the child exists and the
         staging tree is hidden from :meth:`ObjectStore.usage` while it runs, so
-        ``usage() + reserved_bytes`` counts the quota exactly once.  The child
-        gets ``RLIMIT_FSIZE`` equal to the quota and a new session/process
-        group; a monitor kills the group if the tree grows past it.
+        ``usage() + reserved_bytes`` accounts for the child's possible output
+        at every instant.  The child's staging tree is made read-only, and it
+        receives one write descriptor (``CREATION_WORKER_OUTPUT_FD``) for
+        framed artifact messages.  Core checks every frame against the quota
+        before reading its payload and moves accepted files into staging only
+        after the leader and the whole process group are gone.
         """
         store = self.store
         store._require_ownership()
         if self._closed:
             raise StorageError("INTERNAL", "The staging area was released")
         reservation, quota, baseline = store._open_native(self.fence, self.root)
+        read_fd: int | None = None
+        write_fd: int | None = None
+        output_dir: Path | None = None
         try:
-            process = await _spawn_limited(argv, quota, kwargs)
+            output_dir = store._begin_native_output(self.fence, self.root)
+            read_fd, write_fd = os.pipe()
+            provided_env = kwargs.get("env")
+            base_env = dict(os.environ if provided_env is None else provided_env)  # type: ignore[arg-type]
+            base_env[NATIVE_OUTPUT_FD_ENV] = str(write_fd)
+            base_env[NATIVE_OUTPUT_PROTOCOL_ENV] = NATIVE_OUTPUT_PROTOCOL_VERSION
+            process = await _spawn_limited(
+                argv,
+                quota,
+                kwargs,
+                env=base_env,
+                pass_fds=(write_fd,),
+            )
         except BaseException:
-            # The child never ran, so nothing was written: only the ledger and
-            # the exclusion need to be returned.
+            # The child never ran (or could not be given the boundary): return
+            # the ledger, the exclusion and any permission change.
+            if read_fd is not None:
+                _close_fd(read_fd)
+            if write_fd is not None:
+                _close_fd(write_fd)
             store._close_native(self.fence, self.root, reservation)
             raise
-        store._native_processes[self.fence] = process
+        finally:
+            if write_fd is not None:
+                # The parent keeps no write end: EOF is the child's exit.
+                _close_fd(write_fd)
+        assert read_fd is not None and output_dir is not None
         wrapper = _NativeProcess(
-            store, self.fence, self.root, reservation, quota, baseline, process
+            store,
+            self.fence,
+            self.root,
+            reservation,
+            quota,
+            baseline,
+            process,
+            read_fd,
+            output_dir,
+        )
+        store._native_processes[self.fence] = wrapper
+        wrapper._reader = asyncio.create_task(
+            wrapper._read_output(), name=f"native-output-{self.fence}"
         )
         wrapper._monitor = asyncio.create_task(
             wrapper._monitor_loop(), name=f"native-budget-{self.fence}"
@@ -565,6 +1008,10 @@ class ObjectStore:
         self.objects_dir = self.root / "objects"
         self.staging_dir = self.root / "staging"
         self.quarantine_dir = self.root / "quarantine"
+        #: Core-owned output area for framed native artifacts.  It is outside
+        #: the directories ``usage()`` walks; the fence reservation covers its
+        #: bytes until they are moved into staging after the group is reaped.
+        self.native_dir = self.root / ".native"
         self.pending_dir = self.objects_dir / PENDING_DIR
         self.incoming_dir = self.objects_dir / INCOMING_DIR
         self.upload_concurrency = max(1, int(upload_concurrency))
@@ -591,7 +1038,11 @@ class ObjectStore:
         # whose bytes usage() must not count while that quota is reserved.
         self._native_reservations: dict[str, _Reservation] = {}
         self._native_excluded: dict[Path, int] = {}
-        self._native_processes: dict[str, asyncio.subprocess.Process] = {}
+        self._native_processes: dict[str, _NativeProcess] = {}
+        # Original staging permissions to restore once a native child is gone,
+        # and the Core-owned output directory for each live fence.
+        self._native_modes: dict[str, list[tuple[Path, int]]] = {}
+        self._native_output: dict[str, Path] = {}
         # ``usage()`` reads the exclusion set without the ledger lock (it is
         # itself called under it), so the set has its own lock.  It is always
         # taken after ``_lock`` and never takes ``_lock``, so there is no cycle.
@@ -604,6 +1055,7 @@ class ObjectStore:
             self.objects_dir,
             self.staging_dir,
             self.quarantine_dir,
+            self.native_dir,
             self.pending_dir,
             self.incoming_dir,
         ):
@@ -952,10 +1404,50 @@ class ObjectStore:
                 self._native_excluded[key] = self._native_excluded.get(key, 0) + 1
             return reservation, quota, baseline
 
+    def _begin_native_output(self, fence: str, root: Path) -> Path:
+        """Create the private output area and make the child's staging read-only.
+
+        The output area is Core-owned (mode 0700) and outside the directories
+        ``usage()`` walks.  The whole fence quota is already reserved, so its
+        bytes are accounted for by the ledger.  The original staging modes are
+        kept until the group is reaped so Core can restore them before moving
+        the accepted files into place.
+        """
+        self.native_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        output = self.native_dir / fence
+        _force_rmtree(output)
+        output.mkdir(mode=0o700)
+        try:
+            saved = _make_tree_readonly(root)
+        except BaseException:
+            _force_rmtree(output)
+            raise
+        with self._lock:
+            self._native_modes[fence] = saved
+            self._native_output[fence] = output
+        return output
+
+    def _restore_native_modes(self, fence: str) -> None:
+        with self._lock:
+            saved = self._native_modes.pop(fence, None)
+        if saved:
+            _restore_tree_modes(saved)
+
+    def _remove_native_output(self, fence: str) -> None:
+        with self._lock:
+            output = self._native_output.pop(fence, None)
+        if output is not None:
+            _force_rmtree(output)
+
     @staticmethod
-    def _kill_native_process(process: asyncio.subprocess.Process) -> None:
-        """Kill a native worker's process group if it is still running."""
-        if process.returncode is not None:
+    def _signal_native_group(process: asyncio.subprocess.Process) -> None:
+        """Send SIGKILL to a native worker's process group if it still exists."""
+        pgid = process.pid
+        if not _group_alive(pgid):
+            return
+        # Our child started a new session, so a live member of the group also
+        # has session == pgid.  Refuse to signal a recycled, unrelated group.
+        if _group_has_live_members(pgid, session_must_match=True) is False:
             return
         if not hasattr(os, "killpg"):  # pragma: no cover - non-POSIX
             try:
@@ -964,8 +1456,10 @@ class ObjectStore:
                 pass
             return
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
             try:
                 process.kill()
             except (ProcessLookupError, OSError):
@@ -973,21 +1467,66 @@ class ObjectStore:
         except OSError:  # pragma: no cover - defensive
             pass
 
+    @classmethod
+    def _reap_native_group_sync(cls, process: asyncio.subprocess.Process) -> None:
+        """Kill and wait for a group without reaping the leader ourselves.
+
+        The synchronous cleanup path cannot call ``waitpid`` on the leader
+        without racing asyncio's child watcher.  It therefore waits until no
+        non-zombie group member remains.  The async ``wait`` path reaps the
+        leader first and additionally waits for ``killpg(pgid, 0)`` to report
+        ``ESRCH``.
+        """
+        pgid = process.pid
+        if not _group_alive(pgid):
+            return
+        cls._signal_native_group(process)
+        deadline = time.monotonic() + NATIVE_REAP_TIMEOUT
+        while time.monotonic() < deadline:
+            if not _group_alive(pgid):
+                return
+            live = _group_has_live_members(pgid, session_must_match=True)
+            if live is False:
+                return
+            time.sleep(0.01)
+
+    def _stop_native(self, fence: str) -> None:
+        """Stop a fence's process group, restore modes and drop its output."""
+        with self._lock:
+            process = self._native_processes.pop(fence, None)
+        if process is not None:
+            process._stop_reader.set()
+            self._reap_native_group_sync(process._process)
+            process._close_read_fd()
+        self._restore_native_modes(fence)
+        self._remove_native_output(fence)
+
+    def _stop_all_native(self) -> None:
+        with self._lock:
+            fences = set(self._native_processes)
+            fences.update(self._native_modes)
+            fences.update(self._native_output)
+        for fence in fences:
+            self._stop_native(fence)
+
     def _close_native(
         self, fence: str, root: Path, reservation: _Reservation
     ) -> None:
         """Settle one native reservation: count the real bytes again."""
+        self._restore_native_modes(fence)
+        self._remove_native_output(fence)
         with self._lock:
-            if self._native_reservations.get(fence) is reservation:
+            owned = self._native_reservations.get(fence) is reservation
+            if owned:
                 self._native_reservations.pop(fence, None)
                 self._native_processes.pop(fence, None)
-            key = Path(root).resolve()
-            with self._native_lock:
-                remaining = self._native_excluded.get(key, 0) - 1
-                if remaining > 0:
-                    self._native_excluded[key] = remaining
-                else:
-                    self._native_excluded.pop(key, None)
+                key = Path(root).resolve()
+                with self._native_lock:
+                    remaining = self._native_excluded.get(key, 0) - 1
+                    if remaining > 0:
+                        self._native_excluded[key] = remaining
+                    else:
+                        self._native_excluded.pop(key, None)
             if not reservation._released:
                 reservation._released = True
                 self._reserved -= reservation._amount
@@ -995,9 +1534,10 @@ class ObjectStore:
 
     def _release_native(self, fence: str) -> None:
         """Drop a fence's native reservation and exclusion (cleanup/restart)."""
+        self._stop_native(fence)
         with self._lock:
             reservation = self._native_reservations.pop(fence, None)
-            process = self._native_processes.pop(fence, None)
+            self._native_processes.pop(fence, None)
             key = Path(self.staging_dir / fence).resolve()
             with self._native_lock:
                 self._native_excluded.pop(key, None)
@@ -1005,15 +1545,11 @@ class ObjectStore:
                 reservation._released = True
                 self._reserved -= reservation._amount
                 reservation._amount = 0
-        if process is not None:
-            # Cleanup retires the staging area, so a worker still writing into
-            # it must not keep running (and recreating) the tree.
-            self._kill_native_process(process)
 
     def _release_all_native(self) -> None:
+        self._stop_all_native()
         with self._lock:
             reservations = list(self._native_reservations.values())
-            processes = list(self._native_processes.values())
             self._native_reservations.clear()
             self._native_processes.clear()
             with self._native_lock:
@@ -1023,8 +1559,12 @@ class ObjectStore:
                     reservation._released = True
                     self._reserved -= reservation._amount
                     reservation._amount = 0
-        for process in processes:
-            self._kill_native_process(process)
+
+    def _cleanup_native_dir(self) -> None:
+        if not self.native_dir.exists():
+            return
+        for entry in self.native_dir.iterdir():
+            _force_rmtree(entry)
 
     def _close_staging_gate(self, fence: str) -> None:
         gate = self._staging_gates.pop(fence, None)
@@ -1058,20 +1598,26 @@ class ObjectStore:
         for reservation in reservations:
             reservation.release()
         self._release_all_native()
+        self._cleanup_native_dir()
 
     # -- staging cleanup ------------------------------------------------
     def cleanup_staging(self, fence: str) -> None:
         if not FENCE_PATTERN.match(fence):
             return
         self._close_staging_gate(fence)
+        # Stop the whole group before removing the tree or restoring the
+        # permissions, so a descendant cannot recreate the fence afterwards.
+        self._stop_native(fence)
         # Retire a gate another in-process owner registered for this fence.
         unregister_staging_limit(self.staging_dir / fence)
-        shutil.rmtree(self.staging_dir / fence, ignore_errors=True)
+        _force_rmtree(self.staging_dir / fence)
         self._release_staging(fence)
         self._release_native(fence)
 
     def cleanup_all_staging(self) -> int:
         self._close_all_staging_gates()
+        self._stop_all_native()
+        self._cleanup_native_dir()
         if not self.staging_dir.exists():
             self._release_all_staging()
             self._release_all_native()
@@ -1079,7 +1625,7 @@ class ObjectStore:
         removed = 0
         for entry in self.staging_dir.iterdir():
             if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry, ignore_errors=True)
+                _force_rmtree(entry)
                 removed += 1
         # The trees are gone before the native exclusion is lifted, so no
         # capacity sample counts bytes that are about to be removed.
@@ -1514,7 +2060,7 @@ class ObjectStore:
     def cleanup_inputs(self, fence: str) -> None:
         if not FENCE_PATTERN.match(fence):
             return
-        shutil.rmtree(self.staging_path(fence) / "inputs", ignore_errors=True)
+        _force_rmtree(self.staging_path(fence) / "inputs")
         self._release_staging(fence)
 
     # -- delivery and reclamation --------------------------------------
@@ -1742,6 +2288,13 @@ class ObjectStore:
         if start < 0 or start >= total or end < start:
             return RangeResult(status=416, start=0, end=-1, total=total)
         return RangeResult(status=206, start=start, end=min(end, total - 1), total=total)
+
+
+def _close_fd(descriptor: int) -> None:
+    try:
+        os.close(descriptor)
+    except OSError:
+        return
 
 
 def _unlink(path: Path) -> None:
