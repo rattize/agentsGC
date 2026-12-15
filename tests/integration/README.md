@@ -34,6 +34,8 @@ job runs only the standard four directories.
 | `tests/integration/test_failures.py` | Crash between artifact placement and DB commit, double-submit races, cancel/success races, disk-full/oversize, missing object, HTTP error matrix. |
 | `tests/integration/test_process_lifecycle.py` | Real OS-process regressions: second Core on the same root, SIGKILL restart (INTERRUPTED/RESTARTED, QUEUED resume, SUCCEEDED preserved), durable LOADING over REST. |
 | `tests/integration/test_audit_regressions.py` | Cross-cutting audit failures at the HTTP boundary: header-only PNG, corrupt object, tombstone reclamation, shipped Host/Origin, LOADING, changed snapshot. |
+| `tests/integration/test_recheck_regressions.py` | R01–R10 of the independent recheck, driving the real app/runtime/adapter/ObjectStore/SQLite: managed cold start, binding preflight, execution admission and requeue, stop attribution quarantine, writer-contention deadline, capacity ledger, preview-only rejection, PNG scanlines, legacy snapshots and the session-scope matrix. |
+| `tests/integration/RECHECK_REGRESSIONS.md` | Every `audit/recheck-58e1d50` finding mapped to a failing-on-`58e1d50` regression (plus the guards that already passed). |
 | `tests/integration/AUDIT_REGRESSIONS.md` | Every `audit/TEST_RESULTS.md` failure mapped to a failing-on-`a6073a2` regression. |
 | `tests/integration/ACCEPTANCE_MATRIX.md` | A01–A17 traceability with executed/skipped/delegated status. |
 | `tests/integration/KNOWN_ISSUES.md` | Defects found but not fixed by this role, with owner/severity/reproduction. |

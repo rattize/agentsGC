@@ -42,10 +42,9 @@ from tests.integration.support import (
 HTTP_METHODS = {"get", "post", "put", "patch", "delete"}
 ALLOWED_ORIGIN = "http://127.0.0.1:5173"
 
-#: The contract declares 403 on getSession, but authentication only has 401
-#: (missing/invalid) and 200 (valid) outcomes; no request reaches a scope check.
-#: Reported as an informational contract over-declaration in KNOWN_ISSUES.md.
-KNOWN_UNREACHABLE_STATUSES = {("getSession", 403)}
+#: Every documented negative status is reachable, so there is no exception list.
+#: ``getSession`` enforces the declared ``session`` scope: a bearer principal
+#: without it is authenticated (401 does not apply) but forbidden (403).
 READERLESS_TOKEN = "readerless-token-0000000000000000001"
 READERLESS = {"Authorization": f"Bearer {READERLESS_TOKEN}"}
 
@@ -276,6 +275,10 @@ def _base_matrix(tmp_path: Path) -> tuple[dict[str, Any], Recorder]:
         client.cookies.clear()
         recorder.probe("getSession", client.get("/v1/session", headers=OPERATOR), expected=200)
         recorder.probe("getSession", client.get("/v1/session"), expected=401)
+        # Authenticated, but the principal has no ``session`` scope.
+        recorder.probe(
+            "getSession", client.get("/v1/session", headers=READERLESS), expected=403
+        )
         recorder.probe(
             "deleteSession", client.delete("/v1/session", headers=OPERATOR), expected=403
         )
@@ -287,6 +290,8 @@ def _base_matrix(tmp_path: Path) -> tuple[dict[str, Any], Recorder]:
             headers={"Origin": ALLOWED_ORIGIN},
         )
         assert login.status_code == 200
+        # The cookie session carries the scope, so the browser flow stays 200.
+        recorder.probe("getSession", cookie_client.get("/v1/session"), expected=200)
         recorder.probe(
             "deleteSession",
             cookie_client.delete("/v1/session", headers={"Origin": ALLOWED_ORIGIN}),
@@ -925,10 +930,7 @@ def test_every_openapi_operation_status_and_required_header(tmp_path: Path) -> N
         if 401 in documented:
             assert 401 in observed, operation_id
         if 403 in documented:
-            if (operation_id, 403) in KNOWN_UNREACHABLE_STATUSES:
-                assert 403 not in observed
-            else:
-                assert 403 in observed, operation_id
+            assert 403 in observed, operation_id
         if 404 in documented:
             assert 404 in observed, operation_id
         if 422 in documented:

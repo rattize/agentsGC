@@ -39,14 +39,50 @@ Defects found by the Integration QA role.  Entries are fixed by the owning role
 
 ## Open issues found by the W6 matrix
 
-### KI-4 — getSession documents a 403 that no request can reach (informational)
+### KI-4 — getSession documented a 403 that no request could reach (resolved in the recheck)
 
 - **Owner:** Core / contract maintainer (`contracts/openapi.yaml`,
-  `studio/api/session.py`).
-- **Observed:** `GET /v1/session` returns 200 for any authenticated principal
-  and 401 otherwise. The operation has no scope check, so the documented 403
-  has no reachable path. The matrix records this as an over-declaration rather
-  than fabricating a 403.
+  `studio/api/session.py`); regression owned by Integration QA.
+- **Observed (W6):** `GET /v1/session` returned 200 for any authenticated
+  principal and 401 otherwise. The operation had no scope check, so the
+  documented 403 had no reachable path; the matrix recorded it as an
+  over-declaration rather than fabricating a 403.
+- **Decision (maintainer):** enforce the declared `x-creation-scope: session`
+  with the existing `require_scope("session")` dependency instead of changing
+  the contract. An operator bearer or cookie session has the scope (200); an
+  authenticated bearer without it is 403; missing/invalid authentication stays
+  401. `DELETE /v1/session` keeps its cookie-only 403 semantics.
+- **Regression:** `tests/integration/test_recheck_regressions.py::test_get_session_scope_matrix`
+  and `tests/integration/test_openapi_matrix.py::test_every_openapi_operation_status_and_required_header`
+  (the `KNOWN_UNREACHABLE_STATUSES` exception is gone, so 403 is asserted).
+
+## Recheck of `58e1d50` (R01–R10)
+
+The independent recheck findings are closed by F1–F4 and the Core requeue; the
+integration-level evidence and the preserved W6 gates are mapped in
+[RECHECK_REGRESSIONS.md](RECHECK_REGRESSIONS.md).  This package found no new
+application defect while writing the regressions: every failure it observed on
+`58e1d50` is one of the recorded R01–R10 findings.  R10 was resolved by the
+maintainer's decision to enforce the declared `session` scope (see KI-4).
+
+## Flaky test observed during the F5 gate
+
+### KI-5 — `test_collect_and_upload_share_the_reservation` can see both writers succeed (test defect, not an application defect)
+
+- **Owner:** F4 storage / Core (`tests/core/test_storage_capacity.py`).
+- **Observed:** two of five full-suite runs failed with
+  `assert ['collect', 'upload'] in (['collect', 'upload-rejected'], ['collect-rejected', 'upload'])`.
+- **Analysis:** the store budget is `4 * SIZE - 1`; the real invariant
+  (`usage() <= limit`, `reserved_bytes == 0`, no temp files) held in every run
+  and the final usage was `3 * SIZE` (staging + both published objects), which
+  fits.  A serialised interleaving lets both writers succeed, so the
+  "exactly one winner" assertion is over-specified for that budget.  A
+  two-thread reproduction with a barrier on the first `_check_capacity` saw
+  both succeed in 12 of 600 attempts and **zero** over-commits.
+- **Action:** fix the assertion in the owning suite (for example accept both
+  succeeding while keeping `usage() <= limit`), or lower the budget so a
+  single writer's peak is the only one that fits.  No application change is
+  proposed: the capacity ledger is correct.
 
 ## Environment limitations (not defects)
 
