@@ -984,6 +984,12 @@ class StableAudioAdapter:
         the configured/service bound.  The readiness deadline is checked again
         immediately before the load decision: a probe that became usable only
         as the window elapsed never sends the POST.
+
+        The qualification belongs to the probe *this* load ran: the bound that
+        probe observed is what gets published.  A diagnostic ``health()`` that
+        completes while the ``POST /models/load`` is in flight owns
+        ``last_health`` afterwards, so its own (possibly degraded) observation
+        stays unqualified instead of being stamped with this load's flag.
         """
 
         self._require_model(plan)
@@ -1025,14 +1031,16 @@ class StableAudioAdapter:
                 "UPSTREAM_ERROR", "The audio service did not accept the load request"
             ) from None
         if response.status_code in (200, 201, 202, 204):
-            # The successful load qualifies the bound this probe observed.  The
-            # value and the flag are published together, and the snapshot is
-            # marked as the qualified one.
+            # The successful load publishes the bound its own readiness probe
+            # observed, with the flag.  The snapshot that probe produced is the
+            # only one this load may qualify: a concurrent diagnostic probe can
+            # have replaced ``_last_health`` while the POST was in flight, and
+            # its raw value (for example a degraded 20 s) must stay
+            # unqualified rather than inherit this load's flag.
             self._publish_observed(snapshot.max_duration)
-            if self._last_health is not None:
+            if self._last_health is snapshot:
                 self._last_health = replace(
-                    self._last_health,
-                    qualified=snapshot.max_duration is not None,
+                    snapshot, qualified=snapshot.max_duration is not None
                 )
             revision = self._revision_from_response(response)
             if revision is not None:
