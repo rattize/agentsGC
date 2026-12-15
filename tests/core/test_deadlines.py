@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import threading
 import time
 
 import pytest
 
 from studio.contracts.runtime import RuntimeFault
+from studio.core.clock import SystemClock
 from studio.core.dispatch import Dispatcher
 from tests.core.fakes import FakeAdapter, FakeClock, FakeRuntime, build_container
 
@@ -284,6 +287,87 @@ async def test_non_cleanup_fault_does_not_override_cancelling(tmp_path) -> None:
     assert document["error"] is None
     assert _slot_owner(container) is None
     await container.dispatcher.close()
+
+
+def _run_with_writer_contention(
+    tmp_path,
+    *,
+    timeout_seconds: int,
+    hold_seconds: float,
+) -> tuple[object, object, str]:
+    """Run one job while a second connection holds SQLite's writer lock."""
+    runtime = FakeRuntime()
+    container = build_container(
+        tmp_path, runtime=runtime, adapter=FakeAdapter(), clock=SystemClock()
+    )
+    job = _submit(container, f"writer-lock-{timeout_seconds}-{hold_seconds}")
+    _set_timeout(container, job, timeout_seconds)
+
+    entered = threading.Event()
+    allow_publish = threading.Event()
+
+    class Contended(Dispatcher):
+        async def _before_commit(self, job_id: str, fence: str) -> None:
+            entered.set()
+            await asyncio.to_thread(allow_publish.wait, 5)
+
+    dispatcher = Contended(container)
+
+    def hold_writer() -> None:
+        with sqlite3.connect(container.db.path, timeout=5.0) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            # Publication starts only once the competing writer owns the lock.
+            allow_publish.set()
+            time.sleep(hold_seconds)
+            writer.rollback()
+
+    async def drive() -> None:
+        async def tick_and_drain() -> None:
+            await dispatcher.tick()
+            await dispatcher.drain()
+
+        task = asyncio.create_task(tick_and_drain())
+        assert await asyncio.to_thread(entered.wait, 5)
+        holder = threading.Thread(target=hold_writer)
+        holder.start()
+        await task
+        await asyncio.to_thread(holder.join, 5)
+
+    asyncio.run(drive())
+    return container, runtime, job
+
+
+def test_writer_lock_wait_past_the_deadline_cannot_publish(tmp_path) -> None:
+    # R05: a 1s job whose success CAS waits 1.25s for BEGIN IMMEDIATE must not
+    # still publish after the deadline.
+    container, runtime, job = _run_with_writer_contention(
+        tmp_path, timeout_seconds=1, hold_seconds=1.25
+    )
+    try:
+        document = container.jobs.public(job)
+        assert runtime.executions == [job]  # inference ran; publication did not
+        assert document["state"] == "FAILED"
+        assert document["error"]["code"] == "TIMEOUT"
+        _assert_no_publication(container, job)
+        assert _slot_owner(container) is None
+    finally:
+        asyncio.run(container.dispatcher.close())
+
+
+def test_writer_lock_wait_within_the_deadline_still_publishes(tmp_path) -> None:
+    container, runtime, job = _run_with_writer_contention(
+        tmp_path, timeout_seconds=30, hold_seconds=0.2
+    )
+    try:
+        document = container.jobs.public(job)
+        assert runtime.executions == [job]
+        assert document["state"] == "SUCCEEDED"
+        assert document["error"] is None
+        assert len(document["artifact_ids"]) == 1
+        assert [p for p in container.objects.objects_dir.rglob("*") if p.is_file()]
+        assert _slot_owner(container) is None
+    finally:
+        asyncio.run(container.dispatcher.close())
 
 
 async def test_collection_does_not_stall_the_event_loop(tmp_path, monkeypatch) -> None:
