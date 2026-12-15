@@ -9,7 +9,7 @@ staging tree or upload temp is only removed after the copy *and* the
 publication/import ended.
 
 The tracker is owned by the composition root (:attr:`Container.store_io`) and
-shared by the dispatcher and the REST asset import endpoint.  That lets
+shared by the dispatcher and REST operations that can outlive a request. That lets
 ``Dispatcher.close`` (and therefore the ASGI lifespan) keep the data-root lock
 until the tracked worker threads finished, so the next owner never observes a
 half-written staging tree, object, upload temp or uncommitted publication.
@@ -74,12 +74,18 @@ class StoreIO:
         the tracker observes the real completion instead of the (earlier)
         cancellation of the coroutine.
         """
+        return await asyncio.shield(self.start(fence, func, *args, **kwargs))
+
+    def start(
+        self, fence: str, func: Callable[..., Any], /, *args: Any, **kwargs: Any
+    ) -> asyncio.Future[Any]:
+        """Register I/O immediately, including at a cancelled response's boundary."""
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
         self._inflight[fence] = self._inflight.get(fence, 0) + 1
         self._idle.clear()
         future.add_done_callback(functools.partial(self._finished, fence))
-        return await asyncio.shield(future)
+        return future
 
     def _finished(self, fence: str, future: asyncio.Future[Any]) -> None:
         # Retrieve the outcome: a cancelled caller no longer observes it and

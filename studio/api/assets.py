@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import os
 import re
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -20,7 +22,10 @@ from studio.api.deps import (
 from studio.api.errors import ApiError
 from studio.core.container import Container
 from studio.core.storeio import IMPORT_IO
-from studio.storage.objects import ObjectStore, StorageError
+from studio.storage.objects import ObjectStore, RangeResult, StorageError
+
+if TYPE_CHECKING:
+    from studio.core.assets import ContentInfo
 
 router = APIRouter(prefix="/v1", tags=["assets"])
 
@@ -30,6 +35,8 @@ MODALITIES = frozenset(
     {"audio", "image", "mesh", "voxel", "video", "motion", "voice", "conversion"}
 )
 CHUNK = 64 * 1024
+CONTENT_IO = "assets:content"
+DELETE_IO = "assets:delete"
 
 
 def _idempotency_key(request: Request) -> str:
@@ -47,27 +54,69 @@ def _require_octet_stream(request: Request) -> None:
         raise ApiError(415, "UNSUPPORTED_MEDIA", "Expected an application/octet-stream body")
 
 
-def _iter_fd(fd: int, start: int, end: int, release):
-    remaining = end - start + 1
-    released = False
+class _AssetStream(StreamingResponse):
+    def __init__(
+        self, container: Container, info: ContentInfo, resolved: RangeResult,
+        headers: dict[str, str],
+    ) -> None:
+        self._io = container.store_io
+        self._release = container.assets.release_content
+        self._info = info
+        self._read: asyncio.Future[bytes] | None = None
+        super().__init__(
+            self._chunks(resolved.start, resolved.length), status_code=resolved.status,
+            media_type=info.media_type, headers=headers,
+        )
 
-    def close() -> None:
-        nonlocal released
-        if released:
-            return
-        released = True
-        release()
-
-    try:
-        os.lseek(fd, start, os.SEEK_SET)
-        while remaining > 0:
-            chunk = os.read(fd, min(CHUNK, remaining))
+    async def _chunks(self, offset: int, remaining: int):
+        while remaining:
+            self._read = self._io.start(
+                CONTENT_IO, os.pread, self._info.fd, min(CHUNK, remaining), offset
+            )
+            chunk = await asyncio.shield(self._read)
             if not chunk:
                 break
+            offset += len(chunk)
             remaining -= len(chunk)
             yield chunk
-    finally:
-        close()
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        except BaseException:
+            self._start_release()
+            raise
+        else:
+            if (release := self._start_release()) is not None:
+                await asyncio.shield(release)
+
+    def _start_release(self) -> asyncio.Future[None] | None:
+        if self._read is not None and not self._read.done():
+            # The read thread can outlive a disconnect. Register release
+            # as soon as it ends, before the StoreIO waiter can resume.
+            self._read.add_done_callback(
+                lambda _: self._io.start(CONTENT_IO, self._release, self._info)
+            )
+            return None
+        return self._io.start(CONTENT_IO, self._release, self._info)
+
+
+async def _open_content(container: Container, auth: AuthContext, asset_id: str) -> ContentInfo:
+    opening = container.store_io.start(
+        CONTENT_IO, container.assets.open_content, auth.principal, asset_id
+    )
+    try:
+        return await asyncio.shield(opening)
+    except asyncio.CancelledError:
+        def release_abandoned(future: asyncio.Future[ContentInfo]) -> None:
+            if not future.cancelled() and future.exception() is None:
+                container.store_io.start(CONTENT_IO, container.assets.release_content, future.result())
+
+        if opening.done():
+            release_abandoned(opening)
+        else:
+            opening.add_done_callback(release_abandoned)
+        raise
 
 
 async def _receive_upload(request: Request, container: Container):
@@ -211,18 +260,18 @@ async def update_asset(
 
 
 @router.delete("/assets/{asset_id}")
-def delete_asset(
+async def delete_asset(
     asset_id: str,
     auth: AuthContext = Depends(require_scope("asset:delete")),
     container: Container = Depends(get_container),
 ) -> Response:
     validate_uuid(asset_id, "asset_id")
-    container.assets.delete(auth.principal, asset_id)
+    await container.store_io.run(DELETE_IO, container.assets.delete, auth.principal, asset_id)
     return Response(status_code=204)
 
 
 @router.get("/assets/{asset_id}/content")
-def export_asset(
+async def export_asset(
     asset_id: str,
     request: Request,
     download: bool = Query(False),
@@ -230,11 +279,11 @@ def export_asset(
     container: Container = Depends(get_container),
 ) -> Response:
     validate_uuid(asset_id, "asset_id")
-    info = container.assets.open_content(auth.principal, asset_id)
+    info = await _open_content(container, auth, asset_id)
     try:
         resolved = ObjectStore.read_range_fd(info.fd, request.headers.get("range"))
     except StorageError:
-        container.assets.release_content(info)
+        await container.store_io.run(CONTENT_IO, container.assets.release_content, info)
         raise ApiError(500, "INTERNAL", "The asset content is unavailable") from None
     disposition = "attachment" if download else "inline"
     headers = {
@@ -244,7 +293,7 @@ def export_asset(
         "Cache-Control": "private, max-age=0, no-store",
     }
     if resolved.status == 416:
-        container.assets.release_content(info)
+        await container.store_io.run(CONTENT_IO, container.assets.release_content, info)
         raise ApiError(
             416,
             "UNSATISFIABLE_RANGE",
@@ -257,19 +306,9 @@ def export_asset(
             f"bytes {resolved.start}-{resolved.end}/{resolved.total}"
         )
     try:
-        return StreamingResponse(
-            _iter_fd(
-                info.fd,
-                resolved.start,
-                resolved.end,
-                lambda: container.assets.release_content(info),
-            ),
-            status_code=resolved.status,
-            media_type=info.media_type,
-            headers=headers,
-        )
+        return _AssetStream(container, info, resolved, headers)
     except BaseException:
-        container.assets.release_content(info)
+        await container.store_io.run(CONTENT_IO, container.assets.release_content, info)
         raise
 
 

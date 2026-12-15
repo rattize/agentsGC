@@ -12,7 +12,10 @@ from __future__ import annotations
 import errno
 import fcntl
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Lock
 
 LOCK_NAME = "studio.lock"
 DIRECTORY_MODE = 0o700
@@ -93,13 +96,13 @@ class StoreOwnership:
     gates) calls :meth:`require`, so a worker thread that outlives the
     shutdown cannot commit after the next owner acquired the root.
 
-    The object is intentionally tiny and thread-safe by construction: a single
-    boolean read/write is atomic under CPython and the only writers are the
-    lifecycle methods below.
+    Reclamation holds the ownership guard for its filesystem changes.
+    Deactivation waits for that guarded I/O before the caller releases flock.
     """
 
     def __init__(self) -> None:
         self._owned = False
+        self._guard = Lock()
 
     @property
     def owned(self) -> bool:
@@ -110,12 +113,20 @@ class StoreOwnership:
     def activate(self) -> None:
         """Mark the ownership period as open (called after ``flock``)."""
 
-        self._owned = True
+        with self._guard:
+            self._owned = True
 
     def deactivate(self) -> None:
         """Close the ownership period (called before ``LOCK_UN``)."""
 
-        self._owned = False
+        with self._guard:
+            self._owned = False
+
+    @contextmanager
+    def reclamation(self) -> Iterator[bool]:
+        """Keep ownership stable across a physical reclamation."""
+        with self._guard:
+            yield self._owned
 
     def require(self) -> None:
         """Raise :class:`StoreOwnershipLost` unless the root is still owned."""

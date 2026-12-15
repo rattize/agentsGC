@@ -83,6 +83,7 @@ class Dispatcher:
         # Per-job cancellation handlers run in their own tasks so a held GPU
         # stop never blocks the CPU lane.
         self._cancel_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._execution_ended: dict[str, asyncio.Event] = {}
         self._expiring: set[str] = set()
         # The GPU gate refresh and GPU lane scheduling run in the background for
         # the same reason.
@@ -417,6 +418,7 @@ class Dispatcher:
                 await self._write_transition(
                     claim.fence, self.container.jobs.note_claim, claim.job_id, lane
                 )
+            self._execution_ended[claim.fence] = asyncio.Event()
             task = asyncio.create_task(
                 self._execute(claim, plan), name=f"job-{claim.job_id}"
             )
@@ -452,12 +454,17 @@ class Dispatcher:
     def _forget(self, fence: str):
         def callback(task: asyncio.Task[Any]) -> None:
             self._tasks.pop(fence, None)
+            self._mark_execution_ended(fence)
             if not task.cancelled() and task.exception() is not None:
                 logger.error("job settlement failed code=INTERNAL")
 
         return callback
 
     # -- execution ------------------------------------------------------
+    def _mark_execution_ended(self, fence: str) -> None:
+        if (ended := self._execution_ended.pop(fence, None)) is not None:
+            ended.set()
+
     async def _execute(self, claim: Claim, plan) -> None:
         started = self.container.clock.monotonic()
         try:
@@ -480,12 +487,14 @@ class Dispatcher:
                 "The job failed unexpectedly",
             )
         finally:
+            self._mark_execution_ended(claim.fence)
             await self.container.objects.stop_native_async(claim.fence)
             self._io.cleanup(claim.fence)
 
     async def _execute_inner(self, claim: Claim, plan) -> None:
         jobs = self.container.jobs
         if self._expired(claim):
+            self._mark_execution_ended(claim.fence)
             await self._expire(claim, started=False)
             return
         try:
@@ -496,6 +505,7 @@ class Dispatcher:
                     )
                     await self.container.objects.stop_native_async(claim.fence)
             finally:
+                self._mark_execution_ended(claim.fence)
                 # T04: a successful cold load observes the service's real
                 # capability (for example the duration maximum).  Publish it
                 # even when the following generate fails, times out or is
@@ -846,21 +856,23 @@ class Dispatcher:
                 pass
             task = self._tasks.get(fence)
             if task is not None and not task.done():
+                ended = self._execution_ended.get(fence)
                 try:
-                    await asyncio.wait_for(
-                        asyncio.shield(task), timeout=self.cancel_grace_seconds
-                    )
+                    if ended is not None:
+                        await asyncio.wait_for(ended.wait(), timeout=self.cancel_grace_seconds)
                 except TimeoutError:
-                    if fence in self._expiring:
-                        # The deadline path still owns the terminal intent.
-                        # A contended DB write does not imply a failed stop.
-                        await asyncio.shield(task)
-                        return
                     task.cancel()
                     await self._fail_unverified(job_id, fence, "The worker did not stop")
                     return
+                try:
+                    # The execution side verifies Runtime.finish separately.
+                    # Its terminal transaction may retry for as long as SQLite
+                    # is busy without consuming the worker's stop grace.
+                    await asyncio.shield(task)
                 except Exception:
                     pass
+                if await asyncio.to_thread(self.container.jobs.state_of, job_id) != "CANCELLING":
+                    return
             try:
                 await self.container.objects.stop_native_async(fence)
                 await asyncio.wait_for(

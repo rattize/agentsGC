@@ -66,6 +66,7 @@ FENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEY_PATTERN = re.compile(r"^[0-9a-f-]{36}$")
 PENDING_DIR = ".pending"
 INCOMING_DIR = "incoming"
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 #: Adapter output is written under a ``.tmp-`` name inside the staging fence and
 #: renamed into place under the ledger lock.  ``usage()`` skips those temp names
@@ -322,6 +323,67 @@ def _open_tree_path(root: Path, parts: tuple[str, ...]) -> Iterator[int]:
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def _directory_chain(
+    base: Path, parts: tuple[str, ...], *, create_children: bool = False
+) -> Iterator[list[int]]:
+    """Pin each directory so the caller can recheck its place in the tree."""
+    with contextlib.ExitStack() as stack:
+        current = os.open(base, DIRECTORY_FLAGS)
+        stack.callback(os.close, current)
+        chain = [current]
+        for index, part in enumerate(parts):
+            if create_children and index:
+                _verify_directory_chain(parts[:index], chain)
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=current)
+            current = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
+            stack.callback(os.close, current)
+            chain.append(current)
+        yield chain
+
+
+def _verify_directory_chain(parts: tuple[str, ...], chain: list[int]) -> None:
+    for parent, part, child in zip(chain, parts, chain[1:]):
+        current = os.stat(part, dir_fd=parent, follow_symlinks=False)
+        if not os.path.samestat(current, os.fstat(child)):
+            raise StorageError("ARTIFACT_INVALID", "The worker output directory changed")
+
+
+def _place_native_file(source: int, destination: int, name: str, verify: Callable[[], None]) -> None:
+    """Install a frame atomically without replacing an existing staged entry."""
+    original = os.stat(name, dir_fd=source, follow_symlinks=False)
+    if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+        raise StorageError("ARTIFACT_INVALID", "The worker output file changed")
+    verify()
+    descriptor = os.open(
+        name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600, dir_fd=destination,
+    )
+    try:
+        owned = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    try:
+        verify()
+        placeholder = os.stat(name, dir_fd=destination, follow_symlinks=False)
+        if not os.path.samestat(placeholder, owned):
+            raise StorageError("ARTIFACT_INVALID", "The worker output path was reused")
+        os.replace(name, name, src_dir_fd=source, dst_dir_fd=destination)
+        owned = original
+        with contextlib.suppress(OSError):
+            os.fsync(destination)
+        verify()
+    except BaseException:
+        # Roll back in the pinned directory, including if its visible path
+        # was replaced by a link. Leave somebody else's entry alone.
+        with contextlib.suppress(FileNotFoundError):
+            current = os.stat(name, dir_fd=destination, follow_symlinks=False)
+            if os.path.samestat(current, owned):
+                os.unlink(name, dir_fd=destination)
+        raise
 
 
 def _make_tree_readonly(root: Path) -> list[tuple[tuple[str, ...], os.stat_result]]:
@@ -649,18 +711,20 @@ class _NativeProcess:
 
     def _move_output(self) -> None:
         """Move accepted files into staging after the group is gone."""
-        for relative, source, _size in self._accepted:
+        for relative, _source, _size in self._accepted:
             parts = self._store._parts(relative)
-            target = self._root.joinpath(*parts)
+            parents = (self._fence, *parts[:-1])
             try:
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                if target.exists() or target.is_symlink():
-                    raise StorageError(
-                        "ARTIFACT_INVALID", "The worker output path was reused"
+                with (
+                    _directory_chain(self._output_dir, parts[:-1]) as source,
+                    _directory_chain(
+                        self._store.staging_dir, parents, create_children=True
+                    ) as target,
+                ):
+                    _place_native_file(
+                        source[-1], target[-1], parts[-1],
+                        lambda: _verify_directory_chain(parents, target),
                     )
-                os.replace(source, target)
-            except StorageError:
-                raise
             except OSError as exc:
                 if exc.errno in (28, 122):
                     raise StorageError(
@@ -669,15 +733,6 @@ class _NativeProcess:
                 raise StorageError(
                     "ARTIFACT_INVALID", "The worker output could not be stored"
                 ) from None
-        directories = {
-            self._root.joinpath(*self._store._parts(relative)[:-1])
-            for relative, _source, _size in self._accepted
-        }
-        for directory in directories:
-            try:
-                _fsync_dir(directory)
-            except OSError:
-                pass
         self._store._remove_native_output(self._fence)
 
     def _settle_sync(self, *, abort: bool, remove_staging: bool = True) -> RuntimeFault | None:
@@ -2069,15 +2124,17 @@ class ObjectStore:
     ) -> int:
         """Open, validate and pin an object, returning a tracked descriptor."""
         path = self.object_path(key)
-        try:
-            descriptor = os.open(
-                path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-            )
-        except FileNotFoundError:
-            raise StorageError("ARTIFACT_MISSING", "The object is missing") from None
-        except OSError:
-            raise StorageError("ARTIFACT_INVALID", "The object is unavailable") from None
+        with self._reclamation_guard() as owned:
+            if not owned:
+                raise StorageError("INTERNAL", "The data store is no longer owned")
+            try:
+                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except FileNotFoundError:
+                raise StorageError("ARTIFACT_MISSING", "The object is missing") from None
+            except OSError:
+                raise StorageError("ARTIFACT_INVALID", "The object is unavailable") from None
+            with self._lock:
+                self._readers[key] = self._readers.get(key, 0) + 1
         try:
             info = os.fstat(descriptor)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -2099,10 +2156,8 @@ class ObjectStore:
                     raise StorageError("ARTIFACT_INVALID", "The object bytes are not valid") from None
             os.lseek(descriptor, 0, os.SEEK_SET)
         except BaseException:
-            os.close(descriptor)
+            self.release_object(key, descriptor)
             raise
-        with self._lock:
-            self._readers[key] = self._readers.get(key, 0) + 1
         return descriptor
 
     def release_object(self, key: str, descriptor: int) -> None:
@@ -2118,10 +2173,22 @@ class ObjectStore:
             self._readers.pop(key, None)
             pending = key in self._pending
         if pending:
-            self._reclaim_now(key)
+            with self._reclamation_guard() as owned:
+                if owned:
+                    self._reclaim_now(key)
 
     def reclaim(self, key: str) -> None:
         """Record a tombstoned object and unlink it when no reader is active."""
+        with self._reclamation_guard() as owned:
+            if owned:
+                self._mark_for_reclamation(key)
+
+    def _reclamation_guard(self):
+        if self.ownership is None:
+            return contextlib.nullcontext(True)
+        return self.ownership.reclamation()
+
+    def _mark_for_reclamation(self, key: str) -> None:
         try:
             self.object_path(key)
         except StorageError:
@@ -2184,7 +2251,7 @@ class ObjectStore:
                 if not KEY_PATTERN.fullmatch(key):
                     _unlink(entry)
                     continue
-                self._reclaim_now(key)
+                self.reclaim(key)
                 summary["reclaimed"] += 1
         if not self.objects_dir.exists():
             summary["quarantine_removed"] = self._enforce_quarantine()
