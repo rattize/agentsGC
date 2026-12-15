@@ -35,6 +35,11 @@ from typing import Iterable, Iterator, Mapping, Sequence
 from studio.contracts.runtime import ArtifactCandidate
 from studio.core import media
 from studio.core.config import LimitsSettings
+from studio.storage.staging import (
+    register_staging_limit,
+    unregister_staging_limit,
+    unregister_staging_tree,
+)
 
 CHUNK_BYTES = 1024 * 1024
 TEMP_PREFIX = ".tmp-"
@@ -42,6 +47,11 @@ FENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEY_PATTERN = re.compile(r"^[0-9a-f-]{36}$")
 PENDING_DIR = ".pending"
 INCOMING_DIR = "incoming"
+
+#: Adapter output is written under a ``.tmp-`` name inside the staging fence and
+#: renamed into place under the ledger lock.  ``usage()`` skips those temp names
+#: in staging, so the reservation, not the partially written file, is what the
+#: budget sees while the adapter is still writing.
 
 #: Chunked uploads grow their reservation in steps of this size so a single
 #: request does not re-walk the store for every frame.  A step is only taken
@@ -136,6 +146,97 @@ class _Reservation:
         return False
 
 
+class _PendingWrite:
+    """One adapter output that holds a reservation until it is renamed.
+
+    The bytes live under a ``.tmp-`` name inside the staging fence while the
+    adapter writes them.  :meth:`ObjectStore.usage` skips staging temp names, so
+    the ledger sees exactly one charge for the output at every instant: the
+    reservation while the file is still private, then the settled staging file
+    once the rename is complete.
+    """
+
+    __slots__ = ("_gate", "path", "_reservation", "_size", "_committed", "_aborted")
+
+    def __init__(
+        self,
+        gate: _StoreStagingGate,
+        path: Path,
+        reservation: _Reservation,
+        size: int,
+    ) -> None:
+        self._gate = gate
+        self.path = path
+        self._reservation = reservation
+        self._size = int(size)
+        self._committed = False
+        self._aborted = False
+
+    def commit(self, target: Path) -> None:
+        """Settle the reservation and rename the private file into place."""
+        if self._committed or self._aborted:
+            raise StorageError("INTERNAL", "A staged write was already finished")
+        store = self._gate.store
+        store._require_ownership()
+        try:
+            written = int(os.lstat(self.path).st_size)
+        except OSError:
+            raise StorageError("ARTIFACT_INVALID", "An artifact could not be stored") from None
+        if written > self._size:
+            raise StorageError("ARTIFACT_INVALID", "A write exceeded its staging budget")
+        store._settle_rename(self._reservation, written, self.path, Path(target))
+        self._committed = True
+        # A short write leaves part of the reservation unused; return it.
+        self._reservation.release()
+
+    def abort(self) -> None:
+        if self._committed or self._aborted:
+            return
+        self._aborted = True
+        _unlink(self.path)
+        self._reservation.release()
+
+
+class _StoreStagingGate:
+    """A ``StagingGate`` that reserves adapter output against one store."""
+
+    __slots__ = ("store", "root", "fence", "_closed")
+
+    def __init__(self, store: ObjectStore, root: Path, fence: str) -> None:
+        self.store = store
+        self.root = Path(root)
+        self.fence = fence
+        self._closed = False
+
+    def close(self) -> None:
+        self._closed = True
+
+    @contextmanager
+    def write(self, size: int) -> Iterator[_PendingWrite]:
+        store = self.store
+        store._require_ownership()
+        if self._closed:
+            raise StorageError("INTERNAL", "The staging area was released")
+        size = int(size)
+        if size < 0:
+            raise StorageError("INTERNAL", "The write size is not valid")
+        # The reservation is taken before the adapter creates any byte, and it
+        # is the same ledger placement/upload writers use, so a concurrent
+        # collection or import cannot pass the quota check first.
+        reservation = store._new_reservation(size)
+        path = self.root / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+        pending = _PendingWrite(self, path, reservation, size)
+        try:
+            yield pending
+        except BaseException:
+            pending.abort()
+            raise
+        else:
+            if not pending._committed:
+                pending.abort()
+                raise StorageError("INTERNAL", "The staged write was not committed")
+
+
 @dataclass(frozen=True)
 class StoredObject:
     key: str
@@ -219,12 +320,18 @@ class ObjectStore:
         self._readers: dict[str, int] = {}
         self._pending: set[str] = set()
         self._lock = threading.Lock()
+        #: Set by Core's lifecycle owner (``StoreOwnership``).  Absent/None in
+        #: unit tests; when present, every store mutation calls ``require()`` so
+        #: a writer that lost the store cannot touch staging or placement.
+        self.ownership: object | None = None
         # Shared capacity ledger: bytes reserved for writes that are not on
         # disk yet, keyed by upload temp and by staging fence for the
         # reservations that must outlive a single call.
         self._reserved = 0
         self._upload_reservations: dict[Path, _Reservation] = {}
         self._staging_reservations: dict[str, _Reservation] = {}
+        # Adapter-output gates, one per live staging fence.
+        self._staging_gates: dict[str, _StoreStagingGate] = {}
 
     # -- layout ---------------------------------------------------------
     def ensure_layout(self) -> None:
@@ -249,6 +356,11 @@ class ObjectStore:
         self.staging_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.staging_dir / fence
         path.mkdir(mode=0o700, exist_ok=False)
+        # Adapter output below this directory is reserved against the shared
+        # ledger before it is written (T02).
+        gate = _StoreStagingGate(self, path, fence)
+        self._staging_gates[fence] = gate
+        register_staging_limit(path, gate)
         return path
 
     def staging_path(self, fence: str) -> Path:
@@ -262,6 +374,7 @@ class ObjectStore:
 
     def new_upload_temp(self, declared_bytes: int | None = None) -> tuple[Path, int]:
         """Create a private upload temp, reserving ``declared_bytes`` first."""
+        self._require_ownership()
         self.incoming_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         reservation = self._new_reservation(max(0, int(declared_bytes or 0)))
         path = self.incoming_dir / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
@@ -286,6 +399,7 @@ class ObjectStore:
 
     def reserve_upload_bytes(self, path: Path, size: int) -> None:
         """Reserve room for the next body frame before it is written."""
+        self._require_ownership()
         reservation = self._upload_reservation(path)
         if reservation is not None:
             reservation.ensure(size, step=UPLOAD_RESERVE_STEP)
@@ -315,19 +429,17 @@ class ObjectStore:
     def usage(self) -> int:
         """Settled bytes the store holds: objects, intake, staging, quarantine.
 
-        Placement temps (``objects/<xx>/.tmp-*``) and private input copies still
-        under a temp name are owned by a reservation until the rename settles
-        them, so they are counted from the ledger instead.  Counting them here
-        as well would charge one byte twice, and counting a temp that is renamed
-        mid-walk would lose it entirely.  Upload intake keeps its name for its
-        whole life, so it is counted here, and every other worker-written byte
-        in staging is charged as soon as it lands.
+        Placement temps (``objects/<xx>/.tmp-*``), adapter output still being
+        written below a staging fence (a staging ``.tmp-*`` file) and private
+        input copies still under a temp name are owned by a reservation until
+        the rename settles them, so they are counted from the ledger instead.
+        Counting them here as well would charge one byte twice, and counting a
+        temp that is renamed mid-walk would lose it entirely.  Upload intake
+        keeps its name for its whole life, so it is counted here, and every
+        other worker-written byte in staging is charged as soon as it lands.
         """
         total = 0
-        for base, scope in (
-            (self.objects_dir, "objects"),
-            (self.staging_dir, "staging"),
-        ):
+        for base in (self.objects_dir, self.staging_dir):
             if not base.exists():
                 continue
             for directory, dirnames, files in os.walk(base):
@@ -337,10 +449,11 @@ class ObjectStore:
                     # Intake keeps its name for the whole upload, so the walk
                     # always sees the bytes the ledger materialised.
                     reserved_temp = False
-                elif scope == "objects":
-                    reserved_temp = True
                 else:
-                    reserved_temp = path.name == "inputs"
+                    # Placement temps and staging temps (``write_artifact`` or
+                    # the private input copy) hold a ledger reservation until
+                    # their rename settles them.
+                    reserved_temp = True
                 for name in files:
                     if reserved_temp and name.startswith(TEMP_PREFIX):
                         continue
@@ -364,6 +477,17 @@ class ObjectStore:
         with self._lock:
             return self._reserved
 
+    def capacity_used(self) -> int:
+        """``usage() + reserved_bytes`` as one consistent ledger reading.
+
+        ``usage()`` walks the filesystem while ``reserved_bytes`` is the
+        in-process ledger; reading them separately can straddle a rename.  This
+        helper takes the ledger lock, so a capacity sampler sees exactly the
+        charge the next writer would be checked against.
+        """
+        with self._lock:
+            return self.usage() + self._reserved
+
     def _check_capacity(self, additional: int) -> None:
         if additional <= 0:
             return
@@ -372,6 +496,18 @@ class ObjectStore:
             raise StorageError("DISK_FULL", "The configured storage is full")
         if free_bytes(self.root) < additional + self.limits.reserve_bytes:
             raise StorageError("DISK_FULL", "The data filesystem is full")
+
+    def _require_ownership(self) -> None:
+        """Abort a store mutation from a writer that no longer owns the store.
+
+        Core's lifecycle owner installs a ``StoreOwnership`` (see W1); unit
+        tests and fake plans leave the attribute unset.  The check is additive
+        and deliberately duck-typed so ``studio.storage`` never imports
+        ``studio.core.container``.
+        """
+        ownership = self.ownership
+        if ownership is not None:
+            ownership.require()
 
     def _new_reservation(self, amount: int = 0) -> _Reservation:
         reservation = _Reservation(self)
@@ -432,6 +568,46 @@ class ObjectStore:
             self._reserved -= reservation._amount
             reservation._amount = 0
 
+    def _settle_rename(
+        self,
+        reservation: _Reservation,
+        size: int,
+        temp: Path,
+        target: Path,
+    ) -> None:
+        """Settle ``size`` bytes and publish ``temp`` as ``target`` atomically.
+
+        The rename and the ledger move happen under the same lock, so a
+        concurrent capacity check sees either the reservation (private temp) or
+        the settled staging file, never both and never neither.  A failed
+        rename puts the reservation back for the caller to release.
+        """
+        size = int(size)
+        with self._lock:
+            if reservation._released:
+                raise StorageError("INTERNAL", "A storage reservation was released")
+            if size > reservation._amount:
+                raise StorageError("INTERNAL", "A write exceeded its reservation")
+            reservation._amount -= size
+            self._reserved -= size
+            try:
+                os.replace(temp, target)
+            except OSError as exc:
+                reservation._amount += size
+                self._reserved += size
+                if exc.errno in (28, 122):
+                    raise StorageError("DISK_FULL", "The data filesystem is full") from None
+                raise StorageError(
+                    "ARTIFACT_INVALID", "An artifact could not be stored"
+                ) from None
+        try:
+            _fsync_dir(target.parent)
+        except OSError as exc:
+            _unlink(target)
+            if exc.errno in (28, 122):
+                raise StorageError("DISK_FULL", "The data filesystem is full") from None
+            raise StorageError("ARTIFACT_INVALID", "An artifact could not be stored") from None
+
     def _upload_reservation(self, path: Path) -> _Reservation | None:
         with self._lock:
             return self._upload_reservations.get(Path(path))
@@ -448,6 +624,20 @@ class ObjectStore:
         if reservation is not None:
             reservation.release()
 
+    def _close_staging_gate(self, fence: str) -> None:
+        gate = self._staging_gates.pop(fence, None)
+        if gate is None:
+            return
+        gate.close()
+        unregister_staging_limit(gate.root)
+
+    def _close_all_staging_gates(self) -> None:
+        for fence in list(self._staging_gates):
+            self._close_staging_gate(fence)
+        # A previous owner's process-local gate for this root may survive an
+        # in-process restart simulation; staging-wide cleanup retires it too.
+        unregister_staging_tree(self.staging_dir)
+
     def _release_all_staging(self) -> None:
         with self._lock:
             reservations = list(self._staging_reservations.values())
@@ -457,6 +647,7 @@ class ObjectStore:
 
     def _reset_reservations(self) -> None:
         """Drop in-process reservations; startup recovery owns the bytes."""
+        self._close_all_staging_gates()
         with self._lock:
             reservations = list(self._upload_reservations.values())
             reservations.extend(self._staging_reservations.values())
@@ -469,10 +660,14 @@ class ObjectStore:
     def cleanup_staging(self, fence: str) -> None:
         if not FENCE_PATTERN.match(fence):
             return
+        self._close_staging_gate(fence)
+        # Retire a gate another in-process owner registered for this fence.
+        unregister_staging_limit(self.staging_dir / fence)
         shutil.rmtree(self.staging_dir / fence, ignore_errors=True)
         self._release_staging(fence)
 
     def cleanup_all_staging(self) -> int:
+        self._close_all_staging_gates()
         if not self.staging_dir.exists():
             self._release_all_staging()
             return 0
@@ -555,6 +750,7 @@ class ObjectStore:
         expected_bytes: int,
         reservation: _Reservation | None = None,
     ) -> tuple[str, Path, Path, int, str]:
+        self._require_ownership()
         key = str(uuid.uuid4())
         target = self.object_path(key)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -606,6 +802,19 @@ class ObjectStore:
         reservation: _Reservation | None = None,
         size: int = 0,
     ) -> None:
+        self._require_ownership()
+        if reservation is not None:
+            # Settle the reservation and rename under the ledger lock so a
+            # capacity reading can never see the reserved temp and the settled
+            # file at once (S05).
+            try:
+                self._settle_rename(reservation, int(size), temp, target)
+            except BaseException:
+                _unlink(temp)
+                _unlink(target)
+                _rmdir_if_empty(target.parent)
+                raise
+            return
         try:
             os.replace(temp, target)
         except OSError as exc:
@@ -615,16 +824,6 @@ class ObjectStore:
             if exc.errno in (28, 122):
                 raise StorageError("DISK_FULL", "The data filesystem is full") from None
             raise StorageError("ARTIFACT_INVALID", "An artifact could not be stored") from None
-        if reservation is not None:
-            # The rename owns the bytes now; settle them so ``usage()`` counts
-            # them exactly once.  A failure here leaves an unregistered target,
-            # which is removed rather than quarantined later.
-            try:
-                self._settle(reservation, int(size))
-            except StorageError:
-                _unlink(target)
-                _rmdir_if_empty(target.parent)
-                raise
         try:
             _fsync_dir(target.parent)
         except OSError as exc:
@@ -668,6 +867,7 @@ class ObjectStore:
         """Store already-validated bytes (used by asset import)."""
         if not data:
             raise StorageError("ARTIFACT_INVALID", "The uploaded file is empty")
+        self._require_ownership()
         with self._new_reservation(len(data)) as reservation:
             key = str(uuid.uuid4())
             target = self.object_path(key)
@@ -841,6 +1041,7 @@ class ObjectStore:
 
     def private_inputs(self, fence: str, inputs: Mapping[str, Path]) -> dict[str, Path]:
         """Copy originals into a private, read-only per-job input directory."""
+        self._require_ownership()
         base = self.staging_path(fence) / "inputs"
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
         opened: list[tuple[str, int, int]] = []
@@ -888,11 +1089,10 @@ class ObjectStore:
                     finally:
                         os.close(writer)
                     try:
-                        os.replace(temp, target)
+                        self._settle_rename(reservation, size, temp, target)
                     except BaseException:
                         _unlink(temp)
                         raise
-                    reservation.settle(size)
                     copies[asset_id] = target
                 _fsync_dir(base)
                 return copies
