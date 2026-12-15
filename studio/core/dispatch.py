@@ -9,7 +9,9 @@ artifact publication.  It never performs inference itself: the frozen
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from studio.contracts.runtime import Progress, Result, RuntimeFault
@@ -325,6 +327,12 @@ class Dispatcher:
             await self._fault(claim, RuntimeFault("INTERNAL", "The job failed"))
             return
 
+        # S06: a successful cold load observed the service's real capability
+        # (for example the duration maximum).  Publish it before collection and
+        # the success CAS so REST/MCP advertise it without a diagnostic
+        # ``GET /v1/backends``.  This is a registry refresh only: no HTTP and no
+        # unit action.
+        await self._publish_observed_capability()
         await self._after_execute(claim, result)
         if self._expired(claim):
             await self._expire(claim, started=True)
@@ -420,6 +428,59 @@ class Dispatcher:
                 self._enter_quarantine()
         except Exception:
             pass
+
+    async def _publish_observed_capability(self) -> None:
+        """Publish the capability observed by the load that just succeeded (S06).
+
+        ``Container.refresh_catalog()`` (G1) refreshes the registry from the
+        adapters' current ``describe()`` and ``last_health`` without HTTP or
+        unit actions.  Until that method exists on the composition root the
+        dispatcher applies the same registry-only refresh itself, so a
+        successful cold load's observed ``duration`` maximum/default reaches
+        REST/MCP immediately instead of after a diagnostic
+        ``GET /v1/backends``.
+        """
+
+        try:
+            refresh = getattr(self.container, "refresh_catalog", None)
+            if callable(refresh):
+                outcome = refresh()
+                if inspect.isawaitable(outcome):
+                    await outcome
+                return
+            self._refresh_registry_from_adapters()
+        except Exception:
+            # A catalogue refresh must never fail an already successful job.
+            # Sanitised: no adapter text, paths or credentials.
+            logger.error("capability refresh failed code=INTERNAL")
+
+    def _refresh_registry_from_adapters(self) -> None:
+        """Registry-only fallback used while ``Container.refresh_catalog`` is absent.
+
+        It mirrors the composition root's health refresh: re-read every
+        adapter's declaration and its last probe result, then apply both to the
+        advertised availability and capability schema.  Adapters without a
+        ``last_health`` snapshot (the mock backends) keep the health already
+        recorded by Core.
+        """
+
+        container = self.container
+        container.registry.refresh(container.adapters)
+        health: dict[str, str] = {}
+        previous = dict(container.backend_health)
+        for backend_id, adapter in container.adapters.items():
+            snapshot = getattr(adapter, "last_health", None)
+            status = snapshot.get("status") if isinstance(snapshot, Mapping) else None
+            if status in ("ok", "degraded", "offline"):
+                health[backend_id] = str(status)
+            else:
+                health[backend_id] = previous.get(backend_id, "ok")
+        cold = {
+            backend_id: container.cold_start_ready(backend_id)
+            for backend_id in container.adapters
+        }
+        container.registry.apply_backend_health(health, cold_start_ready=cold)
+        container.backend_health = health
 
     async def _before_commit(self, job_id: str, fence: str) -> None:
         """Test seam between artifact placement and the success CAS."""
