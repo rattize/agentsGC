@@ -314,9 +314,11 @@ def test_graceful_shutdown_hands_off_without_a_stale_writer(tmp_path: Path) -> N
 
             # Graceful stop: the helper runs the ASGI lifespan shutdown, which
             # cancels the dispatcher but cannot cancel the blocked OS thread.
+            # Shutdown must keep the data-root lock until that tracked writer
+            # finishes, so a contender cannot acquire it yet.
             shutdown.write_text("stop", encoding="utf-8")
             acquired = False
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 descriptor = os.open(data_dir / "studio.lock", os.O_RDWR)
                 try:
@@ -331,7 +333,9 @@ def test_graceful_shutdown_hands_off_without_a_stale_writer(tmp_path: Path) -> N
                 if acquired:
                     break
                 time.sleep(0.05)
-            assert acquired, "the first process never released the store lock"
+            assert not acquired, (
+                "shutdown released the store while its publication was blocked"
+            )
             assert first.process.poll() is None, (
                 "the old writer had already finished; the hand-off was not in flight"
             )
@@ -340,24 +344,29 @@ def test_graceful_shutdown_hands_off_without_a_stale_writer(tmp_path: Path) -> N
             assert jobs[job["id"]] == "POST_PROCESSING"
             assert before["assets"] == []
 
-        # A second real process acquires the released root while the writer waits.
+            # Release the writer: it finishes under the old ownership, then the
+            # process exits and only then is the root available.
+            barrier.unlink()
+            assert first.process.wait(timeout=30) == 0
+            after_first = _snapshot(data_dir)
+            jobs = {row[0]: row[1] for row in after_first["jobs"]}
+            assert jobs[job["id"]] == "SUCCEEDED", after_first["jobs"]
+            assert after_first["assets"], "the completed publication lost its assets"
+
+        # A second real process now acquires the root and sees the completed
+        # job, with no write arriving after the hand-off.
         with RealServer(data_dir, config_path) as second, second.client() as client:
             acquired_snapshot = _snapshot(data_dir)
+            # A new owner legitimately appends its own startup-recovery audit
+            # rows; every durable job/slot/input/asset/file must be identical.
+            for key in ("jobs", "slots", "inputs", "assets", "objects", "staging"):
+                assert acquired_snapshot[key] == after_first[key], (
+                    f"the old writer changed the new owner's {key}"
+                )
             jobs = {row[0]: row[1] for row in acquired_snapshot["jobs"]}
-            assert jobs[job["id"]] == "INTERRUPTED"
-            assert acquired_snapshot["assets"] == []
+            assert jobs[job["id"]] == "SUCCEEDED"
 
-            # Release the old writer only after the new owner took the store.
-            barrier.unlink()
-            assert first.process is not None
-            assert first.process.wait(timeout=30) == 0
-            after = _snapshot(data_dir)
-            assert after == acquired_snapshot, (
-                "the old writer changed the new owner's store"
-            )
-            assert after["assets"] == []
-
-            # The new owner still serves a normal job after the stale write.
+            # The new owner still serves a normal job after the hand-off.
             fresh = submit_ok(
                 client, OPERATOR, "process-handoff-after-01", prompt="after"
             )

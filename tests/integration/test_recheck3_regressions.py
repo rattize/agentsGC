@@ -21,7 +21,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from pathlib import Path
 
 import httpx
@@ -198,38 +198,58 @@ async def test_publication_blocked_at_shutdown_cannot_commit_after_handoff(
             completed.set()
 
     container.assets.publish_success = delayed_publish
+    stack = AsyncExitStack()
+    closing: asyncio.Task[None] | None = None
     try:
-        async with app.router.lifespan_context(app):
-            async with _client(app) as api:
-                job_id = await _submit_async(api, "t01-publication-handoff")
-                assert await asyncio.to_thread(publishing.wait, 20), (
-                    "the success CAS was never reached"
-                )
-        # The original ASGI lifespan is closed while its writer thread waits.
-        assert not completed.is_set()
-        assert container._store_lock is None
-        assert container.ownership.owned is False
+        await stack.enter_async_context(app.router.lifespan_context(app))
+        api = await stack.enter_async_context(_client(app))
+        job_id = await _submit_async(api, "t01-publication-handoff")
+        assert await asyncio.to_thread(publishing.wait, 20), (
+            "the success CAS was never reached"
+        )
+
+        # Shutdown starts while the tracked publication is still blocked.  It
+        # must keep the data-root lock: the next owner cannot acquire it.
+        closing = asyncio.create_task(stack.aclose())
+        await asyncio.sleep(0.3)
+        assert not closing.done(), "shutdown released the store while the writer ran"
+        assert container._store_lock is not None
+        assert container.ownership.owned is True
 
         before = _snapshot(container.settings.data_dir)
         assert before["jobs"][0][1] == "POST_PROCESSING", before["jobs"]
         assert before["assets"] == []
         assert before["objects"]
 
+        contender = Container(container.settings)
+        with pytest.raises(StoreLocked):
+            contender.acquire_store()
+
+        # Release the writer: it finishes under the old ownership, then the
+        # lifespan closes and only then may the next owner acquire.
+        commit.set()
+        await asyncio.wait_for(closing, timeout=20)
+        assert await asyncio.to_thread(completed.wait, 20)
+        assert container._store_lock is None
+        assert container.ownership.owned is False
+        assert outcome.get("assets") == 2
+
         second = Container(container.settings)
         second.acquire_store()
         try:
             assert second.ownership.owned is True
-            commit.set()
-            assert await asyncio.to_thread(completed.wait, 20)
+            after = _snapshot(container.settings.data_dir)
+            assert after["jobs"][0][1] == "SUCCEEDED", after["jobs"]
+            assert len(after["assets"]) == 2
         finally:
             second.release_store()
-
-        assert "assets" not in outcome, "the old writer published after the hand-off"
-        assert isinstance(outcome.get("error"), StoreOwnershipLost)
-        after = _snapshot(container.settings.data_dir)
-        assert after == before
     finally:
         commit.set()
+        if closing is not None:
+            if not closing.done():
+                await asyncio.gather(closing, return_exceptions=True)
+        else:
+            await stack.aclose()
 
 
 async def test_shutdown_holds_the_store_while_collection_io_is_in_flight(
@@ -545,31 +565,42 @@ def _audio_paths(stack) -> list[str]:
     return [request.url.path for request in stack.upstream.requests]
 
 
-def _delay_upstream(stack, path: str, delay: float) -> None:
+def _delay_upstream(stack, path: str, delay: float) -> list[str]:
+    """Delay one upstream path and record that the GET was issued.
+
+    A request cancelled at the readiness deadline never reaches the inner
+    upstream handler, so the completed-request list cannot prove it was sent.
+    The issued list is recorded before the delay.
+    """
     transport = stack.adapter.client._transport
     respond = transport.handler
+    issued: list[str] = []
 
     async def handler(request):
         if stack.unit.is_active() and request.url.path == path:
+            issued.append(request.url.path)
             await asyncio.sleep(delay)
         return respond(request)
 
     transport.handler = handler
+    return issued
 
 
 def test_slow_health_crossing_the_window_never_loads_or_generates(
     tmp_path: Path,
 ) -> None:
     with audio_stack(tmp_path, readiness_seconds=0.05) as stack:
-        _delay_upstream(stack, "/health", 0.15)
+        issued = _delay_upstream(stack, "/health", 0.15)
         accepted = _audio_job(stack.api, "t03-slow-health")
         assert accepted.status_code == 202, accepted.text
         final = wait_terminal(stack.api, OPERATOR, accepted.json()["id"])
 
         assert final["state"] == "FAILED", final
         assert final["error"]["code"] == "MODEL_UNAVAILABLE"
+        # The slow /health was issued once and cancelled at the window; it did
+        # not complete inside the inner upstream, so assert the issued path.
+        assert issued == ["/health"]
         paths = _audio_paths(stack)
-        assert paths.count("/health") == 1
         assert paths.count("/models") == 0
         assert paths.count("/models/load") == 0
         assert paths.count("/audio/generate") == 0
@@ -579,16 +610,17 @@ def test_slow_models_crossing_the_window_never_loads_or_generates(
     tmp_path: Path,
 ) -> None:
     with audio_stack(tmp_path, readiness_seconds=0.05) as stack:
-        _delay_upstream(stack, "/models", 0.15)
+        issued = _delay_upstream(stack, "/models", 0.15)
         accepted = _audio_job(stack.api, "t03-slow-models")
         assert accepted.status_code == 202, accepted.text
         final = wait_terminal(stack.api, OPERATOR, accepted.json()["id"])
 
         assert final["state"] == "FAILED", final
         assert final["error"]["code"] == "MODEL_UNAVAILABLE"
+        assert issued == ["/models"]
         paths = _audio_paths(stack)
         assert paths.count("/health") == 1
-        assert paths.count("/models") == 1
+        # /models was cancelled at the window and never completed upstream.
         assert paths.count("/models/load") == 0
         assert paths.count("/audio/generate") == 0
 
