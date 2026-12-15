@@ -245,3 +245,72 @@ the contract.
 An unknown adapter-provided parent path is recorded with a safe reason, the
 artifact role and ordinal; the raw path is never retained.  Known in-result
 parents and same-project input links keep their normal provenance.
+
+## D31 — Bounded HTTP readiness
+
+A managed unit start only proves the process was asked to start.  The Stable
+Audio adapter waits for its authenticated `/health` + `/models` probe inside a
+`readiness_seconds` window (default 5 s), further bounded by the claim deadline
+minus a safety margin and cancellable by the job.  Only transport refusals are
+retried; missing credentials, 401/403 and a reachable-but-degraded service fail
+immediately.  Exactly one `/models/load` and one generate POST follow readiness;
+an uncertain generate acknowledgement is never retried.
+
+## D32 — One GPU identity and binding preflight
+
+Studio owns one GPU: the runtime global `device_uuid`, the host lock, the NVML
+observer and every GPU binding must name the same device.  Core validates the
+unit/device/endpoint tuple and loopback endpoint before any HTTP or unit action;
+Runtime re-checks the identity and endpoint policy at start and per GPU plan.
+A rejected configuration marks the GPU backends invalid, never probes them and
+keeps the CPU control plane serving.
+
+## D33 — Fresh stop attribution
+
+Historical known PIDs are not a substitute for a complete observation of the
+stop being attempted.  The pre-stop cgroup freshness flag is reset before every
+stop; a failed or empty-while-active read is incomplete.  Residual compute is
+excused only when this stop's observation was complete and the residual is
+disjoint from all known PIDs; otherwise the worker is quarantined.
+
+## D34 — Exact capacity across temp and rename
+
+A written temp byte remains reserved until its final rename succeeds; `usage()`
+counts settled objects, intake, staging and quarantine, while `reserved_bytes`
+counts placement/input temps.  The invariant `usage() + reserved_bytes <=
+store_bytes - reserve_bytes` holds across a concurrent scan, rename, worker
+staging and mixed upload/generation.  Upload intake keeps its stable name and is
+materialised per frame.
+
+## D35 — SQLITE_BUSY and the claim deadline
+
+Publication bounds SQLite's busy timeout by the remaining claim time (never
+above the configured 5 s ceiling).  A busy/locked error after a claim-bounded
+wait is the deadline path (`CommitExpired` → `FAILED/TIMEOUT`), even if the
+monotonic check is microseconds early; a wait capped by the 5 s ceiling and not
+past the deadline remains an ordinary lock failure.  Cancel ordering and the
+zero-publication rule are unchanged.
+
+## D36 — PNG palette and corrupt deflate
+
+An indexed (colour type 3) PNG requires a valid `PLTE` before the first IDAT
+(length multiple of 3, 1–256 entries and within the bit depth).  A `zlib.error`
+from the inflate stream is `InvalidMedia`, so import is 422 and generated output
+is `FAILED/ARTIFACT_INVALID`, never 500.  Valid indexed and Adam7 images remain
+supported.
+
+## D37 — Capability publication after load
+
+A successful cold load's observed duration maximum/default is published to the
+registry immediately by `Container.refresh_catalog()` (called after
+`runtime.execute` returns) without a diagnostic `GET /v1/backends`, HTTP probe
+or unit action.  REST and MCP read the same document; a request above the
+advertised maximum is rejected at submit (422) rather than silently clamped.
+
+## D38 — Missing sample before side effects
+
+A missing or incomplete GPU sample before any unit start/load/run is
+`AdmissionWithdrawn("gpu_offline")`; Core requeues the job with that wait reason.
+A persistent outage reaches the existing GPU wait deadline and
+`RESOURCE_WAIT_EXPIRED`.  Quarantine and `CLEANUP_UNVERIFIED` ordering is
+unchanged.
