@@ -87,7 +87,9 @@ query), the invalid adapter is never probed, its models are advertised as
 
 1. `GET /health` must be reachable.  For this GPU-lane model
    `cuda_available` must be `true`; a missing or false flag is `degraded`.
-   The observed `service_max_duration` is recorded.
+   The observed `service_max_duration` is **probe-local**: it is reported in
+   `last_health` but is not published as the advertised bound unless the whole
+   probe (health and catalogue) is fully `ok`.
 2. `GET /models` must contain the configured `model_repo` with
    `model_revision` and `cached: true`.  An empty list, a missing model, an
    uncached model or a revision mismatch is `degraded`.  A transport failure is
@@ -116,14 +118,18 @@ connections: a cold process can be active while it still imports the model.
 
 The same deadline governs every GET and the load decision:
 
-- each individual GET is bounded by the time left in the window
-  (`min(request_timeout_seconds, remaining)`); once the deadline is reached no
-  further GET is sent, and any request still issued with no window left gets a
-  1 ms budget instead of the configured timeout, so a slow `/health` can never
-  buy the catalogue a full request timeout beyond the window;
-- a response that arrives **after** the deadline is not accepted (`expired` in
-  `last_health`) and never reaches `POST /models/load` or generation, even when
-  a transport does not enforce the per-request timeout itself;
+- each complete exchange — the request **and reading the full response body**
+  — is wrapped in `asyncio.timeout(remaining)`, with the per-request timeout
+  also capped at `min(request_timeout_seconds, remaining)`.  A server that
+  sends headers immediately and then trickles the body therefore ends at the
+  window, not at the per-read timeout;
+- the deadline is checked immediately before every retry GET and immediately
+  before the load decision.  A sleep/backoff that reaches the deadline sends no
+  further request, and an already expired window never starts one;
+- a response that does not complete inside the deadline is cancelled and is not
+  accepted (`expired` in `last_health`); it never reaches `POST /models/load`
+  or generation, even when a transport does not enforce the per-request timeout
+  itself;
 - retries are classified by exception type: only a connection refusal before
   any response (`ConnectError`/`ConnectTimeout`) is a retryable startup wait.  A
   read timeout, protocol error or reset is a decision, not a startup wait;
@@ -140,7 +146,7 @@ service that is already listening, and fails closed instead of blocking.
 |---|---|
 | transient connection refusal, then an authenticated `ok` probe | exactly one `POST /models/load`, then one generation POST |
 | persistent refusal/stop until the window ends | `MODEL_UNAVAILABLE`, zero load and generation POSTs; Runtime stops the owned unit |
-| `/health` or `/models` answers after the window | `MODEL_UNAVAILABLE`, zero load and generation POSTs; a `/health` that consumed the window skips the catalogue GET |
+| `/health` or `/models` does not complete inside the window (including a trickled body) | `MODEL_UNAVAILABLE`, zero load and generation POSTs; the in-flight exchange is cancelled and a `/health` that consumed the window skips the catalogue GET |
 | missing/malformed token file | `MODEL_UNAVAILABLE` before any request |
 | reachable service answers `401`/`403` (or any non-200) on `/health` | `MODEL_UNAVAILABLE` immediately, the status is kept, `/models` is **not** sent, no retry, no load POST |
 | `/models` fails or is slow after a `200` `/health` | reachable-but-degraded: `MODEL_UNAVAILABLE`, no retry, no load POST |
@@ -181,17 +187,25 @@ above the advertised maximum is rejected with `422 INVALID_INPUT` instead of
 being silently clamped by the adapter.  No diagnostic `GET /v1/backends` is
 required for that update.
 
-The observed bound is **qualified** before it is advertised:
+The observed bound is **qualified** before it is advertised.  The value and the
+flag are published together; neither is changed by a probe that did not fully
+succeed:
 
 - `qualified` is `false` when the adapter is constructed and at the start of
   every `load()` attempt; a failed `POST /models/load` leaves it `false`, so the
   configured/service bound (30 s) stays advertised even though the probe saw a
   smaller value;
-- a successful `POST /models/load` sets it, and a later failed generation does
-  **not** revoke it, so a load that succeeded keeps publishing the real bound;
+- a successful `POST /models/load` publishes the value observed by the probe
+  that preceded it and sets the flag; a later failed generation does **not**
+  revoke it, so a load that succeeded keeps publishing the real bound;
 - a fully `ok` authenticated `health()` probe (health 200, catalogue 200, CUDA,
-  cached and pinned revision) also qualifies the observed bound, which keeps the
-  recovered-service catalogue refresh working without any load.
+  cached and pinned revision) also publishes the observed bound, which keeps the
+  recovered-service catalogue refresh working without any load;
+- a **failed or degraded** probe (a `503` catalogue, a CUDA/cache/revision
+  mismatch, a late or cancelled response) publishes nothing: the previously
+  qualified value and flag stay untouched.  A diagnostic `GET /v1/backends`
+  that observes `service_max_duration: 20` with a broken catalogue therefore
+  keeps advertising the earlier verified bound instead of widening it.
 
 After `health()`/`load()`, `adapter.last_health` is a mapping (or `None`):
 
@@ -201,13 +215,18 @@ After `health()`/`load()`, `adapter.last_health` is a mapping (or `None`):
 | `cuda_available` | observed CUDA flag, or `None` |
 | `cached` | observed cache flag, or `None` |
 | `revision` | observed (or configured) revision |
-| `max_duration` | observed `service_max_duration` (advertised only while `qualified`) |
+| `max_duration` | the raw `service_max_duration` this probe observed (`None` when the response did not complete) |
 | `model` | matched upstream model name |
 | `repo` | matched upstream repository |
 | `health_code` | `/health` status code, or `None` when no response arrived |
 | `models_code` | `/models` status code, or `None` |
-| `expired` | the probe answered after the readiness deadline |
-| `qualified` | the observed bound is verified and may be advertised |
+| `expired` | the exchange did not complete inside the readiness deadline |
+| `qualified` | `True` only when this snapshot's `max_duration` was published (fully `ok` probe or successful load); `False` on a degraded probe even while `adapter.qualified` still advertises an earlier bound |
+
+Read `adapter.qualified` and `describe()` for the bound in force, and
+`last_health` for the raw observation of the latest probe.  Do not infer the
+advertised bound from `last_health["max_duration"]` alone: check its
+`qualified` flag (or `adapter.qualified`).
 
 Core reads the probe result (via `adapter.health()`/`last_health`) after the
 startup probe and applies it to the registry: a genuinely unhealthy model is
@@ -239,7 +258,7 @@ change.
 | `describe` | none (configuration only; never starts inference) |
 | `cold_start_ready` | none (enabled/unit/endpoint/credentials/revision only) |
 | `health` | `GET /health`, `GET /models` with the bearer token; verifies CUDA, cache, repo and revision |
-| `load` | `GET /health`, then `GET /models` only after a `200` health (retried inside one monotonic `readiness_seconds` deadline for a connection refusal), then one `POST /models/load` |
+| `load` | `GET /health`, then `GET /models` only after a `200` health (each complete exchange, body included, is bounded by one monotonic `readiness_seconds` deadline; only a connection refusal is retried), then one `POST /models/load` |
 | `run` | exactly one `POST /audio/generate`, then `GET /jobs/{id}` polling |
 | collect | `GET /artifacts/{id}/metadata`, then `GET /artifacts/{id}?format=wav` (and `ogg` when requested) |
 | `cancel` | `POST /jobs/{id}/cancel`, then `GET /jobs/{id}` confirmation |
@@ -252,11 +271,11 @@ Hardening rules implemented by the adapter:
 - the request body is JSON with an explicit `Content-Length` and a 16 KiB cap;
 - a lost `POST /audio/generate` response maps to `UPSTREAM_UNKNOWN` and is
   **never retried**; the adapter still sends exactly one POST;
-- a cold listener that never answers inside `readiness_seconds`, a response
-  that arrives after the deadline, an explicitly rejected token (`401`/`403`
-  or any non-200 `/health`, after which `/models` is not requested) or a
-  reachable-but-degraded service fails with `MODEL_UNAVAILABLE` before any
-  `POST /models/load` or generation POST;
+- a cold listener that never answers inside `readiness_seconds`, an exchange
+  (headers or body) that does not complete inside the deadline, an explicitly
+  rejected token (`401`/`403` or any non-200 `/health`, after which `/models`
+  is not requested) or a reachable-but-degraded service fails with
+  `MODEL_UNAVAILABLE` before any `POST /models/load` or generation POST;
 - `409` maps to `UPSTREAM_ERROR`, `429` to `MODEL_UNAVAILABLE`, and upstream
   `400`/`422` to `UPSTREAM_ERROR` (the adapter validates public parameters
   itself, so an upstream rejection is a contract problem, not caller input);
@@ -316,8 +335,13 @@ fixture and the tests.
 readiness window (delayed listener, persistent refusal, rejected credentials,
 claim deadline, cancellation, a slow `/health` or `/models` crossing the window,
 a `401` followed by a catalogue disconnect, a read timeout, the zero-window rule
-and the single generation POST), `tests/backends/test_stable_audio_qualification.py`
-covers the qualified capability publication (a failed load keeps the configured
-bound, a successful retry publishes the observed one, a failed generation does
-not revoke it), and `tests/core/test_capability_refresh.py` proves the observed
-capability reaches REST/MCP without a diagnostic `GET /v1/backends`.
+and the single generation POST), `tests/backends/test_stable_audio_recheck4.py`
+drives a real loopback server whose body is trickled after the headers (the
+120 ms window ends the exchange, only the expected GETs are issued, a 35 ms
+refusal window sends exactly one `/health`) and proves that a degraded probe
+cannot replace a qualified bound (including REST and a concurrent probe),
+`tests/backends/test_stable_audio_qualification.py` covers the qualified
+capability publication (a failed load keeps the configured bound, a successful
+retry publishes the observed one, a failed generation does not revoke it), and
+`tests/core/test_capability_refresh.py` proves the observed capability reaches
+REST/MCP without a diagnostic `GET /v1/backends`.

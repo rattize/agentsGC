@@ -524,11 +524,12 @@ async def test_slow_health_crossing_the_window_never_loads_or_generates(
         await adapter.aclose()
 
     assert caught.value.code == "MODEL_UNAVAILABLE"
-    # The delayed answer was waited for but rejected: no second GET, no load.
+    # The GET was issued once and cancelled at the window: no second GET, no
+    # load, and the upstream handler never saw a completed exchange.
     assert elapsed >= 0.04
     assert elapsed < 1.0
     assert listener.hits == 1
-    assert _paths(upstream) == ["/health"]
+    assert _paths(upstream) == []
     assert "/models" not in _paths(upstream)
     assert "/models/load" not in _paths(upstream)
     assert upstream.generate_requests == []
@@ -537,8 +538,9 @@ async def test_slow_health_crossing_the_window_never_loads_or_generates(
     assert snapshot["expired"] is True
     assert snapshot["status"] == "degraded"
     assert snapshot["qualified"] is False
-    # The probed value is recorded but not advertised as a qualified bound.
-    assert snapshot["max_duration"] == 3.0
+    # The body never completed, so this probe observed no value; the previous
+    # (unqualified) configured bound stays in force.
+    assert snapshot["max_duration"] is None
     duration = adapter.describe()[0]["input_schema"]["properties"]["duration"]
     assert duration["maximum"] == 30.0
 
@@ -564,9 +566,11 @@ async def test_slow_models_crossing_the_window_never_loads_or_generates(
     assert caught.value.code == "MODEL_UNAVAILABLE"
     assert elapsed >= 0.04
     assert elapsed < 1.0
+    # The catalogue GET was issued once and cancelled at the window; the
+    # upstream handler never saw it complete.
     assert listener.hits == 1
     assert _paths(upstream).count("/health") == 1
-    assert _paths(upstream).count("/models") == 1
+    assert _paths(upstream).count("/models") == 0
     assert "/models/load" not in _paths(upstream)
     assert upstream.generate_requests == []
     snapshot = adapter.last_health
