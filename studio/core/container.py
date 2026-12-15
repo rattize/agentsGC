@@ -24,6 +24,7 @@ from studio.core.jobs import JobRepository
 from studio.core.ratelimit import RateLimiter
 from studio.core.registry import ModelDefinition, ModelRegistry
 from studio.core.sessions import SessionStore
+from studio.core.storeio import StoreIO
 from studio.core.storelock import (
     StoreLock,
     StoreOwnership,
@@ -74,6 +75,10 @@ class Container:
             self.clock,
             cursor_secret=lambda: self.cursor_secret,
         )
+        #: Shared store-I/O tracker for work that outlives its coroutine.  The
+        #: dispatcher and the REST asset import both run their worker threads
+        #: through it, so shutdown waits for them before releasing the store.
+        self.store_io = StoreIO(self.objects)
         self.dispatcher = Dispatcher(self)
         self.runtime_degraded = False
         self.runtime_error: str | None = None

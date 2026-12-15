@@ -1071,9 +1071,14 @@ class JobRepository:
         # claims clear markers from inside their own transaction; taking the
         # marker lock first here would invert that order and deadlock against a
         # concurrent claim.
-        monotonic = self._clock.monotonic()
         with self._db.transaction() as connection:
             with self._progress_lock:
+                # Sample the monotonic clock only now: SQLite's writer lock and
+                # the marker lock are held, immediately before the 1 Hz
+                # decision.  A sample taken before a contended BEGIN IMMEDIATE
+                # is stale by the time the row is written, so two ordinary
+                # updates could persist within milliseconds after the wait.
+                monotonic = self._clock.monotonic()
                 return self._record_progress_locked(connection, monotonic, job_id, fence, progress)
 
     def _record_progress_locked(

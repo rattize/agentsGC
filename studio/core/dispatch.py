@@ -9,18 +9,17 @@ artifact publication.  It never performs inference itself: the frozen
 from __future__ import annotations
 
 import asyncio
-import functools
 import inspect
 import logging
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from studio.contracts.runtime import Progress, Result, RuntimeFault
 from studio.core.assets import ArtifactInvalid, CommitConflict
 from studio.core.db import CommitExpired, is_busy_error
 from studio.core.jobs import Claim
-from studio.storage.objects import ObjectStore, StorageError
+from studio.storage.objects import StorageError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from studio.core.container import Container
@@ -61,114 +60,6 @@ CLAIM_IO = "dispatch:claim"
 RECOVERY_IO = "dispatch:gpu-recovery"
 
 
-class _FenceIO:
-    """Track in-flight store I/O per staging fence (and for the dispatcher).
-
-    ``asyncio.to_thread`` cannot be cancelled: a cancelled task leaves its OS
-    thread running.  Deleting a staging tree while a ``collect`` or
-    ``private_inputs`` copy for the same fence is still reading it would corrupt
-    the store, so the cleanup is deferred until the I/O really ends.  The
-    success-publication transaction is tracked under the same fence key, so a
-    staging tree is only removed after the copy *and* the publication ended.
-
-    The tracker also lets ``Dispatcher.close`` keep the data-root lock until the
-    tracked worker threads finished, so the next owner never observes a
-    half-written staging tree, object or uncommitted publication.  The
-    dispatcher's own database writes (wait-deadline expiry, lane claims) use
-    reserved keys (:data:`TICK_IO`, :data:`CLAIM_IO`) for the same reason.
-    """
-
-    def __init__(self, objects: ObjectStore) -> None:
-        self._objects = objects
-        self._inflight: dict[str, int] = {}
-        self._deferred: set[str] = set()
-        self._idle = asyncio.Event()
-        self._idle.set()
-
-    @property
-    def inflight(self) -> int:
-        return sum(self._inflight.values())
-
-    async def run(
-        self,
-        fence: str,
-        func: Callable[..., Any],
-        /,
-        *args: Any,
-        **kwargs: Any,
-    ) -> Any:
-        """Run one store-mutating call in a worker thread and track it.
-
-        The worker future is shielded from the awaiting task's cancellation, so
-        the tracker observes the real completion instead of the (earlier)
-        cancellation of the coroutine.
-        """
-        loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
-        self._inflight[fence] = self._inflight.get(fence, 0) + 1
-        self._idle.clear()
-        future.add_done_callback(functools.partial(self._finished, fence))
-        return await asyncio.shield(future)
-
-    def _finished(self, fence: str, future: asyncio.Future[Any]) -> None:
-        # Retrieve the outcome: a cancelled caller no longer observes it and
-        # the event loop must not log an unretrieved exception.
-        try:
-            future.exception()
-        except BaseException:
-            pass
-        remaining = self._inflight.get(fence, 1) - 1
-        if remaining > 0:
-            self._inflight[fence] = remaining
-        else:
-            self._inflight.pop(fence, None)
-        if not self._inflight:
-            if self._deferred:
-                self.flush()
-            self._idle.set()
-
-    def cleanup(self, fence: str) -> None:
-        """Remove the staging tree, or defer while I/O for it is in flight."""
-        if self._inflight.get(fence):
-            self._deferred.add(fence)
-            return
-        self._clean(fence)
-
-    def _clean(self, fence: str) -> None:
-        self._deferred.discard(fence)
-        try:
-            self._objects.cleanup_staging(fence)
-        except Exception:  # pragma: no cover - defensive, sanitised
-            logger.error("staging cleanup failed code=INTERNAL")
-
-    def flush(self) -> None:
-        """Run every deferred cleanup whose I/O has ended."""
-        for fence in sorted(self._deferred):
-            if not self._inflight.get(fence):
-                self._clean(fence)
-
-    async def wait(self, timeout: float | None) -> bool:
-        """Wait for tracked I/O, optionally bounded by ``timeout``.
-
-        ``None`` waits until every tracked worker really finished: the data
-        root must not be handed to the next owner while a store write is still
-        running.  A bounded call returns ``False`` when the grace expired with
-        I/O still running; the caller must not release the store lock then.
-        """
-        if not self._inflight:
-            self.flush()
-            return True
-        if timeout is None:
-            await self._idle.wait()
-        else:
-            try:
-                await asyncio.wait_for(self._idle.wait(), timeout=max(0.0, timeout))
-            except TimeoutError:
-                return False
-        self.flush()
-        return True
-
-
 class Dispatcher:
     def __init__(
         self,
@@ -194,7 +85,10 @@ class Dispatcher:
         # The GPU gate refresh and GPU lane scheduling run in the background for
         # the same reason.
         self._gpu_task: asyncio.Task[Any] | None = None
-        self._io = _FenceIO(container.objects)
+        #: Shared with the composition root so the REST import endpoint and the
+        #: dispatcher hand the data root over only after their worker threads
+        #: (publication, collection, preparation, import, terminal writes) ended.
+        self._io = container.store_io
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
@@ -380,16 +274,30 @@ class Dispatcher:
         if state == "QUARANTINED":
             self._gpu_quarantined = True
         elif self._gpu_quarantined and state in ("IDLE", "RESIDENT_IDLE"):
-            self._gpu_quarantined = False
             # Runtime has proved recovery, so quarantined slots can be freed.
             # These are durable writes: keep them off the event loop like every
-            # other tick write (U06).
-            for job_id in sorted(self._quarantined_jobs):
+            # other tick write (U06).  Release every held slot *before* clearing
+            # the quarantine flag and the pending set: a transient SQLITE_BUSY
+            # must keep both so the next tick retries instead of leaking the
+            # slot forever (V04).  ``release_slot`` is idempotent, so a retry
+            # after a partial pass is safe.
+            try:
+                for job_id in sorted(self._quarantined_jobs):
+                    await self._io.run(
+                        RECOVERY_IO, self.container.jobs.release_slot, job_id
+                    )
                 await self._io.run(
-                    RECOVERY_IO, self.container.jobs.release_slot, job_id
+                    RECOVERY_IO, self.container.jobs.audit, "gpu_recovered"
                 )
+            except sqlite3.OperationalError as exc:
+                if not is_busy_error(exc):
+                    raise
+                # Sanitised: no SQL, path or exception text.  The slot and the
+                # pending job stay pending for the next tick.
+                logger.info("gpu recovery deferred code=DB_BUSY")
+                return
+            self._gpu_quarantined = False
             self._quarantined_jobs.clear()
-            await self._io.run(RECOVERY_IO, self.container.jobs.audit, "gpu_recovered")
 
     async def _schedule_lane(self, lane: str) -> None:
         if lane == "gpu" and self._gpu_quarantined:
@@ -550,8 +458,13 @@ class Dispatcher:
                 claim.job_id,
                 max(0.0, self.container.clock.monotonic() - started),
             )
-            self.container.jobs.fail(
-                claim.job_id, claim.fence, "INTERNAL", "The job failed unexpectedly"
+            await self._io.run(
+                claim.fence,
+                self.container.jobs.fail,
+                claim.job_id,
+                claim.fence,
+                "INTERNAL",
+                "The job failed unexpectedly",
             )
         finally:
             self._io.cleanup(claim.fence)
@@ -782,9 +695,18 @@ class Dispatcher:
 
     # -- failure and cancellation --------------------------------------
     async def _expire(self, claim: Claim, *, started: bool) -> None:
-        """Stop a job whose claim deadline elapsed, then settle one terminal state."""
+        """Stop a job whose claim deadline elapsed, then settle one terminal state.
+
+        The timeout intent and the terminal write open a SQLite write
+        transaction.  A contended writer would otherwise stall every API
+        request on this loop for the busy timeout, so both run through the
+        shared store-I/O tracker; the deadline/cancel ordering is unchanged
+        because the writes are still awaited in order.
+        """
         jobs = self.container.jobs
-        timeout_won = jobs.begin_timeout(claim.job_id, claim.fence)
+        timeout_won = await self._io.run(
+            claim.fence, jobs.begin_timeout, claim.job_id, claim.fence
+        )
         try:
             await self.container.runtime.cancel(claim.fence)
         except Exception:
@@ -796,7 +718,9 @@ class Dispatcher:
             )
         except Exception:
             self._enter_quarantine()
-            jobs.fail(
+            await self._io.run(
+                claim.fence,
+                jobs.fail,
                 claim.job_id,
                 claim.fence,
                 "CLEANUP_UNVERIFIED",
@@ -807,16 +731,20 @@ class Dispatcher:
             self._quarantined_jobs.add(claim.job_id)
             return
         if timeout_won:
-            jobs.fail_timeout(claim.job_id, claim.fence)
+            await self._io.run(claim.fence, jobs.fail_timeout, claim.job_id, claim.fence)
         else:
             # A user cancel was already persisted; it wins over the deadline.
-            jobs.finish_cancelled(claim.job_id, claim.fence)
+            await self._io.run(
+                claim.fence, jobs.finish_cancelled, claim.job_id, claim.fence
+            )
 
     async def _fault(self, claim: Claim, fault: RuntimeFault) -> None:
         jobs = self.container.jobs
         code = fault.code if fault.code in KNOWN_FAULTS else "INTERNAL"
         if code == "CANCELLED":
-            jobs.begin_cancelling(claim.job_id, claim.fence)
+            await self._io.run(
+                claim.fence, jobs.begin_cancelling, claim.job_id, claim.fence
+            )
             await self._finish_cancel(claim, already_stopped=True)
             return
         if code == "CLEANUP_UNVERIFIED":
@@ -825,7 +753,9 @@ class Dispatcher:
                 await self.container.runtime.finish(claim.fence, keep_warm=False)
             except Exception:
                 pass
-            jobs.fail(
+            await self._io.run(
+                claim.fence,
+                jobs.fail,
                 claim.job_id,
                 claim.fence,
                 code,
@@ -842,7 +772,9 @@ class Dispatcher:
             )
         except Exception:
             self._enter_quarantine()
-            jobs.fail(
+            await self._io.run(
+                claim.fence,
+                jobs.fail,
                 claim.job_id,
                 claim.fence,
                 "CLEANUP_UNVERIFIED",
@@ -855,7 +787,9 @@ class Dispatcher:
         if await asyncio.to_thread(jobs.state_of, claim.job_id) == "CANCELLING":
             # A user cancel that was persisted before this fault wins; only
             # CLEANUP_UNVERIFIED may override it.
-            jobs.finish_cancelled(claim.job_id, claim.fence)
+            await self._io.run(
+                claim.fence, jobs.finish_cancelled, claim.job_id, claim.fence
+            )
             return
         logger.error(
             "job failed job_id=%s code=%s elapsed=%.3f",
@@ -863,7 +797,9 @@ class Dispatcher:
             code,
             max(0.0, self.container.clock.monotonic() - claim.claimed_monotonic),
         )
-        jobs.fail(
+        await self._io.run(
+            claim.fence,
+            jobs.fail,
             claim.job_id,
             claim.fence,
             code,
@@ -883,7 +819,9 @@ class Dispatcher:
             )
         except Exception:
             self._enter_quarantine()
-            self.container.jobs.fail(
+            await self._io.run(
+                claim.fence,
+                self.container.jobs.fail,
                 claim.job_id,
                 claim.fence,
                 "CLEANUP_UNVERIFIED",
@@ -893,7 +831,12 @@ class Dispatcher:
             )
             self._quarantined_jobs.add(claim.job_id)
             return
-        self.container.jobs.finish_cancelled(claim.job_id, claim.fence)
+        await self._io.run(
+            claim.fence,
+            self.container.jobs.finish_cancelled,
+            claim.job_id,
+            claim.fence,
+        )
 
     async def _cancel_job(self, job_id: str, fence: str) -> None:
         """Settle one persisted cancel intent in its own task (T05).
@@ -915,7 +858,9 @@ class Dispatcher:
                 except TimeoutError:
                     task.cancel()
                     self._enter_quarantine()
-                    self.container.jobs.fail(
+                    await self._io.run(
+                        fence,
+                        self.container.jobs.fail,
                         job_id,
                         fence,
                         "CLEANUP_UNVERIFIED",
@@ -934,7 +879,9 @@ class Dispatcher:
                 )
             except Exception:
                 self._enter_quarantine()
-                self.container.jobs.fail(
+                await self._io.run(
+                    fence,
+                    self.container.jobs.fail,
                     job_id,
                     fence,
                     "CLEANUP_UNVERIFIED",
@@ -944,7 +891,9 @@ class Dispatcher:
                 )
                 self._quarantined_jobs.add(job_id)
                 return
-            self.container.jobs.finish_cancelled(job_id, fence)
+            await self._io.run(
+                fence, self.container.jobs.finish_cancelled, job_id, fence
+            )
         except asyncio.CancelledError:  # pragma: no cover - shutdown
             raise
         except Exception:  # pragma: no cover - defensive, sanitised

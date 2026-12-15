@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import os
 import re
@@ -20,6 +19,7 @@ from studio.api.deps import (
 )
 from studio.api.errors import ApiError
 from studio.core.container import Container
+from studio.core.storeio import IMPORT_IO
 from studio.storage.objects import ObjectStore, StorageError
 
 router = APIRouter(prefix="/v1", tags=["assets"])
@@ -161,7 +161,14 @@ async def import_asset(
     async with container.objects.upload_semaphore():
         path = await _receive_upload(request, container)
         try:
-            asset = await asyncio.to_thread(
+            # The import copies the upload into the object store and commits its
+            # row in a worker thread.  It is tracked by the composition root's
+            # shared store-I/O tracker so a cancelled request (whose thread
+            # cannot be cancelled) still finishes before the data root is handed
+            # to the next owner.  The upload temp is only removed after that
+            # thread really ended.
+            asset = await container.store_io.run(
+                IMPORT_IO,
                 container.assets.import_asset_file,
                 auth.principal,
                 project_id,
@@ -170,7 +177,9 @@ async def import_asset(
                 key,
             )
         finally:
-            container.objects.discard_upload(path)
+            container.store_io.cleanup(
+                IMPORT_IO, lambda: container.objects.discard_upload(path)
+            )
     return JSONResponse(
         asset, status_code=201, headers={"Location": f"/v1/assets/{asset['id']}"}
     )
