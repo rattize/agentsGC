@@ -36,6 +36,7 @@ import uvicorn
 
 from studio.api import fixtures
 from studio.app import create_app
+from tests.integration.recheck_support import AUDIO_MODEL, audio_http_server
 from tests.integration.support import (
     AGENT,
     OPERATOR,
@@ -695,3 +696,89 @@ def test_mcp_error_parity(tmp_path: Path) -> None:
             )
             assert unavailable.get("isError") is True
             assert _error_code(unavailable) == "MODEL_UNAVAILABLE"
+
+
+def test_mcp_get_model_publishes_the_observed_audio_maximum(tmp_path: Path) -> None:
+    """S06: a successful managed load reaches REST and MCP immediately.
+
+    The API is the real application with the real Stable Audio adapter, a fake
+    dedicated unit and a MockTransport upstream.  The stdio MCP server is the
+    real subprocess; ``get_model`` returns the REST document verbatim, so the
+    observed 3 s maximum/default must be visible over both surfaces without a
+    diagnostic ``GET /v1/backends``.
+    """
+
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
+    with audio_http_server(tmp_path) as server:
+        with mcp(server.base_url, token_path) as client:
+            client.initialize()
+            before = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert before["input_schema"]["properties"]["duration"]["maximum"] == 30.0
+
+            submitted = httpx.post(
+                f"{server.base_url}/v1/jobs",
+                headers={
+                    **OPERATOR,
+                    "Idempotency-Key": "s06-mcp-observed-capability",
+                },
+                json={
+                    "project_id": "demo",
+                    "model": {"id": AUDIO_MODEL, "version": "1"},
+                    "parameters": {"prompt": "mcp observed capability", "duration": 1},
+                },
+                timeout=30,
+            )
+            assert submitted.status_code == 202, submitted.text
+            job_id = submitted.json()["id"]
+            deadline = time.monotonic() + 30
+            job = submitted.json()
+            while job["state"] not in (
+                "SUCCEEDED",
+                "FAILED",
+                "CANCELLED",
+                "INTERRUPTED",
+            ):
+                assert time.monotonic() < deadline, job
+                time.sleep(0.05)
+                job = httpx.get(
+                    f"{server.base_url}/v1/jobs/{job_id}",
+                    headers=OPERATOR,
+                    timeout=30,
+                ).json()
+            assert job["state"] == "SUCCEEDED", job
+
+            rest = httpx.get(
+                f"{server.base_url}/v1/models/{AUDIO_MODEL}/1",
+                headers=OPERATOR,
+                timeout=30,
+            )
+            assert rest.status_code == 200, rest.text
+            mcp_model = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert mcp_model == rest.json()
+            duration = mcp_model["input_schema"]["properties"]["duration"]
+            assert duration["maximum"] == 3.0
+            assert duration["default"] == 3.0
+            assert duration["minimum"] <= duration["default"] <= duration["maximum"]
+
+            # Reading the capability over MCP does not probe the backend.
+            requests_after_job = len(server.upstream.requests)
+            again = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert again == mcp_model
+            assert len(server.upstream.requests) == requests_after_job

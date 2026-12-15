@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import struct
+import threading
+import time
 import zlib
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -162,6 +164,7 @@ class AudioStack:
     unit: FakeUnitController
     upstream: AudioUpstream
     adapter: Any
+    refusals: dict[str, Any]
 
 
 def _audio_config(
@@ -170,7 +173,10 @@ def _audio_config(
     token: str | None,
     binding: Mapping[str, str] | None,
     idle_seconds: float,
+    readiness_seconds: float | None = None,
+    endpoint: str = AUDIO_ENDPOINT,
 ) -> dict[str, Any]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     token_file = tmp_path / "stable-audio.token"
     if token is not None:
         token_file.write_text(token, encoding="utf-8")
@@ -184,19 +190,19 @@ def _audio_config(
             AUDIO_MODEL: {
                 "unit": AUDIO_UNIT,
                 "device_uuid": AUDIO_DEVICE,
-                "endpoint": AUDIO_ENDPOINT,
+                "endpoint": endpoint,
             }
         },
         **FAST_GRACE,
     }
     runtime_config["backends"][AUDIO_MODEL].update(dict(binding or {}))
     config = base_config(runtime=runtime_config)
-    config["profiles"]["mock"]["backends"][AUDIO_MODEL] = {
+    backend = {
         "type": "http",
         "enabled": True,
         "availability": "ready",
         "installation": "installed",
-        "base_url": AUDIO_ENDPOINT,
+        "base_url": endpoint,
         "unit": AUDIO_UNIT,
         "device_uuid": AUDIO_DEVICE,
         "token_file": str(token_file),
@@ -205,6 +211,9 @@ def _audio_config(
         "peak_vram_mib": 1024,
         "poll_interval_seconds": 0.001,
     }
+    if readiness_seconds is not None:
+        backend["readiness_seconds"] = readiness_seconds
+    config["profiles"]["mock"]["backends"][AUDIO_MODEL] = backend
     return config
 
 
@@ -215,11 +224,113 @@ def audio_stack(
     token: str | None = AUDIO_TOKEN,
     binding: Mapping[str, str] | None = None,
     idle_seconds: float = 0,
+    readiness_seconds: float | None = None,
+    service_token: str | None = None,
+    endpoint: str = AUDIO_ENDPOINT,
 ) -> Iterator[AudioStack]:
-    """Real app + runtime + Stable Audio adapter, fake unit and upstream."""
+    """Real app + runtime + Stable Audio adapter, fake unit and upstream.
+
+    ``service_token`` lets the fake upstream expect a different credential than
+    the adapter holds (an explicit 401), ``readiness_seconds`` configures the
+    bounded listener window and ``endpoint`` can be a non-loopback URL for the
+    ownership preflight cases.
+    """
 
     config = _audio_config(
-        tmp_path, token=token, binding=binding, idle_seconds=idle_seconds
+        tmp_path,
+        token=token,
+        binding=binding,
+        idle_seconds=idle_seconds,
+        readiness_seconds=readiness_seconds,
+        endpoint=endpoint,
+    )
+    app = create_app(
+        data_dir=tmp_path / "data",
+        config_path=write_config(tmp_path / "studio.yaml", config),
+        profile="mock",
+    )
+    container = app.state.container
+    unit = FakeUnitController(AUDIO_UNIT, active=True)
+    runtime = RuntimeService(
+        container.settings.runtime,
+        container.adapters,
+        units={AUDIO_UNIT: unit},
+        auto_monitor=False,
+    )
+    container.runtime = runtime
+    adapter = container.adapters[AUDIO_MODEL]
+    asyncio.run(adapter.aclose())
+    upstream = AudioUpstream(token=service_token or AUDIO_TOKEN)
+    refusals: dict[str, Any] = {
+        "armed": False,
+        "remaining": 0,
+        "attempted": threading.Event(),
+    }
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        if not unit.is_active():
+            raise httpx.ConnectError("fixture unit is stopped", request=request)
+        if (
+            refusals["armed"]
+            and refusals["remaining"] > 0
+            and request.url.path == "/health"
+        ):
+            refusals["remaining"] -= 1
+            refusals["attempted"].set()
+            raise httpx.ConnectError("fixture listener is still starting", request=request)
+        return upstream(request)
+
+    adapter._client = httpx.AsyncClient(
+        base_url=endpoint,
+        transport=httpx.MockTransport(transport),
+        trust_env=False,
+    )
+    try:
+        with TestClient(app) as api:
+            yield AudioStack(
+                api=api,
+                container=container,
+                runtime=runtime,
+                unit=unit,
+                upstream=upstream,
+                adapter=adapter,
+                refusals=refusals,
+            )
+    finally:
+        asyncio.run(adapter.aclose())
+
+
+@dataclass
+class AudioServer:
+    base_url: str
+    container: Any
+    runtime: RuntimeService
+    unit: FakeUnitController
+    upstream: AudioUpstream
+    adapter: Any
+
+
+@contextmanager
+def audio_http_server(
+    tmp_path: Path,
+    *,
+    readiness_seconds: float = 1.0,
+) -> Iterator[AudioServer]:
+    """A real uvicorn API with the managed audio fixture over loopback.
+
+    Used by the stdio MCP end-to-end test, which needs a real HTTP origin.  The
+    dedicated unit and the upstream service are the same fakes as
+    :func:`audio_stack`; no socket leaves loopback.
+    """
+
+    import uvicorn
+
+    config = _audio_config(
+        tmp_path,
+        token=AUDIO_TOKEN,
+        binding=None,
+        idle_seconds=0,
+        readiness_seconds=readiness_seconds,
     )
     app = create_app(
         data_dir=tmp_path / "data",
@@ -249,17 +360,34 @@ def audio_stack(
         transport=httpx.MockTransport(transport),
         trust_env=False,
     )
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+            lifespan="on",
+        )
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert server.started, "the managed audio API did not start"
+    port = server.servers[0].sockets[0].getsockname()[1]
     try:
-        with TestClient(app) as api:
-            yield AudioStack(
-                api=api,
-                container=container,
-                runtime=runtime,
-                unit=unit,
-                upstream=upstream,
-                adapter=adapter,
-            )
+        yield AudioServer(
+            base_url=f"http://127.0.0.1:{port}",
+            container=container,
+            runtime=runtime,
+            unit=unit,
+            upstream=upstream,
+            adapter=adapter,
+        )
     finally:
+        server.should_exit = True
+        thread.join(timeout=20)
         asyncio.run(adapter.aclose())
 
 
