@@ -23,6 +23,16 @@ class StoreLocked(RuntimeError):
     """Another process already owns this data root."""
 
 
+class StoreOwnershipLost(RuntimeError):
+    """A writer resumed after this Core released the data root.
+
+    ``asyncio.to_thread`` cannot be cancelled: a cancelled task leaves its OS
+    thread running.  A SQLite publication or a placement copy that resumes
+    after the hand-off must therefore abort instead of mutating the next
+    owner's store.  The message never carries a host path.
+    """
+
+
 def ensure_private_directory(path: Path) -> None:
     """Create ``path`` and force ``0700`` without relying on the umask."""
     Path(path).mkdir(parents=True, exist_ok=True)
@@ -72,3 +82,43 @@ class StoreLock:
 
     def __exit__(self, *exc_info: object) -> None:
         self.release()
+
+
+class StoreOwnership:
+    """Process-wide flag for the data-root ownership period.
+
+    The flag is activated only after the ``flock`` is held and deactivated
+    *before* it is released.  Every store-mutating boundary (the guarded
+    database transaction and, from W2, the object store's placement and staging
+    gates) calls :meth:`require`, so a worker thread that outlives the
+    shutdown cannot commit after the next owner acquired the root.
+
+    The object is intentionally tiny and thread-safe by construction: a single
+    boolean read/write is atomic under CPython and the only writers are the
+    lifecycle methods below.
+    """
+
+    def __init__(self) -> None:
+        self._owned = False
+
+    @property
+    def owned(self) -> bool:
+        """True while this Core holds the data-root lock."""
+
+        return self._owned
+
+    def activate(self) -> None:
+        """Mark the ownership period as open (called after ``flock``)."""
+
+        self._owned = True
+
+    def deactivate(self) -> None:
+        """Close the ownership period (called before ``LOCK_UN``)."""
+
+        self._owned = False
+
+    def require(self) -> None:
+        """Raise :class:`StoreOwnershipLost` unless the root is still owned."""
+
+        if not self._owned:
+            raise StoreOwnershipLost("the data store is no longer owned")

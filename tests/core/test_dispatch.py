@@ -108,6 +108,9 @@ async def test_gpu_head_of_line_blocking(tmp_path) -> None:
     dispatcher = container.dispatcher
 
     await dispatcher.tick()
+    # The GPU gate refresh and GPU lane scheduling run in a background tick so a
+    # held stop or slow status cannot block the CPU lane; await it here.
+    await dispatcher.drain()
     document = container.jobs.public(head)
     assert document["state"] == "QUEUED"
     assert document["wait_reason"] == "gpu_external"

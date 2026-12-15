@@ -10,12 +10,15 @@ systemd or network.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
+from studio.contracts.runtime import RuntimeFault
 from tests.backends.test_stable_audio_readiness import (
     MANAGED_MODEL,
     managed_audio_stack,
 )
+from tests.core.fakes import FakeAdapter, FakeRuntime, core_app, model_document
 from tests.integration.support import OPERATOR, submit_ok, wait_terminal
 
 MODEL_PATH = f"/v1/models/{MANAGED_MODEL}/1"
@@ -138,3 +141,125 @@ def test_capability_refresh_is_registry_only(tmp_path) -> None:
         assert len(stack.upstream.requests) == requests_after_job
         assert stack.unit.start_calls == starts_after_job
         assert len(stack.unit.stop_calls) == stops_after_job
+
+
+class _ObservedCapabilityAdapter(FakeAdapter):
+    """A CPU adapter that only advertises 3 s after a load observed it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.maximum = 30.0
+        self.loads = 0
+        self.health_calls = 0
+
+    def describe(self):
+        return (
+            model_document(
+                "fake-audio",
+                "audio",
+                ["wav"],
+                lane="cpu",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "prompt": {"type": "string"},
+                        "duration": {
+                            "type": "number",
+                            "minimum": 0.1,
+                            "default": self.maximum,
+                            "maximum": self.maximum,
+                        },
+                    },
+                    "required": ["prompt"],
+                    "additionalProperties": False,
+                },
+            ),
+        )
+
+    async def health(self) -> str:
+        self.health_calls += 1
+        return "ok"
+
+    async def load(self, plan) -> None:
+        self.loads += 1
+        # The service answered the qualification probe with a 3 s maximum.
+        self.maximum = 3.0
+
+
+class _LoadThenFailRuntime(FakeRuntime):
+    """Loads successfully, then fails the first generate (T04)."""
+
+    def __init__(self, adapter: _ObservedCapabilityAdapter) -> None:
+        super().__init__()
+        self.adapter = adapter
+        self.starts = 0
+
+    async def start(self) -> None:
+        self.starts += 1
+        await super().start()
+
+    async def execute(self, plan, emit):
+        await self.adapter.load(plan)
+        raise RuntimeFault("UPSTREAM_ERROR", "the upstream generation failed")
+
+
+def _drive(container) -> None:
+    async def run() -> None:
+        await container.dispatcher.tick()
+        await container.dispatcher.drain()
+
+    asyncio.run(run())
+
+
+def test_a_failed_generate_still_publishes_the_observed_maximum(tmp_path) -> None:
+    """A qualified load's capability is independent of the generate outcome."""
+    adapter = _ObservedCapabilityAdapter()
+    runtime = _LoadThenFailRuntime(adapter)
+    with core_app(tmp_path, runtime=runtime, adapter=adapter) as (client, container):
+        before = client.get("/v1/models/fake-audio/1", headers=OPERATOR)
+        assert before.status_code == 200, before.text
+        assert before.json()["input_schema"]["properties"]["duration"]["maximum"] == 30.0
+
+        accepted = client.post(
+            "/v1/jobs",
+            headers={**OPERATOR, "Idempotency-Key": "capability-failed-generate"},
+            json={
+                "project_id": "demo",
+                "model": {"id": "fake-audio", "version": "1"},
+                "parameters": {"prompt": "fails after load", "duration": 1},
+            },
+        )
+        assert accepted.status_code == 202, accepted.text
+        _drive(container)
+
+        final = client.get(f"/v1/jobs/{accepted.json()['id']}", headers=OPERATOR).json()
+        assert final["state"] == "FAILED"
+        assert final["error"]["code"] == "UPSTREAM_ERROR"
+        assert adapter.loads == 1
+
+        # The observed maximum reached REST even though the generate failed.
+        after = client.get("/v1/models/fake-audio/1", headers=OPERATOR)
+        assert after.status_code == 200, after.text
+        duration = after.json()["input_schema"]["properties"]["duration"]
+        assert duration["maximum"] == 3.0
+        assert duration["default"] == 3.0
+        declared = adapter.describe()[0]["input_schema"]["properties"]["duration"]
+        assert declared["maximum"] == duration["maximum"]
+
+        # No extra probe, unit action or start was needed to publish it.
+        assert adapter.health_calls == 1
+        assert runtime.starts == 1
+
+        # A request above the observed maximum is rejected at submit.
+        oversized = client.post(
+            "/v1/jobs",
+            headers={**OPERATOR, "Idempotency-Key": "capability-failed-oversized"},
+            json={
+                "project_id": "demo",
+                "model": {"id": "fake-audio", "version": "1"},
+                "parameters": {"prompt": "too long", "duration": 4},
+            },
+        )
+        assert oversized.status_code == 422, oversized.text
+        assert oversized.json()["code"] == "INVALID_INPUT"
+        assert adapter.loads == 1
