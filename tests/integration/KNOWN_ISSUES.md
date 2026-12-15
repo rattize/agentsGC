@@ -65,6 +65,16 @@ application defect while writing the regressions: every failure it observed on
 `58e1d50` is one of the recorded R01–R10 findings.  R10 was resolved by the
 maintainer's decision to enforce the declared `session` scope (see KI-4).
 
+## Recheck of `2f601bc` (S01–S09)
+
+The G1/G2/G3 corrections are integrated.  The independent diagnostic now prints
+the corrected outcomes but still aborts at its old-defect assertions, so its exit
+status is not acceptance.  S01–S09 are asserted by
+`tests/integration/test_recheck2_regressions.py` and the stdio MCP capability
+case in `tests/e2e/test_mcp_stdio.py`; the map is
+[RECHECK2_REGRESSIONS.md](RECHECK2_REGRESSIONS.md).  This QA package found no new
+application defect while writing those regressions.
+
 ## Flaky test observed during the F5 gate
 
 ### KI-5 — mixed collect/upload capacity assertion was over-specified (test defect, resolved)
