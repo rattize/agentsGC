@@ -1,4 +1,4 @@
-"""Process-local staging write gates (T02).
+"""Process-local staging write gates (T02) and the native worker boundary (U02).
 
 An adapter may only create ordinary files below the per-fence staging directory
 that Core handed it.  The staging tree is part of the durable store, so bytes an
@@ -13,23 +13,43 @@ the shared ledger *before* the write starts.  The gate raises
 :class:`studio.storage.objects.StorageError` ``DISK_FULL`` when the output would
 not fit, so the adapter never creates an over-budget file.
 
+A native child process cannot call :func:`staging_write`, so the same gate
+exposes :meth:`StagingSpawn.spawn`.  ``studio.backends.paths.spawn_worker`` is
+the supported boundary for a worker that must write below ``plan.staging``
+directly: it asks the gate to reserve the worker's whole output quota, starts
+the child with a file-size limit and its own process group, and watches the
+staging tree while it runs.  The gate hides the native tree from ``usage()``
+while the quota is reserved, so ``usage() + reserved_bytes`` accounts for the
+worker exactly once.  A worker that starts a process without going through
+:func:`spawn_worker` is still charged by ``usage()`` after the fact (and
+rejected at collection), but it is not stopped while it runs.
+
+One native worker may own a fence at a time, and it is exclusive with
+:func:`staging_write`: while the worker's quota hides the fence from
+``usage()``, an in-process gated write to the same fence is refused instead of
+being settled into a tree the ledger cannot see.  Write sidecars before or
+after the worker, not while it runs.
+
 The registry is process-local and keyed by the resolved directory, so two
 ``ObjectStore`` instances that share a root do not share reservations (the
 store ledger itself is per process).  When no gate is registered -- a fake
 adapter, a unit test with a bare temporary directory, or a runtime that builds
 its own staging tree -- :func:`staging_write` is a no-op and the caller writes
-directly to the target.
+directly to the target, and :func:`spawn_worker` delegates to
+``asyncio.create_subprocess_exec`` unchanged.
 """
 
 from __future__ import annotations
 
 import threading
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Iterator, Protocol
 
 __all__ = [
     "StagingGate",
+    "StagingSpawn",
     "StagingWrite",
     "register_staging_limit",
     "staging_limit",
@@ -53,6 +73,20 @@ class StagingWrite(Protocol):
     path: Path
 
     def commit(self, target: Path) -> None: ...
+
+
+class StagingSpawn(Protocol):
+    """The native-worker half of a staging gate.
+
+    ``spawn`` reserves the worker's output quota, starts ``argv`` as a new
+    session/process group with ``RLIMIT_FSIZE`` set to that quota, and returns a
+    process-like wrapper.  The wrapper's ``wait``/``communicate`` settle the
+    reservation and raise
+    :class:`studio.contracts.runtime.RuntimeFault` ``DISK_FULL`` when the child
+    hit the quota.  Only one native worker may run per staging fence at a time.
+    """
+
+    async def spawn(self, argv: Sequence[str], **kwargs: object) -> object: ...
 
 
 class StagingGate(Protocol):

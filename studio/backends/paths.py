@@ -4,24 +4,43 @@ Adapters may only create ordinary files below ``plan.staging``.  The runtime
 creates one staging directory per fence; the adapter treats that directory as
 the root of its private workspace and returns relative paths to Core.
 
-``write_artifact`` is also the staging write boundary: the store registers a
-budget gate for the fence (see :mod:`studio.storage.staging`), so the bytes are
-reserved against ``limits.store_bytes`` before the first one is written.  A
-worker that bypasses this helper writes into staging without a reservation;
-Core still charges the bytes when it walks the tree, but only after they exist.
+``write_artifact`` is the in-process staging write boundary: the store
+registers a budget gate for the fence (see :mod:`studio.storage.staging`), so
+the bytes are reserved against ``limits.store_bytes`` before the first one is
+written.
+
+``spawn_worker`` is the supported boundary for a worker that must write below
+``plan.staging`` directly from a native child process.  It looks up the same
+gate and asks it to reserve the worker's whole output quota before the child
+starts; the child runs with ``RLIMIT_FSIZE`` equal to that quota in its own
+session/process group, and the gate monitors the staging tree while it runs.
+The returned process wrapper settles the reservation on ``wait``/
+``communicate`` and raises ``RuntimeFault("DISK_FULL", ...)`` when the worker
+hit the quota.  One native worker owns a fence at a time; while it runs, a
+``write_artifact`` to the same fence is refused rather than settled into a
+tree the ledger cannot see.  With no gate registered (a fake plan or a bare
+temporary directory) both helpers degrade to a direct write and to
+``asyncio.create_subprocess_exec`` unchanged.
+
+A worker that starts a process without going through ``spawn_worker`` writes
+into staging without a reservation; Core still charges the bytes when it walks
+the tree, but only after they exist.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from studio.contracts.runtime import RuntimeFault
 from studio.storage.objects import StorageError
-from studio.storage.staging import staging_write
+from studio.storage.staging import staging_limit, staging_write
 
-__all__ = ["artifact_sha256", "write_artifact"]
+__all__ = ["artifact_sha256", "spawn_worker", "write_artifact"]
 
 
 def artifact_sha256(data: bytes) -> str:
@@ -83,3 +102,34 @@ def write_artifact(staging: Path, relative_path: str, data: bytes) -> Path:
     except StorageError as exc:
         raise RuntimeFault(exc.code, exc.public_message) from None
     return target
+
+
+async def spawn_worker(
+    staging: Path, argv: Sequence[str], **kwargs: Any
+) -> Any:
+    """Start a native worker that may write directly below ``staging``.
+
+    This is the supported native boundary.  When a staging gate is registered
+    for ``staging`` (``ObjectStore.new_staging`` registers one per fence), the
+    gate reserves the worker's whole output quota, starts ``argv`` in a new
+    session/process group with ``RLIMIT_FSIZE`` equal to that quota, and
+    returns a process wrapper whose ``wait``/``communicate`` settle the
+    reservation.  The wrapper raises ``RuntimeFault("DISK_FULL", ...)`` if the
+    child was killed or the staging tree passed the quota, and it kills the
+    group and releases the reservation on cancellation or exception.
+
+    Without a gate (fake plans, unit tests) this is exactly
+    ``asyncio.create_subprocess_exec(*argv, **kwargs)``.
+
+    The gate owns ``start_new_session`` and the resource limits: passing
+    ``preexec_fn`` is rejected.  Only one native worker may run per staging
+    fence at a time.
+    """
+    gate = staging_limit(staging)
+    spawn = getattr(gate, "spawn", None) if gate is not None else None
+    if spawn is None:
+        return await asyncio.create_subprocess_exec(*argv, **kwargs)
+    try:
+        return await spawn(argv, **kwargs)
+    except StorageError as exc:
+        raise RuntimeFault(exc.code, exc.public_message) from None
