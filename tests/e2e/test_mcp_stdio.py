@@ -899,3 +899,195 @@ def test_mcp_get_model_publishes_the_observed_audio_maximum(tmp_path: Path) -> N
             )
             assert again == mcp_model
             assert len(server.upstream.requests) == requests_after_job
+
+
+# ---------------------------------------------------------------------------
+# U04 — a degraded re-probe cannot widen the qualified bound over REST or MCP
+# ---------------------------------------------------------------------------
+def _rest_model(base_url: str) -> dict[str, Any]:
+    response = httpx.get(
+        f"{base_url}/v1/models/{AUDIO_MODEL}/1", headers=OPERATOR, timeout=30
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _post_audio(base_url: str, key: str, *, duration: float):
+    return httpx.post(
+        f"{base_url}/v1/jobs",
+        headers={**OPERATOR, "Idempotency-Key": key},
+        json={
+            "project_id": "demo",
+            "model": {"id": AUDIO_MODEL, "version": "1"},
+            "parameters": {"prompt": "recheck4 mcp", "duration": duration},
+        },
+        timeout=30,
+    )
+
+
+def _poll_rest_job(base_url: str, job_id: str, *, timeout: float = 30.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    job: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        response = httpx.get(
+            f"{base_url}/v1/jobs/{job_id}", headers=OPERATOR, timeout=30
+        )
+        assert response.status_code == 200, response.text
+        job = response.json()
+        if job["state"] in ("SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not finish; last={job}")
+
+
+def test_mcp_keeps_the_qualified_bound_when_a_reprobe_is_degraded(
+    tmp_path: Path,
+) -> None:
+    """Qualify 3 s, then health 20 s + catalogue 503: REST and MCP stay 3/3."""
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
+    with audio_http_server(tmp_path) as server:
+        # A real managed load qualifies the service's observed 3 s bound.
+        submitted = _post_audio(server.base_url, "u04-mcp-qualify", duration=1)
+        assert submitted.status_code == 202, submitted.text
+        job = _poll_rest_job(server.base_url, submitted.json()["id"])
+        assert job["state"] == "SUCCEEDED", job
+        rest = _rest_model(server.base_url)
+        assert (
+            rest["input_schema"]["properties"]["duration"]["maximum"],
+            rest["input_schema"]["properties"]["duration"]["default"],
+        ) == (3.0, 3.0)
+        assert server.unit.start_calls == 1
+
+        healthy_four = _post_audio(server.base_url, "u04-mcp-healthy-4s", duration=4)
+        assert healthy_four.status_code == 422, healthy_four.text
+        assert healthy_four.json()["code"] == "INVALID_INPUT"
+
+        # /health now reports 20 s but the catalogue is 503.
+        transport = server.adapter.client._transport
+        respond = transport.handler
+        failing = {"catalogue": True}
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            if failing["catalogue"] and request.url.path == "/models":
+                return httpx.Response(503, json={"detail": "catalogue unavailable"})
+            return respond(request)
+
+        transport.handler = reply
+        server.upstream.max_duration = 20
+        diagnostic = httpx.get(f"{server.base_url}/v1/backends", headers=OPERATOR, timeout=30)
+        assert diagnostic.status_code == 200, diagnostic.text
+        degraded_rest = _rest_model(server.base_url)
+        assert (
+            degraded_rest["input_schema"]["properties"]["duration"]["maximum"],
+            degraded_rest["input_schema"]["properties"]["duration"]["default"],
+        ) == (3.0, 3.0)
+
+        with mcp(server.base_url, token_path) as client:
+            client.initialize()
+            requests_before = len(server.upstream.requests)
+            degraded_mcp = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert degraded_mcp == degraded_rest
+            duration = degraded_mcp["input_schema"]["properties"]["duration"]
+            assert (duration["maximum"], duration["default"]) == (3.0, 3.0)
+            # Reading the capability is a local registry read: no probe.
+            assert len(server.upstream.requests) == requests_before
+
+            rejected = _post_audio(
+                server.base_url, "u04-mcp-degraded-4s", duration=4
+            )
+            assert rejected.status_code == 503, rejected.text
+            assert rejected.json()["code"] == "MODEL_UNAVAILABLE"
+            assert server.unit.start_calls == 1
+            paths = [request.url.path for request in server.upstream.requests]
+            assert paths.count("/models/load") == 1
+            assert paths.count("/audio/generate") == 1
+
+            # A fully ok re-probe publishes the observed 20 s together.
+            failing["catalogue"] = False
+            diagnostic = httpx.get(
+                f"{server.base_url}/v1/backends", headers=OPERATOR, timeout=30
+            )
+            assert diagnostic.status_code == 200, diagnostic.text
+            published_rest = _rest_model(server.base_url)
+            published_duration = published_rest["input_schema"]["properties"][
+                "duration"
+            ]
+            assert (published_duration["maximum"], published_duration["default"]) == (
+                20.0,
+                10.0,
+            )
+            published_mcp = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert published_mcp == published_rest
+            published_duration = published_mcp["input_schema"]["properties"]["duration"]
+            assert (published_duration["maximum"], published_duration["default"]) == (
+                20.0,
+                10.0,
+            )
+            assert server.unit.start_calls == 1
+
+            # Four seconds is accepted only once the wider bound is qualified.
+            accepted = _post_audio(
+                server.base_url, "u04-mcp-qualified-4s", duration=4
+            )
+            assert accepted.status_code == 202, accepted.text
+            accepted_job = _poll_rest_job(server.base_url, accepted.json()["id"])
+            assert accepted_job["state"] == "SUCCEEDED", accepted_job
+
+
+def test_mcp_reports_the_configured_bound_after_a_failed_load(tmp_path: Path) -> None:
+    """A failed load keeps 30 s unqualified over REST and the real stdio MCP."""
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
+    with audio_http_server(tmp_path) as server:
+        server.upstream.fail_load = True
+        with mcp(server.base_url, token_path) as client:
+            client.initialize()
+            before = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert before["input_schema"]["properties"]["duration"]["maximum"] == 30.0
+
+            submitted = _post_audio(server.base_url, "u04-mcp-failed-load", duration=1)
+            assert submitted.status_code == 202, submitted.text
+            job = _poll_rest_job(server.base_url, submitted.json()["id"])
+            assert job["state"] == "FAILED", job
+            assert job["error"]["code"] == "UPSTREAM_ERROR"
+            assert job["artifact_ids"] == []
+
+            rest = _rest_model(server.base_url)
+            duration = rest["input_schema"]["properties"]["duration"]
+            assert (duration["maximum"], duration["default"]) == (30.0, 10.0)
+            mcp_model = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                ),
+                "get_model",
+            )
+            assert mcp_model == rest
+            duration = mcp_model["input_schema"]["properties"]["duration"]
+            assert (duration["maximum"], duration["default"]) == (30.0, 10.0)
+            assert server.adapter.qualified is False
+
+            paths = [request.url.path for request in server.upstream.requests]
+            assert "/audio/generate" not in paths
+            accepted = _post_audio(
+                server.base_url, "u04-mcp-unqualified-4s", duration=4
+            )
+            assert accepted.status_code == 202, accepted.text
+            assert server.unit.start_calls == 1
