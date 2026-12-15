@@ -28,6 +28,13 @@ FILENAME_PATTERN = re.compile(r"^[^/\\\x00-\x1f\x7f]{1,120}$")
 TAG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SAFE_NAME = re.compile(r"[\x00-\x1f\x7f/\\\"]")
 
+#: Roles allowed on a published artifact (contracts/schemas/types.json Asset).
+ARTIFACT_ROLES = frozenset({"source", "derived", "preview"})
+#: Preview kinds allowed on a ``role="preview"`` artifact (``Preview.kind``).
+PREVIEW_KINDS = frozenset(
+    {"image", "waveform", "spectrogram", "contact_sheet", "turntable", "mesh", "voxel"}
+)
+
 
 @dataclass(frozen=True)
 class ContentInfo:
@@ -41,6 +48,45 @@ class ContentInfo:
 
 class CommitConflict(Exception):
     """The success CAS lost against a concurrent cancellation."""
+
+
+class ArtifactInvalid(Exception):
+    """The adapter result cannot satisfy the published Asset/Job contract."""
+
+
+def validate_collected_artifacts(collected: Sequence[CollectedArtifact]) -> None:
+    """Reject a result that cannot be published as a contract-valid Job.
+
+    The whole result is checked before the publication transaction, so a
+    preview-only or otherwise malformed output leaves zero asset rows and zero
+    published bytes.  Unknown parent paths stay tolerated and audited exactly as
+    before; only the shape of the reference and the presence of at least one
+    non-preview artifact are enforced here.
+    """
+    if not collected:
+        raise ArtifactInvalid("the runtime produced no artifacts")
+    paths = {artifact.relative_path for artifact in collected}
+    non_preview = 0
+    for artifact in collected:
+        role = artifact.role
+        if role not in ARTIFACT_ROLES:
+            raise ArtifactInvalid("an artifact role is not valid")
+        if role == "preview":
+            if artifact.preview_kind not in PREVIEW_KINDS:
+                raise ArtifactInvalid("a preview kind is not valid")
+            if not artifact.parents:
+                raise ArtifactInvalid("a preview has no parent")
+            if any(parent not in paths for parent in artifact.parents):
+                raise ArtifactInvalid("a preview parent is not part of the result")
+        else:
+            if artifact.preview_kind is not None:
+                raise ArtifactInvalid("a non-preview artifact declares a preview kind")
+            non_preview += 1
+        for parent in artifact.parents:
+            if not parent or parent == artifact.relative_path:
+                raise ArtifactInvalid("an artifact parent reference is not valid")
+    if non_preview == 0:
+        raise ArtifactInvalid("the runtime produced only preview artifacts")
 
 
 def normalise_filename(filename: str) -> str:
@@ -652,6 +698,8 @@ class AssetRepository:
         collected: Sequence[CollectedArtifact],
         deadline_monotonic: float | None = None,
     ) -> list[dict[str, Any]]:
+        validate_collected_artifacts(collected)
+
         def guard() -> None:
             # The claim deadline must survive the wait for SQLite's writer
             # lock: check once the lock is held and again just before COMMIT.

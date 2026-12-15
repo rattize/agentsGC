@@ -13,7 +13,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from studio.contracts.runtime import Progress, Result, RuntimeFault
-from studio.core.assets import CommitConflict
+from studio.core.assets import ArtifactInvalid, CommitConflict
 from studio.core.db import CommitExpired
 from studio.core.jobs import Claim
 from studio.storage.objects import StorageError
@@ -393,6 +393,12 @@ class Dispatcher:
             # existing TIMEOUT path (a persisted cancel still wins there).
             self.container.objects.discard(collected)
             await self._expire(claim, started=True)
+            return
+        except ArtifactInvalid:
+            self.container.objects.discard(collected)
+            await self._fault(
+                claim, RuntimeFault("ARTIFACT_INVALID", "The artifacts are not valid")
+            )
             return
         except CommitConflict:
             self.container.objects.discard(collected)
