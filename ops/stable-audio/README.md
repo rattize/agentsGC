@@ -71,6 +71,16 @@ Runtime and Core must consume these values at startup:
 The example configuration sets all four keys.  The adapter factory itself does
 not start, stop or inspect the unit; that remains Runtime's responsibility.
 
+Core cross-checks the adapter declaration at startup
+(`Container.validate_backend_bindings()`): the configured `unit` (from
+`runtime.units`/`runtime.backends`) must equal the adapter's declared `unit`, and
+the configured `device_uuid`/`endpoint` must equal the declared GPU UUID and
+`base_url`.  On any mismatch the complete set of invalid backend ids is
+recorded, `Runtime.start()` is **not** called (no start, stop, reclaim or cgroup
+query), the invalid adapter is never probed, its models are advertised as
+`unhealthy` without a network request, and the CPU control plane keeps serving.
+`GET /v1/backends` never probes an invalid backend either.
+
 ## Readiness, limits and health (CS-13)
 
 `health()` performs two authenticated reads and never starts inference:
@@ -87,7 +97,33 @@ not start, stop or inspect the unit; that remains Runtime's responsibility.
 `POST /models/load` when the catalogue is empty, the model is uncached or the
 revision differs.  `describe()` never performs I/O and advertises
 `duration.maximum = min(30, configured service_max_duration, observed
-service_max_duration)`; before health has run it uses the configured value.
+service_max_duration)`; before health has run it uses the configured value.  The
+advertised `duration.default` is clamped into `[minimum, maximum]`, so a service
+limit below the contract default (for example 3 s) is published consistently to
+REST and MCP (MCP reads the REST catalogue).
+
+### Cold start
+
+A configured/installed/ready model whose dedicated unit is **stopped** is a
+valid cold state.  The adapter exposes `cold_start_ready()` as local proof only:
+the backend is enabled, has a dedicated `unit` and `base_url`, readable
+credentials and a pinned `model_revision`.  It performs no network I/O and never
+starts a unit.  Core combines this proof with the probe:
+
+| Declared | Probe | Cold-start proof | Advertised |
+|---|---|---|---|
+| `ready` | `ok` | any | `ready` |
+| `ready` | `offline` | true | `ready` (submit is accepted; Runtime starts the unit once) |
+| `ready` | `offline` | false | `unhealthy` (503 before any unit action) |
+| `ready` | `degraded` | any | `unhealthy` (503) |
+| not `ready` | any | any | unchanged |
+
+A submit that cannot possibly cold-start (disabled backend, missing credentials,
+no dedicated unit, invalid binding) is rejected with `503 MODEL_UNAVAILABLE`
+instead of accepting a job that fails later.  A transiently stopped unit is not
+a rejection.  After `GET /v1/backends` observes a recovered service, the registry
+is refreshed so `/v1/models`, submit and MCP see the current availability and
+capability schema immediately.
 
 After `health()`/`load()`, `adapter.last_health` is a mapping (or `None`):
 
@@ -101,9 +137,12 @@ After `health()`/`load()`, `adapter.last_health` is a mapping (or `None`):
 | `model` | matched upstream model name |
 | `repo` | matched upstream repository |
 
-Core should read `last_health` after the startup probe and downgrade an
-unhealthy model (for example to `unavailable`/`unqualified`) instead of
-treating the configured `availability: ready` as live readiness.
+Core reads the probe result (via `adapter.health()`/`last_health`) after the
+startup probe and applies it to the registry: a genuinely unhealthy model is
+downgraded and a recovered one becomes `ready` again without a restart.  The
+dynamic refresh never changes the registration-time execution document or its
+digest, so a queued job is not invalidated by an observed `maximum`/`default`
+change.
 
 ## Enabling
 
@@ -126,6 +165,7 @@ treating the configured `availability: ready` as live readiness.
 | Studio action | Upstream calls |
 |---|---|
 | `describe` | none (configuration only; never starts inference) |
+| `cold_start_ready` | none (enabled/unit/endpoint/credentials/revision only) |
 | `health` | `GET /health`, `GET /models` with the bearer token; verifies CUDA, cache, repo and revision |
 | `load` | `GET /health`, `GET /models`, then `POST /models/load` |
 | `run` | exactly one `POST /audio/generate`, then `GET /jobs/{id}` polling |
