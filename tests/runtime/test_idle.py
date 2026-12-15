@@ -306,6 +306,9 @@ async def test_idle_stop_and_admission_share_one_boundary(tmp_path: Path) -> Non
 async def test_external_compute_stops_a_warm_worker(tmp_path: Path) -> None:
     harness = await make_harness(tmp_path).start()
     try:
+        # A real managed worker has a cgroup PID, so its attribution is known
+        # and an unrelated external PID can be told apart (R04).
+        harness.unit.add_pids(1111)
         plan = fake_plan()
         await harness.runtime.execute(plan, noop_emit)
         await harness.runtime.finish(plan.fence, keep_warm=True)
@@ -399,6 +402,7 @@ async def test_hot_gpu_is_not_kept_warm(tmp_path: Path) -> None:
 async def test_external_compute_at_finish_is_not_kept_warm(tmp_path: Path) -> None:
     harness = await make_harness(tmp_path).start()
     try:
+        harness.unit.add_pids(1111)
         plan = fake_plan()
         await harness.runtime.execute(plan, noop_emit)
         harness.observer.add_compute_pid(777)

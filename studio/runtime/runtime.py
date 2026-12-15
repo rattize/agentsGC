@@ -77,6 +77,7 @@ MONITOR_STOP_TIMEOUT_SECONDS = 1.0
 PARTIAL_START_CANCEL_RETRIES = 5
 
 CLEANUP_UNVERIFIED_MESSAGE = "Worker cleanup could not be verified"
+ADMISSION_WITHDRAWN_MESSAGE = "GPU admission conditions changed; the job was not started"
 CANCELLED_MESSAGE = "Job was cancelled"
 TIMEOUT_MESSAGE = "Job exceeded its deadline"
 OOM_MESSAGE = "The GPU ran out of memory"
@@ -487,16 +488,53 @@ class RuntimeService:
             return False
         return sample.temperature_c > self._required_settings().thermal_limit_c
 
+    def _note_attribution(self, worker: Worker, pids: Sequence[int]) -> None:
+        """Record PIDs a successful cgroup read proved belong to the worker.
+
+        An empty read is *not* proof of attribution: the worker may still own a
+        compute context the cgroup did not expose.  Only a non-empty successful
+        observation raises ``attribution_known``.
+        """
+
+        known = frozenset(int(pid) for pid in pids)
+        if not known:
+            return
+        worker.pids = worker.pids | known
+        worker.attribution_known = True
+
+    def _observe_attribution(
+        self, worker: Worker, unit: UnitController, *, inactive_is_clean: bool = False
+    ) -> None:
+        try:
+            pids = tuple(int(pid) for pid in unit.cgroup_pids())
+        except Exception:
+            # A failed query is unknown, never "no PIDs".
+            return
+        if pids:
+            self._note_attribution(worker, pids)
+            return
+        if not inactive_is_clean:
+            return
+        try:
+            if not bool(unit.is_active()):
+                # The unit was provably inactive before the stop: nothing was
+                # running under it, so any residual compute is external and can
+                # be told apart.  An *active* empty cgroup stays unknown.
+                worker.attribution_known = True
+        except Exception:
+            # An unreadable state is unknown, not a clean attribution.
+            return
+
     def _managed_pids(self) -> frozenset[int]:
         worker = self._worker
         if worker is None:
             return frozenset()
-        pids = set(worker.pids)
         try:
-            pids.update(int(pid) for pid in self._unit_by_name(worker.unit_name).cgroup_pids())
+            pids = tuple(int(pid) for pid in self._unit_by_name(worker.unit_name).cgroup_pids())
         except Exception:
-            pass
-        return frozenset(pids)
+            return worker.pids
+        self._note_attribution(worker, pids)
+        return worker.pids
 
     def _external_count(self, sample: Sample | None) -> int | None:
         """``None`` means the compute state is unknown; never read it as zero."""
@@ -616,12 +654,35 @@ class RuntimeService:
                     if not await self._stop_worker(worker, reason=label):
                         return "gpu_quarantined"
                     sample = await self._observe()
-                    reason = self._admission_block(sample)
-                    if reason is not None:
-                        return reason
-            if not self._fits(plan, sample):
-                return "gpu_memory"
-            return None
+            return self._admission_decision(plan, sample)
+
+    def _admission_decision(self, plan: Plan, sample: Sample | None) -> WaitReason | None:
+        """The full admission gate, shared by ``admit`` and ``execute`` (R03).
+
+        ``execute`` must reach the same conclusion as ``admit`` immediately
+        before it starts or reuses a worker; anything else lets a condition that
+        collapsed between the two calls slip through.
+        """
+
+        reason = self._admission_block(sample)
+        if reason is not None:
+            return reason
+        if not self._fits(plan, sample):
+            return "gpu_memory"
+        return None
+
+    def _withdraw_admission(self, reason: WaitReason) -> RuntimeFault:
+        """Refuse a start/reuse whose admission condition collapsed.
+
+        The frozen contract has no wait-reason fault code, so the Runtime returns
+        a sanitised ``INTERNAL`` fault *before* touching the unit or adapter.
+        Core re-checks ``admit`` immediately before ``execute``; the interface
+        for requeueing is reported to the Core owner instead of inventing a
+        contract code here.
+        """
+
+        self._record(f"admission withdrawn: {reason}")
+        return RuntimeFault("INTERNAL", ADMISSION_WITHDRAWN_MESSAGE)
 
     def _admission_block(self, sample: Sample | None) -> WaitReason | None:
         if self._quarantined:
@@ -745,6 +806,9 @@ class RuntimeService:
                 if not await self._stop_worker(worker, reason="unhealthy worker"):
                     raise RuntimeFault("CLEANUP_UNVERIFIED", CLEANUP_UNVERIFIED_MESSAGE)
                 worker = None
+                sample = await self._observe()
+                if self._offline or not self._evidence_ok(sample):
+                    raise RuntimeFault("INTERNAL", UNAVAILABLE_MESSAGE)
             if worker is not None and worker.fence is None:
                 expired = self._idle_expired(worker)
                 if expired or worker.reuse_key != plan.reuse_key:
@@ -752,15 +816,24 @@ class RuntimeService:
                     if not await self._stop_worker(worker, reason=label):
                         raise RuntimeFault("CLEANUP_UNVERIFIED", CLEANUP_UNVERIFIED_MESSAGE)
                     worker = None
+                    # Re-apply admission on the sample taken *after* the stale
+                    # worker was reclaimed (R03).
                     sample = await self._observe()
                     if self._offline or not self._evidence_ok(sample):
                         raise RuntimeFault("INTERNAL", UNAVAILABLE_MESSAGE)
-            if (
+            warm = (
                 worker is not None
                 and worker.fence is None
                 and worker.healthy
                 and worker.reuse_key == plan.reuse_key
-            ):
+                and not self._idle_expired(worker)
+            )
+            if warm:
+                # R03: a warm reuse is admitted only by the latest observation.
+                assert worker is not None
+                reason = self._admission_decision(plan, sample)
+                if reason is not None:
+                    raise self._withdraw_admission(reason)
                 worker.fence = plan.fence
                 worker.last_fence = plan.fence
                 worker.job_id = plan.job_id
@@ -774,6 +847,15 @@ class RuntimeService:
                         fence.phase = gpu.FAILED
                     fence.keep_warm_forbidden = True
                     raise RuntimeFault("CLEANUP_UNVERIFIED", CLEANUP_UNVERIFIED_MESSAGE)
+                worker = None
+                # The cold start is decided on this exact fresh sample: never on
+                # an older ``_last_sample`` (R03).
+                sample = await self._observe()
+                if self._offline or not self._evidence_ok(sample):
+                    raise RuntimeFault("INTERNAL", UNAVAILABLE_MESSAGE)
+                reason = self._admission_decision(plan, sample)
+                if reason is not None:
+                    raise self._withdraw_admission(reason)
                 # The binding name is the key of ``self._units`` (a controller's
                 # own ``name`` may differ for an injected fake).
                 binding = self._require_gpu_binding(plan.backend_id)
@@ -791,18 +873,15 @@ class RuntimeService:
                 # raises, hangs or is cancelled the reference is never dropped.
                 self._worker = worker
                 cold = True
+                # The resident estimate is measured against the free memory
+                # *before this generation loaded*; a warm reuse must not
+                # overwrite it with an already-resident sample.
+                worker.pre_load_free_mib = sample.free_mib
                 try:
                     await self._unit_start(unit)
                 except BaseException as exc:
                     start_failure = exc
             if start_failure is None:
-                if cold:
-                    # The resident estimate is measured against the free memory
-                    # *before this generation loaded*; a warm reuse must not
-                    # overwrite it with an already-resident sample.
-                    worker.pre_load_free_mib = (
-                        self._last_sample.free_mib if self._last_sample is not None else None
-                    )
                 async with fence.lock:
                     fence.worker_generation = worker.generation
                     fence.phase = gpu.LOADING if cold else gpu.RUNNING
@@ -1153,12 +1232,10 @@ class RuntimeService:
         worker.idle_deadline = None
         worker.job_id = None
         self._record(reason)
-        try:
-            # Union with the PIDs seen earlier: a failed query must not erase the
-            # attribution we already have.
-            worker.pids = worker.pids | frozenset(int(pid) for pid in unit.cgroup_pids())
-        except Exception:
-            pass
+        # Keep the union of PIDs seen earlier: a failed query must not erase the
+        # attribution we already have, and only a non-empty successful read is
+        # proof (R04).
+        self._observe_attribution(worker, unit, inactive_is_clean=True)
         try:
             await self._unit_stop(unit)
         except Exception:
@@ -1178,12 +1255,17 @@ class RuntimeService:
         return True
 
     async def _verify(self, unit: UnitController, worker: Worker) -> bool:
-        """Explicitly inactive unit + empty recursive cgroup + no attributed context.
+        """Explicitly inactive unit + empty recursive cgroup + no residual context.
 
         The unit state is polled every 100 ms for at most ``recovery_grace``
         seconds; NVML is re-sampled at most five times in that window so a real
         host is not hammered with ``nvidia-smi`` calls.  Unknown evidence is
         never accepted as proof.
+
+        A surviving compute context is only excused when the pre-stop cgroup
+        read *proved* which PIDs belonged to this worker and the residual PIDs
+        are disjoint from them.  An empty/unknown attribution therefore cannot
+        turn a leaked context into a successful stop (R04).
         """
 
         grace = self._required_settings().recovery_grace_seconds
@@ -1200,12 +1282,12 @@ class RuntimeService:
                 pids = None
             if stopped and pids == () and (index % sample_every == 0 or index == attempts - 1):
                 sample = await self._observe()
-                if (
-                    sample is not None
-                    and sample.compute_pids is not None
-                    and sample.compute_pids.isdisjoint(worker.pids)
-                ):
-                    return True
+                if sample is not None and sample.compute_pids is not None:
+                    residual = sample.compute_pids
+                    if not residual:
+                        return True
+                    if worker.attribution_known and residual.isdisjoint(worker.pids):
+                        return True
             if index + 1 < attempts:
                 await asyncio.sleep(VERIFY_POLL_SECONDS)
         return False
@@ -1214,10 +1296,7 @@ class RuntimeService:
         ok = True
         for name, unit in list(self._units.items()):
             worker = Worker(reuse_key="", generation=self._generation, unit_name=name)
-            try:
-                worker.pids = frozenset(int(pid) for pid in unit.cgroup_pids())
-            except Exception:
-                pass
+            self._observe_attribution(worker, unit, inactive_is_clean=True)
             try:
                 await self._unit_stop(unit)
             except Exception:

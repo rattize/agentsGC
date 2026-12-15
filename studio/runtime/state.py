@@ -57,6 +57,14 @@ class Worker:
     resident_mib: int | None = None
     pre_load_free_mib: int | None = None
     pids: frozenset[int] = field(default_factory=frozenset)
+    #: Attribution is complete enough to judge residual compute.  True when a
+    #: successful *non-empty* cgroup read proved which PIDs belong to this
+    #: worker, or when the unit was already provably inactive before the stop
+    #: (nothing ran, so residual compute is external).  A failed or
+    #: empty-while-active read is not proof (CS-02/R04): surviving compute may
+    #: only be excused when attribution is known and the residual PIDs are
+    #: disjoint from ``pids``.
+    attribution_known: bool = False
     healthy: bool = True
     #: The start was requested but never acknowledged: the unit may be running.
     uncertain: bool = False
