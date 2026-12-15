@@ -803,6 +803,7 @@ class RuntimeService:
             job_id=plan.job_id,
             backend_id=plan.backend_id,
             reuse_key=plan.reuse_key,
+            lane=plan.lane,
         )
         # Keep the per-fence map bounded in a long-running Core.
         self._fences.prune()
@@ -1200,21 +1201,27 @@ class RuntimeService:
                 )
             except Exception:
                 pass
-        async with self._gpu_lock:
-            worker = self._worker
-            if worker is not None and worker.fence == fence:
-                reclaimed = await self._stop_worker(worker, reason="cancel requested")
-                if not reclaimed:
-                    if state is not None:
+        # Only a GPU fence can own the managed worker.  A CPU/remote fence never
+        # waits for the GPU lock, so a stop or observation held elsewhere cannot
+        # stall a CPU cancellation (T05).  A fence that is not registered at all
+        # cannot own the worker either: ``execute`` registers the fence before
+        # ``_execute_gpu`` assigns ``worker.fence``.
+        if state is not None and state.requires_gpu_lock:
+            async with self._gpu_lock:
+                worker = self._worker
+                if worker is not None and worker.fence == fence:
+                    reclaimed = await self._stop_worker(worker, reason="cancel requested")
+                    if not reclaimed:
                         async with state.lock:
                             state.phase = gpu.FAILED
-                    raise RuntimeFault("CLEANUP_UNVERIFIED", CLEANUP_UNVERIFIED_MESSAGE)
+                        raise RuntimeFault("CLEANUP_UNVERIFIED", CLEANUP_UNVERIFIED_MESSAGE)
         if state is not None:
             # Taken after the GPU lock: the lock order is always gpu -> fence.
             async with state.lock:
                 if not state.terminal:
                     state.phase = gpu.CANCELLED
-            self._record()
+            if state.requires_gpu_lock:
+                self._record()
 
     # ------------------------------------------------------------------
     # release
@@ -1223,6 +1230,14 @@ class RuntimeService:
         self._configure()
         state = self._fences.get(fence)
         if state is None:
+            return
+        if not state.requires_gpu_lock:
+            # A CPU/remote fence owns no worker and no GPU slot: its completion
+            # only touches its own fence.  It must not queue behind a GPU stop or
+            # a GPU observation holding ``_gpu_lock`` (T05).
+            async with state.lock:
+                if not state.terminal:
+                    state.phase = gpu.FINISHED
             return
         async with self._gpu_lock:
             sample = await self._observe()

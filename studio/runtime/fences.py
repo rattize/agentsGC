@@ -19,6 +19,11 @@ from studio.runtime.state import PENDING, TERMINAL_PHASES
 @dataclass
 class FenceState:
     name: str
+    #: Lane of the ``Plan`` that owns this fence (``"cpu"``, ``"gpu"`` or
+    #: ``"remote"``).  ``None`` is the conservative default for callers that
+    #: predate the field: an unknown lane keeps the GPU lock, because releasing
+    #: it early could let a second GPU worker start (T05).
+    lane: str | None = None
     job_id: str | None = None
     backend_id: str | None = None
     reuse_key: str | None = None
@@ -33,6 +38,18 @@ class FenceState:
     @property
     def terminal(self) -> bool:
         return self.phase in TERMINAL_PHASES
+
+    @property
+    def requires_gpu_lock(self) -> bool:
+        """Whether ``finish``/``cancel`` must serialise against GPU state.
+
+        Only a GPU fence owns a managed worker and the GPU slot.  A CPU (or
+        remote) fence touches nothing outside itself, so it must complete even
+        while another task holds ``RuntimeService._gpu_lock`` for a stop or an
+        observation.  An unknown lane stays on the GPU side of the lock.
+        """
+
+        return self.lane is None or self.lane == "gpu"
 
 
 class FenceRegistry:
@@ -54,6 +71,7 @@ class FenceRegistry:
         job_id: str | None = None,
         backend_id: str | None = None,
         reuse_key: str | None = None,
+        lane: str | None = None,
     ) -> FenceState:
         state = self._fences.get(name)
         if state is None:
@@ -65,6 +83,8 @@ class FenceRegistry:
             state.backend_id = backend_id
         if reuse_key is not None:
             state.reuse_key = reuse_key
+        if lane is not None:
+            state.lane = lane
         if self.cancelled(name):
             state.cancel_requested = True
             state.cancel_event.set()

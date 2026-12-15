@@ -189,7 +189,10 @@ class JobRepository:
         self._cursor_secret = cursor_secret
         self._objects = objects
         self._submission_check = submission_check
-        self._progress_marks: dict[tuple[str, str], tuple[str, float]] = {}
+        #: One 1 Hz marker per active ``(job_id, fence)``.  The stage is not part
+        #: of the key: changing the stage is still ordinary progress, so it must
+        #: not bypass the limit.  Genuine state transitions are never throttled.
+        self._progress_marks: dict[tuple[str, str], float] = {}
 
     # -- submission -----------------------------------------------------
     def submit(
@@ -658,12 +661,38 @@ class JobRepository:
             query += " AND fence = ?"
             values.append(fence)
         result = connection.execute(query, values)
-        if result.rowcount == 1 and new_state in TERMINAL:
-            self._clear_progress_marks(job_id)
+        if result.rowcount == 1 and (new_state in TERMINAL or clear_fence):
+            # A terminal state or a cleared fence ends this fence's progress
+            # history: no marker may survive it (T06).
+            self.clear_progress_marks(job_id)
         return result.rowcount == 1
 
-    def _clear_progress_marks(self, job_id: str) -> None:
-        for key in [key for key in self._progress_marks if key[0] == job_id]:
+    def clear_progress_marks(self, job_id: str) -> int:
+        """Drop every 1 Hz progress marker of ``job_id``; returns the count.
+
+        Public because the successful-publication path lives in
+        ``AssetRepository``: the Core calls this after the success CAS so a
+        finished fence never leaves a marker behind.
+        """
+
+        removed = [key for key in self._progress_marks if key[0] == job_id]
+        for key in removed:
+            self._progress_marks.pop(key, None)
+        return len(removed)
+
+    def _expire_progress_marks(self, monotonic: float) -> None:
+        """Drop markers that can no longer suppress anything.
+
+        A marker older than ``PROGRESS_INTERVAL`` never limits a write again, so
+        keeping it would only grow the map for a long-running Core.
+        """
+
+        stale = [
+            key
+            for key, at in self._progress_marks.items()
+            if monotonic - at >= PROGRESS_INTERVAL
+        ]
+        for key in stale:
             self._progress_marks.pop(key, None)
 
     def _release_slot(self, connection, job_id: str) -> None:
@@ -775,6 +804,9 @@ class JobRepository:
                 )
                 if updated.rowcount != 1:
                     raise _NoSlot()
+                # A new fence starts with no progress history: a marker from a
+                # previous attempt must never throttle this one (T06).
+                self.clear_progress_marks(str(selected["id"]))
                 if update_policy:
                     connection.execute(
                         "UPDATE lane_policy SET interactive_streak = ? WHERE lane = ?",
@@ -914,9 +946,16 @@ class JobRepository:
                 state = "RUNNING"
             if state != "RUNNING":
                 return False
-            return self._transition(
+            changed = self._transition(
                 connection, job_id, ("RUNNING",), "POST_PROCESSING", fence=fence
             )
+            if changed:
+                # Normal adapter progress is over once Core owns post-processing.
+                # Dropping the marker here means the success path (whose CAS is
+                # in ``AssetRepository``) cannot leave one behind; the Core also
+                # calls ``clear_progress_marks`` after a successful publication.
+                self.clear_progress_marks(job_id)
+            return changed
 
     def fail(
         self,
@@ -1011,15 +1050,19 @@ class JobRepository:
 
     def record_progress(self, job_id: str, fence: str, progress: Progress) -> bool:
         monotonic = self._clock.monotonic()
+        self._expire_progress_marks(monotonic)
         with self._db.transaction() as connection:
             row = connection.execute(
                 "SELECT state, fence, progress_json FROM jobs WHERE id = ?", (job_id,)
             ).fetchone()
             if row is None or row["fence"] != fence:
+                # A stale fence (a requeued or re-claimed job) is always refused.
                 return False
             state = str(row["state"])
             if state in TERMINAL or state == "CANCELLING":
-                # Progress after cancel intent or a terminal state is ignored.
+                # Progress after cancel intent or a terminal state is ignored and
+                # must not leave a marker behind.
+                self.clear_progress_marks(job_id)
                 return False
             current = json.loads(row["progress_json"])
             changed_state = False
@@ -1059,12 +1102,11 @@ class JobRepository:
                 ):
                     return False
             if not changed_state:
+                # One normal write per fence per second, regardless of the stage:
+                # a new stage name must not reset the limit (T06).  A genuine
+                # state transition above is immediate and never rate-limited.
                 mark = self._progress_marks.get((job_id, fence))
-                if (
-                    mark is not None
-                    and mark[0] == stage
-                    and monotonic - mark[1] < PROGRESS_INTERVAL
-                ):
+                if mark is not None and monotonic - mark < PROGRESS_INTERVAL:
                     return False
             connection.execute(
                 "UPDATE jobs SET progress_json = ?, revision = revision + 1, updated_at = ?"
@@ -1076,7 +1118,7 @@ class JobRepository:
                     fence,
                 ),
             )
-            self._progress_marks[(job_id, fence)] = (stage, monotonic)
+            self._progress_marks[(job_id, fence)] = monotonic
             return True
 
     # -- recovery -------------------------------------------------------
