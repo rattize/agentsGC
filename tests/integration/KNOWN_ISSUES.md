@@ -111,6 +111,16 @@ new application defect (KI-6).
   regression asserts one health, one catalogue, one load, one generate and a
   valid RIFF/WAVE.
 
+## Recheck of 210ad7f (V01–V07)
+
+The Core/Backends/Worker corrections are integrated.  The independent
+diagnostic still aborts where it asserts the old defect, so its exit status is
+not acceptance.  V01–V07 are asserted by
+`tests/integration/test_recheck5_regressions.py`, the V06 parity case in
+`tests/e2e/test_mcp_stdio.py` and the preserved owner-suite regressions; the map
+is [RECHECK5_REGRESSIONS.md](RECHECK5_REGRESSIONS.md).  This package found no
+new application defect while writing those regressions.
+
 ## Flaky test observed during the F5 gate
 
 ### KI-5 — mixed collect/upload capacity assertion was over-specified (test defect, resolved)

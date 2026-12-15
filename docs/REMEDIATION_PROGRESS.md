@@ -453,3 +453,104 @@ Final gate on the merged tree (code `210ad7f` plus the KI-6 test update):
 - `audit/recheck-2bac20c/reproduce.py` still exits 1 at its old U01 assertion
   (`new.ownership.owned` after hand-off); the corrected outcomes are asserted
   by `tests/integration/test_recheck4_regressions.py` and the owner suites.
+
+## Independent re-audit (210ad7f) — V01–V07
+
+The sixth re-audit reports are preserved under `audit/recheck-210ad7f/`.
+Audited implementation: `210ad7f` (audit HEAD `82184b0`).  Base for this
+package: `7818819` (the three remediation merges `fef7734` worker, `f0d8332`
+backends, `c0f13ba` core, plus the framed U02 test update).  Branch:
+`fix/v5-qa`; test/map commit `9fd424e`, followed by this record.  Findings and
+the integration map live in `tests/integration/RECHECK5_REGRESSIONS.md`.
+
+| Package | Findings | Branch | State |
+|---|---|---|---|
+| Core store I/O / GPU recovery / deadlines / progress | V01, V04, V05, V07 | `fix/r5-core` | merged (`c0f13ba`) |
+| Native worker output / descendant reaping | V02, V03 | `fix/r5-worker` | merged (`fef7734`) |
+| Backends load qualification | V06 | `fix/r5-backend` | merged (`f0d8332`) |
+| Integration QA | V01–V07 regressions and release gate | `fix/v5-qa` | `9fd424e` + this record |
+
+| Finding | Correction | Regression evidence | Before → after (fixture) |
+|---|---|---|---|
+| **V01** cancelled import writes after hand-off | `StoreIO` is owned by `Container` and shared by the dispatcher and `POST /v1/assets`; the import's real thread and upload-temp cleanup are tracked, and shutdown waits past the cancel grace until the worker really ends before releasing the root | `test_recheck5_regressions.py::test_cancelled_import_is_held_until_shutdown_releases_the_store`; preserved U01/T01 publication, collection, preparation and real-process hand-off cases | audit: a cancelled upload created an object directory after the next owner acquired the lock → now a second `Container` gets `StoreLocked` while the import thread is held, shutdown waits, the import ends before hand-off, and the next owner sees no post-hand-off object/row change |
+| **V02** native output exceeds the aggregate budget | `spawn_worker` reserves the whole fence quota before the child starts, makes `plan.staging` read-only, streams framed artifacts through `CREATION_WORKER_OUTPUT_FD`, checks every frame before reading its payload, and moves accepted files into staging only after the group is reaped | `test_native_two_frames_never_exceed_the_cap_on_disk_or_ledger`, `test_native_79_byte_artifact_and_placement_fit_158`, `test_native_output_upload_and_placement_share_one_budget`, `test_native_child_direct_write_is_denied_before_writing`; preserved U02/T02 and `tests/backends/test_native_worker_budget.py` | audit: cap 64 B, filesystem 96 B, ledger 64 B, staging reclaimed later → now `FAILED/DISK_FULL`, zero assets/fragments, independent filesystem and ledger never exceed 64 B; a valid 79 B artifact plus its 79 B placement fits exactly in 158 B; native output + upload + private input + placement stay within 600 B; a direct write gets `EACCES` before a byte exists |
+| **V03** descendant mutates staging after `wait()` | the wrapper reaps the leader first, then every process-group/session member, before restoring modes, moving output, removing staging or settling the reservation; cleanup/cancel use the same group stop | `test_wait_reaps_descendant_before_releasing_the_fence`, `test_cleanup_reaps_descendant_before_releasing_the_fence`; preserved T01 and `tests/backends/test_native_worker_budget.py` descendant cases | audit: 48 B written after `wait()`, reservation release and staging cleanup → now `wait()` does not return until the descendant is gone, reservation 0 B, staging removed, releasing the descendant cannot recreate it, and an unrelated process is never signalled |
+| **V04** one SQLITE_BUSY loses the GPU slot | recovery releases every held slot and audits inside the tracked store-I/O lane *before* clearing `_gpu_quarantined`/`_quarantined_jobs`; a busy error returns and the next tick retries | `test_gpu_recovery_retries_after_sqlite_busy`; `tests/core/test_dispatch.py`, `tests/core/test_store_ownership.py` | audit: runtime IDLE, slot still occupied after 3 ticks, next job QUEUED → now the first release returns `SQLITE_BUSY`, the slot/quarantine stay held, after the writer releases three ticks free `gpu:0` and the next GPU job is admitted and `SUCCEEDED` |
+| **V05** deadline write blocks the event loop | timeout intent and terminal writes run through the shared store-I/O tracker; a contended writer waits in a worker thread while the loop serves API requests; a persisted cancel still wins | `test_timeout_write_keeps_a_loopback_get_responsive`; preserved U06/S08 cases | audit: a 20 ms callback ran after 0.437 s → now with a real `BEGIN IMMEDIATE` held ~0.4 s a real loopback `GET /v1/jobs/{id}` answers in <0.15 s, and after release the job is `FAILED/TIMEOUT` with zero assets/files; a cancel persisted before the deadline settles `CANCELLED` |
+| **V06** a degraded probe inherits a successful load's qualification | a successful load qualifies only the snapshot its own readiness probe produced; a concurrent diagnostic keeps its own snapshot unqualified while the published bound stays the load's observed 3 s | `test_successful_load_does_not_qualify_a_concurrent_degraded_probe`; `tests/e2e/test_mcp_stdio.py::test_mcp_parity_while_a_successful_load_and_a_degraded_probe_overlap`; preserved U04/T04 cases | audit: published bound 3, diagnostic bound 20, `qualified=True` → now published bound 3/3, `adapter.qualified` true, `last_health["max_duration"] == 20` with `qualified is False`; REST and the real stdio MCP agree before and after the load, and reading `get_model` adds no probe/start |
+| **V07** ordinary progress clusters after a writer wait | the monotonic clock is sampled after the SQLite writer lock and marker lock are held, immediately before the 1 Hz decision; state transitions remain immediate and terminal/requeue paths clear markers | `test_progress_after_writer_wait_is_one_write`; preserved U05/T06 cases | audit: two ordinary writes after release, revision +2 in ~1 ms → now the clock is not sampled while the writer is held, two ordinary updates persist exactly one row/revision +1, `LOADING`/`RUNNING` are immediate and a terminal failure leaves no marker |
+
+### Reproduce.py observations
+
+`PYTHONPATH=. UV_OFFLINE=1 uv run --locked --no-sync python
+audit/recheck-210ad7f/reproduce.py` exits **1** at its first old-defect
+assertion (`upload_after_handoff`, line 77, `len(after - before) == 1`).  The
+exit status is not acceptance.  Running the checks individually gives:
+
+- V01: aborts at line 77 because no object directory appears after the
+  hand-off; the corrected shutdown/hand-off behaviour is asserted by the V01
+  regression.
+- V02: the direct-write child is denied (`PermissionError` on staging) and the
+  parent reads EOF, so the diagnostic aborts at line 105 (`int(b"")`).  The
+  corrected `DISK_FULL`/zero-fragment/≤64 B outcome is asserted by the V02
+  regressions.
+- V03: aborts with `TimeoutError` waiting for `finished`; the descendant was
+  reaped, so releasing it cannot recreate staging.
+- V04: aborts at line 177 (`_quarantined_jobs == {stuck}`); the fixed recovery
+  cleared the pending set and freed the slot.
+- V05: aborts at line 211 (`elapsed > 0.25`); the loopback request stayed
+  responsive while the writer was held.
+- V06: aborts at line 243 (expects `qualified=True` for the 20 s diagnostic);
+  the fixed snapshot is unqualified.
+- V07: aborts at line 278 waiting for the first clock read while the writer is
+  held; the fixed code samples the clock only after the writer lock.
+
+### Gate at `fix/v5-qa` (`9fd424e` + this record)
+
+- `UV_OFFLINE=1 uv run --locked --no-sync python contracts/validate.py`: **OK**
+  (OpenAPI, shared schemas/examples, transitions, MCP mapping, stub).
+- `UV_OFFLINE=1 uv run --locked --no-sync pytest -q`: **895 passed, 4 skipped**,
+  260.61 s.  The four skips are the opt-in browser cases.
+- `(cd mcp && UV_OFFLINE=1 uv run --locked --no-sync pytest -q)`: **123
+  passed**, 5.22 s.
+- `(cd web && npm run typecheck && npm run build && npm test)`: typecheck and
+  production build **OK** (Vite 500 kB chunk warning only), **54 tests
+  passed**.
+- `CREATION_BROWSER_TESTS=1 ... pytest tests/e2e/test_browser_smoke.py -q`:
+  **4 passed**, 58.01 s — Chromium 1280×900, Firefox 1280×900, Chromium
+  480×800, Firefox 480×800.  Playwright was installed into the local venv with
+  `uv pip install playwright` (operator tool, not in `uv.lock`); the cached
+  Chromium/Firefox builds were used.
+- `pytest -q tests/e2e/test_mcp_stdio.py tests/core/test_wheel_packaging.py`:
+  **9 passed**, 14.12 s (seven real stdio MCP cases including the new V06
+  parity case, and two wheel cases).
+- Wheel: built and unpacked into a temporary directory, then run from an empty
+  working directory; migration, one mock job (`SUCCEEDED`, artifacts present)
+  and the config digest (64 hex) succeeded (`tests/core/test_wheel_packaging.py`).
+- `uvx --offline ruff check --select F821 studio mcp/src mcp/tests tests
+  contracts audit`: **clean**.
+- V04/V05/V07 contention cases: three separate reruns (plus three internal
+  writer holds in V05) all green, 8.45 s per run.
+- V06 concurrent-probe REST + real stdio MCP parity: three separate reruns all
+  green.
+
+### Fixtures versus physical measurements and unverified operator gates
+
+Every V01–V07 measurement uses fixtures: a fake dedicated unit, a fake NVML
+observer, an `httpx.MockTransport` or a loopback uvicorn fixture, real native
+child processes, temporary SQLite and a temporary data root.  The V02 byte
+counts and physical walk are configured-ledger and temporary-filesystem
+measurements, not physical disk measurements.  The V04 SQLite contention, V05
+writer hold and V07 fixed clock are temporary-file measurements, not
+power-loss or production-database measurements.
+
+Unverified operator gates (none claimed by this record): A16 real
+GPU/NVML/systemd measurements, a real Stable Audio instance and real
+credentials, a physical `ENOSPC`/power-loss recovery exercise, GitHub Actions
+execution, product MCP clients (OpenCode/Codex/Claude Code) and real SSH/TLS.
+
+### Newly found application defects
+
+None.  The V01–V07 regressions pass on the integrated base, and no new
+application defect was found while writing them.  KI-6 (Stable Audio GET
+reusing the POST `Content-Length`) remains resolved by `f7d3521`.
