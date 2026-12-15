@@ -14,6 +14,7 @@ Run (after the MCP branch is merged and its environment is synced)::
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -1091,3 +1092,92 @@ def test_mcp_reports_the_configured_bound_after_a_failed_load(tmp_path: Path) ->
             )
             assert accepted.status_code == 202, accepted.text
             assert server.unit.start_calls == 1
+
+
+# ---------------------------------------------------------------------------
+# V06 — a successful load qualifies only its own probe; REST and MCP agree
+# ---------------------------------------------------------------------------
+def test_mcp_parity_while_a_successful_load_and_a_degraded_probe_overlap(
+    tmp_path: Path,
+) -> None:
+    """V06: the load's 3 s snapshot is qualified; the 20 s probe is not."""
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
+    with audio_http_server(tmp_path) as server:
+        loading = threading.Event()
+        release_load = threading.Event()
+        failing = {"catalogue": False}
+        transport = server.adapter.client._transport
+        respond = transport.handler
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/models/load":
+                # The load's readiness probe already observed 3 s; only the
+                # concurrent diagnostic sees the 20 s / 503 degradation.
+                failing["catalogue"] = True
+                server.upstream.max_duration = 20
+                loading.set()
+                await asyncio.to_thread(release_load.wait, 20)
+            if failing["catalogue"] and request.url.path == "/models":
+                return httpx.Response(503, json={"detail": "catalogue unavailable"})
+            return respond(request)
+
+        transport.handler = handler
+        try:
+            submitted = _post_audio(server.base_url, "v06-mcp-overlap", duration=1)
+            assert submitted.status_code == 202, submitted.text
+            deadline = time.monotonic() + 10
+            while not loading.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert loading.is_set(), "the load POST was never held"
+
+            diagnostic = httpx.get(
+                f"{server.base_url}/v1/backends", headers=OPERATOR, timeout=30
+            )
+            assert diagnostic.status_code == 200, diagnostic.text
+            assert server.adapter.last_health is not None
+            assert server.adapter.last_health["max_duration"] == 20
+            assert server.adapter.last_health["qualified"] is False
+
+            rest_before = _rest_model(server.base_url)
+            with mcp(server.base_url, token_path) as client:
+                client.initialize()
+                mcp_before = _assert_success(
+                    client.call_tool(
+                        "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                    ),
+                    "get_model",
+                )
+                assert mcp_before == rest_before
+                assert (
+                    mcp_before["input_schema"]["properties"]["duration"]["maximum"]
+                    == 30.0
+                )
+
+                release_load.set()
+                job = _poll_rest_job(server.base_url, submitted.json()["id"])
+                assert job["state"] == "SUCCEEDED", job
+                assert job["artifact_ids"]
+                assert server.adapter.qualified is True
+                assert server.adapter.last_health["max_duration"] == 20
+                assert server.adapter.last_health["qualified"] is False
+
+                requests_before = len(server.upstream.requests)
+                starts_before = server.unit.start_calls
+                rest_after = _rest_model(server.base_url)
+                mcp_after = _assert_success(
+                    client.call_tool(
+                        "get_model", {"model_id": AUDIO_MODEL, "version": "1"}
+                    ),
+                    "get_model",
+                )
+                assert mcp_after == rest_after
+                duration = mcp_after["input_schema"]["properties"]["duration"]
+                assert (duration["maximum"], duration["default"]) == (3.0, 3.0)
+                assert len(server.upstream.requests) == requests_before
+                assert server.unit.start_calls == starts_before
+                paths = [request.url.path for request in server.upstream.requests]
+                assert paths.count("/models/load") == 1
+        finally:
+            release_load.set()
