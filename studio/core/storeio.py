@@ -41,8 +41,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 logger = logging.getLogger("studio.storeio")
 
-#: Reserved tracker key for the REST asset import.  It is not a staging fence,
-#: so ``cleanup`` only runs the registered upload-temp cleanup for it.
+#: Namespace for per-upload tracker keys.
 IMPORT_IO = "assets:import"
 
 
@@ -94,9 +93,9 @@ class StoreIO:
             self._inflight[fence] = remaining
         else:
             self._inflight.pop(fence, None)
+            if fence in self._deferred:
+                self._clean(fence)
         if not self._inflight:
-            if self._deferred:
-                self.flush()
             self._idle.set()
 
     def cleanup(
@@ -143,15 +142,11 @@ class StoreIO:
         running.  A bounded call returns ``False`` when the grace expired with
         I/O still running; the caller must not release the store lock then.
         """
-        if not self._inflight:
-            self.flush()
-            return True
-        if timeout is None:
-            await self._idle.wait()
-        else:
-            try:
-                await asyncio.wait_for(self._idle.wait(), timeout=max(0.0, timeout))
-            except TimeoutError:
-                return False
+        try:
+            async with asyncio.timeout(timeout):
+                while self._inflight:
+                    await self._idle.wait()
+        except TimeoutError:
+            return False
         self.flush()
         return True

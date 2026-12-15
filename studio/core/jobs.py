@@ -244,17 +244,6 @@ class JobRepository:
         input_ids = list(request["input_asset_ids"])
 
 
-        retry_after = self._limiter.check(
-            "generate", principal.id, settings.limits.generate_per_minute
-        )
-        if retry_after is not None:
-            raise ApiError(
-                429,
-                "RATE_LIMITED",
-                "Too many requests",
-                headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
-            )
-
         now = self._clock.now()
         created = format_timestamp(now)
         deadline = None
@@ -265,6 +254,18 @@ class JobRepository:
             replay = self._idempotency_row(connection, principal.id, idempotency_key)
             if replay is not None:
                 return self._replay(connection, replay, request_sha)
+            # Concurrent submissions can both miss the initial replay check.
+            # Charge admission only after the writer-serialized replay check.
+            retry_after = self._limiter.check(
+                "generate", principal.id, settings.limits.generate_per_minute
+            )
+            if retry_after is not None:
+                raise ApiError(
+                    429,
+                    "RATE_LIMITED",
+                    "Too many requests",
+                    headers={"Retry-After": str(max(1, math.ceil(retry_after)))},
+                )
             self._validate_inputs(connection, project_id, input_ids)
             self._check_queue_limits(connection, principal.id)
             accept_seq = int(

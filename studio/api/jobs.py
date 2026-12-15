@@ -21,6 +21,7 @@ from studio.core.container import Container
 router = APIRouter(prefix="/v1", tags=["jobs"])
 
 IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+SUBMIT_IO = "jobs:submit"
 JOB_STATES = frozenset(
     {
         "QUEUED",
@@ -54,7 +55,9 @@ async def submit_job(
     payload = await read_json(
         request, "JobSubmit", limit=container.settings.limits.json_body_bytes
     )
-    job = container.jobs.submit(auth.principal, payload, key)
+    job = await container.store_io.run(
+        SUBMIT_IO, container.jobs.submit, auth.principal, payload, key
+    )
     return JSONResponse(
         job, status_code=202, headers={"Location": f"/v1/jobs/{job['id']}"}
     )

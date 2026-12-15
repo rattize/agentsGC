@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -132,14 +133,23 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
             # tracked filesystem I/O *before* the data-root lock is released,
             # so the next owner never observes a half-written staging tree or
             # a writer that could still commit (T01).
-            try:
-                await container.dispatcher.close()
-            finally:
+            async def shutdown() -> None:
                 try:
-                    await container.runtime.close()
-                except Exception:
-                    pass
+                    await container.dispatcher.close()
+                finally:
+                    try:
+                        await container.runtime.close()
+                    except Exception:
+                        pass
+                await container.store_io.wait(None)
                 container.close()
+
+            closing = asyncio.create_task(shutdown())
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                await asyncio.shield(closing)
+                raise
 
     application = FastAPI(
         title="Creation Studio API",

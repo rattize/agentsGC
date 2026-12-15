@@ -84,6 +84,7 @@ def test_wheel_contains_runtime_assets(built_wheel) -> None:
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
     for required in (
+        "studio/runtime/native_supervisor.py",
         "studio/_assets/migrations/0001_init.sql",
         "studio/_assets/migrations/0002_session_credential.sql",
         "studio/_assets/migrations/0003_job_execution_snapshot.sql",

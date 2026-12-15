@@ -160,6 +160,7 @@ async def import_asset(
     _require_octet_stream(request)
     async with container.objects.upload_semaphore():
         path = await _receive_upload(request, container)
+        operation = f"{IMPORT_IO}:{path.name}"
         try:
             # The import copies the upload into the object store and commits its
             # row in a worker thread.  It is tracked by the composition root's
@@ -168,7 +169,7 @@ async def import_asset(
             # to the next owner.  The upload temp is only removed after that
             # thread really ended.
             asset = await container.store_io.run(
-                IMPORT_IO,
+                operation,
                 container.assets.import_asset_file,
                 auth.principal,
                 project_id,
@@ -178,7 +179,7 @@ async def import_asset(
             )
         finally:
             container.store_io.cleanup(
-                IMPORT_IO, lambda: container.objects.discard_upload(path)
+                operation, lambda: container.objects.discard_upload(path)
             )
     return JSONResponse(
         asset, status_code=201, headers={"Location": f"/v1/assets/{asset['id']}"}

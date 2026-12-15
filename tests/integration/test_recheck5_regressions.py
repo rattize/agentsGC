@@ -394,7 +394,10 @@ async def test_cancelled_import_is_held_until_shutdown_releases_the_store(
             with contextlib.suppress(asyncio.CancelledError):
                 await request
             # The cancelled request's worker thread is still tracked.
-            assert old.store_io._inflight.get(IMPORT_IO) == 1
+            assert sum(
+                count for key, count in old.store_io._inflight.items()
+                if key.startswith(f"{IMPORT_IO}:")
+            ) == 1
             assert old.ownership.owned is True
 
             # Shutdown starts while the import thread is held.  It must keep

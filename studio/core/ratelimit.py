@@ -7,6 +7,7 @@ restarts intentionally reset short-lived windows.
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from threading import Lock
 
 from studio.core.clock import Clock
 
@@ -17,6 +18,7 @@ class RateLimiter:
     def __init__(self, clock: Clock) -> None:
         self._clock = clock
         self._events: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+        self._lock = Lock()
 
     def _prune(self, events: deque[float], now: float) -> None:
         cutoff = now - WINDOW_SECONDS
@@ -29,14 +31,16 @@ class RateLimiter:
         Returns ``None`` when the request is admitted.  The caller must not
         retry the call: a rejected request does not consume a slot.
         """
-        now = self._clock.monotonic()
-        events = self._events[(bucket, subject)]
-        self._prune(events, now)
-        if len(events) >= limit:
-            retry_after = WINDOW_SECONDS - (now - events[0])
-            return max(1.0, retry_after)
-        events.append(now)
+        with self._lock:
+            now = self._clock.monotonic()
+            events = self._events[(bucket, subject)]
+            self._prune(events, now)
+            if len(events) >= limit:
+                retry_after = WINDOW_SECONDS - (now - events[0])
+                return max(1.0, retry_after)
+            events.append(now)
         return None
 
     def reset(self) -> None:
-        self._events.clear()
+        with self._lock:
+            self._events.clear()

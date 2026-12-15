@@ -27,6 +27,7 @@ from studio.core.sessions import SessionStore
 from studio.core.storeio import StoreIO
 from studio.core.storelock import (
     StoreLock,
+    StoreLocked,
     StoreOwnership,
     ensure_private_directory,
 )
@@ -108,11 +109,18 @@ class Container:
         ensure_private_directory(self.settings.data_dir)
         lock = StoreLock(self.settings.data_dir)
         lock.acquire()
+        try:
+            self.objects.recover_native()
+        except BaseException:
+            lock.release()
+            raise
         self.ownership.activate()
         self._store_lock = lock
 
     def release_store(self) -> None:
         if self._store_lock is not None:
+            if self.store_io.inflight or self.objects.native_active:
+                raise StoreLocked("the data store still has active I/O")
             # Wait for a writer that already passed its final ownership check
             # to finish its commit, then close the ownership period *before*
             # the lock is released.  A writer that has not passed the check
