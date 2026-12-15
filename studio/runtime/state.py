@@ -65,6 +65,11 @@ class Worker:
     #: only be excused when attribution is known and the residual PIDs are
     #: disjoint from ``pids``.
     attribution_known: bool = False
+    #: Freshness of *this* stop's pre-stop observation.  Reset before every
+    #: stop and set only by a trustworthy pre-stop read.  ``attribution_known``
+    #: keeps the historical union of PIDs; a later failed read must not reuse it
+    #: as a complete snapshot (S04).
+    pre_stop_complete: bool = False
     healthy: bool = True
     #: The start was requested but never acknowledged: the unit may be running.
     uncertain: bool = False

@@ -195,20 +195,58 @@ def _unit_map(raw: Mapping[str, object]) -> dict[str, str]:
     return mapping
 
 
+def loopback_endpoint(value: object) -> str | None:
+    """Return the normalised loopback endpoint, or ``None`` when it is not local.
+
+    A managed GPU backend is only ever reached through a fixed loopback URL with
+    an explicit port: anything else would leave the host.  Core reuses this
+    predicate in its preflight so a rejected endpoint is refused *before* any
+    HTTP client, health probe or unit action (S02).
+    """
+
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        # A malformed authority/port is not a usable endpoint.
+        return None
+    if parts.scheme not in {"http", "https"}:
+        return None
+    if parts.hostname not in LOOPBACK_HOSTS:
+        return None
+    if port is None:
+        return None
+    if parts.username is not None or parts.password is not None:
+        return None
+    return text
+
+
 def _endpoint(value: object) -> str | None:
-    """A fixed loopback endpoint; anything else would leave the host."""
+    """A well-formed fixed HTTP endpoint.
+
+    Structural validation only: whether the endpoint is *local* is a runtime
+    ownership policy enforced by :meth:`RuntimeService.start` (and re-checked
+    for every GPU plan), so a mistyped GPU URL cannot take the CPU lane down
+    with it.  ``loopback_endpoint`` is the strict predicate Core and Runtime use
+    for that policy.
+    """
 
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
         raise ConfigError("endpoint")
     text = value.strip()
-    parts = urlsplit(text)
+    try:
+        parts = urlsplit(text)
+        parts.port  # a malformed authority/port is not an endpoint
+    except ValueError:
+        raise ConfigError("endpoint") from None
     if parts.scheme not in {"http", "https"}:
         raise ConfigError("endpoint")
-    if parts.hostname not in LOOPBACK_HOSTS:
-        raise ConfigError("endpoint")
-    if parts.port is None:
+    if parts.hostname is None:
         raise ConfigError("endpoint")
     if parts.username is not None or parts.password is not None:
         raise ConfigError("endpoint")
@@ -296,6 +334,8 @@ def _bindings(
             BackendBinding(
                 backend_id=backend_id,
                 unit=unit,
+                # The declared per-backend identity is kept so ``start`` can
+                # refuse a binding that names another GPU (S03).
                 device_uuid=entry["device_uuid"] or device_uuid,
                 endpoint=entry["endpoint"],
                 lane=lane,

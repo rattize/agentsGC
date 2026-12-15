@@ -306,9 +306,9 @@ def test_binding_mismatch_never_touches_the_unit_or_upstream(tmp_path, binding) 
             lambda observer: observer.configure(temperature_c=90), "gpu_thermal", id="thermal"
         ),
         pytest.param(lambda observer: observer.add_compute_pid(8080), "gpu_external", id="external"),
-        # A failed sample cannot be attributed to a wait reason; it is still a
-        # sanitised fault before the unit is touched.
-        pytest.param(lambda observer: observer.fail(1), None, id="missing-sample"),
+        # A missing sample before any side effect is a requeue, not a failure:
+        # the job waits for ``gpu_offline`` and retries after recovery (S07).
+        pytest.param(lambda observer: observer.fail(1), "gpu_offline", id="missing-sample"),
     ],
 )
 def test_execution_withdraws_a_collapsed_admission_without_starting(

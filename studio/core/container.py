@@ -26,6 +26,7 @@ from studio.core.registry import ModelDefinition, ModelRegistry
 from studio.core.sessions import SessionStore
 from studio.core.storelock import StoreLock, ensure_private_directory
 from studio.runtime import build_runtime
+from studio.runtime.config import loopback_endpoint
 from studio.storage.objects import ObjectStore
 
 SECRET_FILE = "secret.key"
@@ -131,6 +132,39 @@ class Container:
         self.registry.apply_backend_health(health, cold_start_ready=cold)
         self.backend_health = health
 
+    def refresh_catalog(self) -> None:
+        """Re-read the adapters' local declarations without any I/O.
+
+        The G2 interface after a successful execution/load: ``describe()`` and
+        ``last_health`` are local snapshots, so this method performs **no**
+        health probe, unit action or HTTP request.  The public catalogue then
+        reflects the observed capability schema (for example the upstream
+        ``duration`` maximum) immediately, instead of waiting for a
+        ``/v1/backends`` diagnostic read.
+
+        A backend whose adapter has no ``last_health`` snapshot keeps its last
+        observed health (fail-closed ``offline`` when it was never probed), and
+        an invalid ownership binding stays offline and never becomes ready.
+        """
+        health: dict[str, str] = {}
+        cold: dict[str, bool] = {}
+        for backend_id, adapter in self.adapters.items():
+            if backend_id in self.invalid_backends:
+                health[backend_id] = "offline"
+                cold[backend_id] = False
+                continue
+            snapshot = getattr(adapter, "last_health", None)
+            status: str | None = None
+            if isinstance(snapshot, Mapping):
+                observed = snapshot.get("status")
+                if isinstance(observed, str) and observed:
+                    status = observed
+            health[backend_id] = status or self.backend_health.get(backend_id, "offline")
+            cold[backend_id] = self.cold_start_ready(backend_id)
+        self.registry.refresh(self.adapters)
+        self.registry.apply_backend_health(health, cold_start_ready=cold)
+        self.backend_health = health
+
     def cold_start_ready(self, backend_id: str) -> bool:
         """Ask the adapter whether it can be started on demand.
 
@@ -175,6 +209,11 @@ class Container:
         ownership so a backend cannot be routed to another profile's worker.
         The complete set of invalid backend ids is recorded before raising so
         the application can keep those backends unprobed and unavailable.
+
+        The check runs *before* any HTTP client, health probe or unit action:
+        an endpoint that is not a fixed loopback URL, a device that differs from
+        the single global runtime ``device_uuid``, and any unit/device/endpoint
+        disagreement all refuse the backend (S02/S03).
         """
         from studio.core.config import ConfigError
 
@@ -183,6 +222,7 @@ class Container:
         backends = (
             runtime.get("backends") if isinstance(runtime.get("backends"), Mapping) else {}
         )
+        global_device = runtime.get("device_uuid")
         seen: dict[str, str] = {}
         invalid: set[str] = set()
         first_error: str | None = None
@@ -223,6 +263,10 @@ class Container:
                 actual = info.get(adapter_field)
                 if field == "unit" and not expected:
                     expected = unit
+                if field == "device_uuid" and not expected:
+                    # The per-backend value may inherit the single global
+                    # identity; Runtime resolves the binding the same way.
+                    expected = global_device
                 if not expected:
                     reject(backend_id, f"backend {backend_id} has no {field} binding")
                     continue
@@ -241,9 +285,73 @@ class Container:
                         backend_id,
                         f"backend {backend_id} {field} does not match its adapter",
                     )
+                    continue
+                if field == "endpoint":
+                    if loopback_endpoint(expected) is None:
+                        reject(
+                            backend_id,
+                            f"backend {backend_id} endpoint is not a loopback address",
+                        )
+                    continue
+                # field == "device_uuid": one Studio owns one GPU, so the
+                # binding, the host lock and the observer must name it.
+                if not global_device:
+                    reject(
+                        backend_id,
+                        f"backend {backend_id} has no global device_uuid",
+                    )
+                elif str(expected) != str(global_device):
+                    reject(
+                        backend_id,
+                        f"backend {backend_id} device_uuid does not match the runtime",
+                    )
         self.invalid_backends = frozenset(invalid)
         if first_error is not None:
             raise ConfigError(first_error)
+
+    def invalidate_gpu_backends(self) -> frozenset[str]:
+        """Mark every GPU-lane backend unusable after a failed ``Runtime.start``.
+
+        A Runtime that refused its settings cannot own a worker, observe the
+        device or reclaim a unit, so no GPU backend may be probed, started or
+        submitted to.  CPU/remote backends keep serving.  Returns the complete
+        invalid set so the caller can log/report it.
+        """
+        invalid = set(self.invalid_backends)
+        for backend_id in self.adapters:
+            if not bool(self.settings.backends.get(backend_id, {}).get("enabled", True)):
+                continue
+            if self._lane_of(backend_id) == "gpu":
+                invalid.add(backend_id)
+        self.invalid_backends = frozenset(invalid)
+        return self.invalid_backends
+
+    def _lane_of(self, backend_id: str) -> str:
+        """The configured lane, falling back to the adapter's declaration."""
+
+        runtime = self.settings.runtime
+        backends = runtime.get("backends")
+        entry = backends.get(backend_id) if isinstance(backends, Mapping) else None
+        if isinstance(entry, Mapping):
+            lane = entry.get("lane")
+            if isinstance(lane, str) and lane:
+                return lane
+        adapter = self.adapters.get(backend_id)
+        if adapter is None:
+            return "cpu"
+        try:
+            documents = adapter.describe()
+        except Exception:
+            # An unreadable declaration is never assumed to be harmless.
+            return "gpu"
+        lanes = [
+            str((document.get("resources") or {}).get("lane", "cpu"))
+            for document in documents
+            if isinstance(document, Mapping)
+        ]
+        if not lanes:
+            return "gpu"
+        return "gpu" if "gpu" in lanes else "cpu"
 
     def mark_runtime_degraded(self, code: str) -> None:
         self.runtime_degraded = True

@@ -47,6 +47,7 @@ from studio.runtime.config import (
     BackendBinding,
     ConfigError,
     RuntimeSettings,
+    loopback_endpoint,
     parse_settings,
 )
 from studio.runtime.fences import FenceRegistry, FenceState
@@ -84,7 +85,6 @@ OOM_MESSAGE = "The GPU ran out of memory"
 CRASH_MESSAGE = "The worker process failed"
 QUARANTINE_MESSAGE = "GPU is quarantined pending operator recovery"
 INVALID_CONFIG_MESSAGE = "Runtime configuration is invalid"
-UNAVAILABLE_MESSAGE = "GPU is unavailable"
 UNBOUND_BACKEND_MESSAGE = "Backend is not bound to a managed GPU unit"
 CPU_UNVERIFIED_MESSAGE = "The CPU task did not stop within the bounded wait"
 
@@ -338,10 +338,49 @@ class RuntimeService:
             self._configure()
         return self._bindings.get(backend_id)
 
+    def _require_device_identity(self) -> None:
+        """One Studio owns one GPU: lock, observer, binding and worker agree.
+
+        ``RuntimeSettings.device_uuid`` is the identity the host lock, the NVML
+        observer and every admission decision use.  A GPU binding that names a
+        different device, or a bound GPU with no global identity, is refused
+        before any unit is started, stopped or reclaimed (S03).  Multi-GPU
+        ownership is deliberately not supported.
+        """
+
+        settings = self._required_settings()
+        global_device = settings.device_uuid
+        for binding in self._bindings.values():
+            if binding.lane != "gpu" or binding.unit is None:
+                continue
+            if not global_device or binding.device_uuid != global_device:
+                raise RuntimeFault("INTERNAL", INVALID_CONFIG_MESSAGE)
+
+    def _require_endpoint_policy(self) -> None:
+        """A managed GPU endpoint must be a fixed loopback URL (S02).
+
+        The check is part of the ownership validation: a non-loopback endpoint
+        refuses startup before the host lock and every unit action, and every
+        GPU plan re-checks it so no adapter request can leave the host.
+        """
+
+        for binding in self._bindings.values():
+            if binding.lane != "gpu" or binding.unit is None:
+                continue
+            if (
+                binding.endpoint is not None
+                and loopback_endpoint(binding.endpoint) is None
+            ):
+                raise RuntimeFault("INTERNAL", INVALID_CONFIG_MESSAGE)
+
     def _require_gpu_binding(self, backend_id: str) -> BackendBinding:
         binding = self._binding_for(backend_id)
         if binding is None or binding.lane != "gpu" or binding.unit is None:
             raise RuntimeFault("INTERNAL", UNBOUND_BACKEND_MESSAGE)
+        # Every GPU plan is admitted, started and reclaimed under the single
+        # validated device identity and endpoint policy.
+        self._require_device_identity()
+        self._require_endpoint_policy()
         return binding
 
     def _unit_for(self, backend_id: str) -> UnitController:
@@ -378,6 +417,11 @@ class RuntimeService:
     async def start(self) -> None:
         # Parsed eagerly so an invalid configuration fails here, not later.
         self._configure()
+        # Refuse a mismatched GPU identity or a non-loopback endpoint before the
+        # host lock is taken and before any unit is started, stopped or
+        # reclaimed (S02/S03).
+        self._require_device_identity()
+        self._require_endpoint_policy()
         if self._started:
             return
         assert self._host_lock is not None
@@ -506,7 +550,8 @@ class RuntimeService:
 
         An empty read is *not* proof of attribution: the worker may still own a
         compute context the cgroup did not expose.  Only a non-empty successful
-        observation raises ``attribution_known``.
+        observation raises ``attribution_known``.  This keeps the historical
+        union; ``pre_stop_complete`` is set only by a pre-stop observation.
         """
 
         known = frozenset(int(pid) for pid in pids)
@@ -518,6 +563,14 @@ class RuntimeService:
     def _observe_attribution(
         self, worker: Worker, unit: UnitController, *, inactive_is_clean: bool = False
     ) -> None:
+        """Take the pre-stop observation and record whether it was complete.
+
+        ``worker.pre_stop_complete`` is reset by :meth:`_stop_worker` before
+        this call, so it always describes the *current* stop.  Historical
+        ``worker.pids`` are kept for the disjointness test, but they can never
+        stand in for a failed or empty-while-active read (S04).
+        """
+
         try:
             pids = tuple(int(pid) for pid in unit.cgroup_pids())
         except Exception:
@@ -525,6 +578,7 @@ class RuntimeService:
             return
         if pids:
             self._note_attribution(worker, pids)
+            worker.pre_stop_complete = True
             return
         if not inactive_is_clean:
             return
@@ -534,6 +588,7 @@ class RuntimeService:
                 # running under it, so any residual compute is external and can
                 # be told apart.  An *active* empty cgroup stays unknown.
                 worker.attribution_known = True
+                worker.pre_stop_complete = True
         except Exception:
             # An unreadable state is unknown, not a clean attribution.
             return
@@ -689,9 +744,9 @@ class RuntimeService:
 
         The frozen contract has no wait-reason fault code, so the Runtime returns
         a sanitised ``INTERNAL`` fault *before* touching the unit or adapter.
-        Core re-checks ``admit`` immediately before ``execute``; the interface
-        for requeueing is reported to the Core owner instead of inventing a
-        contract code here.
+        Core reads ``wait_reason`` (a ``Runtime``-internal attribute) and
+        requeues the job instead of failing it; the public error enum is
+        unchanged.
         """
 
         self._record(f"admission withdrawn: {reason}")
@@ -813,7 +868,10 @@ class RuntimeService:
                 raise RuntimeFault("CLEANUP_UNVERIFIED", QUARANTINE_MESSAGE)
             sample = await self._observe()
             if self._offline or not self._evidence_ok(sample):
-                raise RuntimeFault("INTERNAL", UNAVAILABLE_MESSAGE)
+                # A transiently missing/incomplete sample before any unit or
+                # adapter action is a wait, not a failure: Core requeues on
+                # ``gpu_offline`` and retries after recovery (S07).
+                raise self._withdraw_admission("gpu_offline")
             worker = self._worker
             if worker is not None and worker.fence is None and not worker.healthy:
                 if not await self._stop_worker(worker, reason="unhealthy worker"):
@@ -821,7 +879,7 @@ class RuntimeService:
                 worker = None
                 sample = await self._observe()
                 if self._offline or not self._evidence_ok(sample):
-                    raise RuntimeFault("INTERNAL", UNAVAILABLE_MESSAGE)
+                    raise self._withdraw_admission("gpu_offline")
             if worker is not None and worker.fence is None:
                 expired = self._idle_expired(worker)
                 if expired or worker.reuse_key != plan.reuse_key:
@@ -833,7 +891,7 @@ class RuntimeService:
                     # worker was reclaimed (R03).
                     sample = await self._observe()
                     if self._offline or not self._evidence_ok(sample):
-                        raise RuntimeFault("INTERNAL", UNAVAILABLE_MESSAGE)
+                        raise self._withdraw_admission("gpu_offline")
             warm = (
                 worker is not None
                 and worker.fence is None
@@ -862,10 +920,11 @@ class RuntimeService:
                     raise RuntimeFault("CLEANUP_UNVERIFIED", CLEANUP_UNVERIFIED_MESSAGE)
                 worker = None
                 # The cold start is decided on this exact fresh sample: never on
-                # an older ``_last_sample`` (R03).
+                # an older ``_last_sample`` (R03).  A missing sample here is
+                # still before any side effect, so it is a requeue (S07).
                 sample = await self._observe()
                 if self._offline or not self._evidence_ok(sample):
-                    raise RuntimeFault("INTERNAL", UNAVAILABLE_MESSAGE)
+                    raise self._withdraw_admission("gpu_offline")
                 reason = self._admission_decision(plan, sample)
                 if reason is not None:
                     raise self._withdraw_admission(reason)
@@ -1247,7 +1306,10 @@ class RuntimeService:
         self._record(reason)
         # Keep the union of PIDs seen earlier: a failed query must not erase the
         # attribution we already have, and only a non-empty successful read is
-        # proof (R04).
+        # proof (R04).  The *freshness* flag starts false: a failed or
+        # empty-while-active read now makes this stop incomplete even though
+        # older PIDs are still known (S04).
+        worker.pre_stop_complete = False
         self._observe_attribution(worker, unit, inactive_is_clean=True)
         try:
             await self._unit_stop(unit)
@@ -1275,10 +1337,12 @@ class RuntimeService:
         host is not hammered with ``nvidia-smi`` calls.  Unknown evidence is
         never accepted as proof.
 
-        A surviving compute context is only excused when the pre-stop cgroup
-        read *proved* which PIDs belonged to this worker and the residual PIDs
-        are disjoint from them.  An empty/unknown attribution therefore cannot
-        turn a leaked context into a successful stop (R04).
+        A surviving compute context is only excused when *this* stop's pre-stop
+        cgroup read proved which PIDs belonged to this worker and the residual
+        PIDs are disjoint from the union of every known PID.  A stale success
+        from an earlier read, an empty read while the unit was active, or a
+        failed read therefore cannot turn a leaked context into a successful
+        stop (R04/S04).
         """
 
         grace = self._required_settings().recovery_grace_seconds
@@ -1299,7 +1363,7 @@ class RuntimeService:
                     residual = sample.compute_pids
                     if not residual:
                         return True
-                    if worker.attribution_known and residual.isdisjoint(worker.pids):
+                    if worker.pre_stop_complete and residual.isdisjoint(worker.pids):
                         return True
             if index + 1 < attempts:
                 await asyncio.sleep(VERIFY_POLL_SECONDS)

@@ -98,14 +98,21 @@ def create_app(*, data_dir: Path, config_path: Path, profile: str) -> FastAPI:
                 # Runtime is never started: no start, stop, reclaim or cgroup
                 # query touches a unit that could not be attributed.
                 container.mark_runtime_degraded("INTERNAL")
+                container.invalidate_gpu_backends()
                 bindings_valid = False
             if bindings_valid:
                 try:
                     await container.runtime.start()
                 except RuntimeFault as fault:
+                    # A refused start cannot own, observe or reclaim any GPU
+                    # worker: keep every GPU backend unprobed and unavailable
+                    # instead of issuing authenticated health requests against
+                    # a configuration Runtime already rejected (S02).
                     container.mark_runtime_degraded(fault.code)
+                    container.invalidate_gpu_backends()
                 except Exception:
                     container.mark_runtime_degraded("INTERNAL")
+                    container.invalidate_gpu_backends()
             container.start()
             await container.refresh_availability()
             container.dispatcher.start()
