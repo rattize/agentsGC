@@ -19,7 +19,7 @@ from studio.contracts.runtime import Result
 from studio.core import media
 from studio.core.clock import Clock, format_timestamp
 from studio.core.config import Principal, Settings
-from studio.core.db import Database
+from studio.core.db import CommitExpired, Database
 from studio.core.jobs import canonical_json
 from studio.core.ratelimit import RateLimiter
 from studio.storage.objects import CollectedArtifact, ObjectStore, StorageError
@@ -650,9 +650,19 @@ class AssetRepository:
         fence: str,
         result: Result,
         collected: Sequence[CollectedArtifact],
+        deadline_monotonic: float | None = None,
     ) -> list[dict[str, Any]]:
-        now = format_timestamp(self._clock.now())
-        with self._db.transaction() as connection:
+        def guard() -> None:
+            # The claim deadline must survive the wait for SQLite's writer
+            # lock: check once the lock is held and again just before COMMIT.
+            if (
+                deadline_monotonic is not None
+                and self._clock.monotonic() >= deadline_monotonic
+            ):
+                raise CommitExpired()
+
+        with self._db.transaction(guard=guard) as connection:
+            now = format_timestamp(self._clock.now())
             updated = connection.execute(
                 "UPDATE jobs SET state = 'SUCCEEDED', revision = revision + 1,"
                 " updated_at = ?, progress_json = ?, error_json = NULL, fence = NULL,"

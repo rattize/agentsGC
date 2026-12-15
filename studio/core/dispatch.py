@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from studio.contracts.runtime import Progress, Result, RuntimeFault
 from studio.core.assets import CommitConflict
+from studio.core.db import CommitExpired
 from studio.core.jobs import Claim
 from studio.storage.objects import StorageError
 
@@ -384,7 +385,15 @@ class Dispatcher:
                 fence=claim.fence,
                 result=result,
                 collected=collected,
+                deadline_monotonic=claim.deadline_monotonic,
             )
+        except CommitExpired:
+            # The claim deadline elapsed while the writer lock was contended.
+            # Nothing was committed; discard the placed files and settle on the
+            # existing TIMEOUT path (a persisted cancel still wins there).
+            self.container.objects.discard(collected)
+            await self._expire(claim, started=True)
+            return
         except CommitConflict:
             self.container.objects.discard(collected)
             await self._finish_cancel(claim, already_stopped=True)
