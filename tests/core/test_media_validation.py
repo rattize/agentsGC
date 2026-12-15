@@ -84,6 +84,130 @@ def test_header_only_png_is_rejected() -> None:
         media.inspect("png", fixtures.png_checkerboard()[:-6])
 
 
+# -- R08: the decompressed image stream must carry the declared scanlines -----
+
+
+def _png(
+    width: int,
+    height: int,
+    color_type: int,
+    raw: bytes,
+    *,
+    bit_depth: int = 8,
+    interlace: int = 0,
+) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, interlace)
+    return (
+        media.PNG_SIGNATURE
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", zlib.compress(raw, 9))
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _rows(rows: list[bytes], *, filter_byte: int = 0) -> bytes:
+    return b"".join(bytes([filter_byte]) + row for row in rows)
+
+
+def _adam7_gray_8(width: int, height: int) -> bytes:
+    passes = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+              (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+    raw = bytearray()
+    for x0, y0, dx, dy in passes:
+        pass_width = (width - x0 + dx - 1) // dx if width > x0 else 0
+        pass_height = (height - y0 + dy - 1) // dy if height > y0 else 0
+        if pass_width <= 0 or pass_height <= 0:
+            continue
+        for _ in range(pass_height):
+            raw.append(0)
+            raw.extend(bytes([7]) * pass_width)
+    return bytes(raw)
+
+
+def test_png_with_an_empty_image_stream_is_rejected() -> None:
+    # The audit case: a 1x1 RGB PNG with correct CRCs and zlib end but no pixel.
+    with pytest.raises(media.InvalidMedia):
+        media.inspect("png", _png(1, 1, 2, b""))
+    with pytest.raises(media.InvalidMedia):
+        media.inspect("png", _png(1, 1, 0, b"\x00"))  # filter byte but no pixel
+
+
+def test_png_short_rows_are_rejected() -> None:
+    short = _rows([b"\x01\x02\x03", b"\x04\x05"])  # 2x2 RGB, second row short
+    with pytest.raises(media.InvalidMedia):
+        media.inspect("png", _png(2, 2, 2, short))
+    # A single missing row is short too.
+    with pytest.raises(media.InvalidMedia):
+        media.inspect("png", _png(2, 2, 2, _rows([b"\x01\x02\x03"])))
+
+
+def test_png_extra_rows_are_rejected() -> None:
+    extra = _rows([b"\x01", b"\x02"])  # 1x1 greyscale declares one row
+    with pytest.raises(media.InvalidMedia):
+        media.inspect("png", _png(1, 1, 0, extra))
+
+
+def test_png_invalid_filter_bytes_are_rejected() -> None:
+    for value in (5, 6, 255):
+        with pytest.raises(media.InvalidMedia):
+            media.inspect("png", _png(1, 1, 0, bytes([value, 0])))
+
+
+def test_png_invalid_colour_and_bit_depth_combinations_are_rejected() -> None:
+    for color_type, bit_depth in ((2, 4), (3, 16), (4, 1), (6, 2), (0, 3)):
+        with pytest.raises(media.InvalidMedia):
+            media.inspect("png", _png(1, 1, color_type, b"\x00" + b"\x00" * 8,
+                                      bit_depth=bit_depth))
+
+
+def test_png_bounded_streaming_rejects_a_huge_extra_stream() -> None:
+    # 1x1 greyscale needs two bytes; a megabyte of trailing rows must be
+    # rejected from the streamed output instead of being buffered.
+    raw = _rows([b"\x00"]) + b"\x00" * (1024 * 1024)
+    with pytest.raises(media.InvalidMedia):
+        media.inspect("png", _png(1, 1, 0, raw))
+
+
+def test_valid_non_interlaced_png_is_accepted() -> None:
+    payload = fixtures.png_checkerboard()
+    assert media.inspect("png", payload) == {
+        "width": 8,
+        "height": 8,
+        "bit_depth": 8,
+        "color_type": 0,
+    }
+    rgb = _rows([bytes(range(6)), bytes(range(6, 12))])
+    assert media.inspect("png", _png(2, 2, 2, rgb))["width"] == 2
+
+
+def test_valid_adam7_interlaced_png_is_accepted() -> None:
+    raw = _adam7_gray_8(8, 8)
+    inspected = media.inspect("png", _png(8, 8, 0, raw, interlace=1))
+    assert (inspected["width"], inspected["height"]) == (8, 8)
+    # An interlaced image with a missing pass row is still rejected.
+    with pytest.raises(media.InvalidMedia):
+        media.inspect("png", _png(8, 8, 0, raw[:-9], interlace=1))
+
+
+def test_import_rejects_a_png_without_scanlines(tmp_path) -> None:
+    with core_app(tmp_path) as (client, container):
+        response = client.post(
+            "/v1/assets",
+            params={"project_id": "demo", "filename": "empty.png"},
+            headers={
+                **OPERATOR,
+                "Idempotency-Key": "empty-scanline-01",
+                "Content-Type": "application/octet-stream",
+            },
+            content=_png(1, 1, 2, b""),
+        )
+        assert response.status_code == 422, response.text
+        assert list(container.objects.incoming_dir.iterdir()) == []
+        with container.db.connect() as connection:
+            assert connection.execute("SELECT COUNT(*) FROM assets").fetchone()[0] == 0
+
+
+
 def test_truncated_wav_is_rejected() -> None:
     with pytest.raises(media.InvalidMedia):
         media.inspect("wav", fixtures.wav_tone()[:-6])

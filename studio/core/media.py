@@ -25,6 +25,27 @@ MAX_DIMENSION = 32768
 MAX_PIXELS = 100_000_000
 MAX_GLB_JSON_BYTES = 64 * 1024 * 1024
 
+#: PNG colour type -> channel count and the bit depths the specification allows.
+PNG_CHANNELS: dict[int, int] = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+PNG_BIT_DEPTHS: dict[int, tuple[int, ...]] = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+
+#: Adam7 passes as ``(x start, y start, x step, y step)``.
+ADAM7_PASSES: tuple[tuple[int, int, int, int], ...] = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
 MEDIA_TYPES: dict[str, str] = {
     "png": "image/png",
     "wav": "audio/wav",
@@ -169,11 +190,71 @@ def _read_exact(handle: BinaryIO, count: int, message: str) -> bytes:
     return data
 
 
+class _ScanlineLayout:
+    """Validate the decompressed PNG image stream without buffering it.
+
+    The declared colour layout fixes the exact number of scanlines and the row
+    length of every pass.  The validator consumes the inflate output in bounded
+    pieces, checking one filter byte per row and the expected row length, so an
+    empty, short or padded stream is rejected as soon as it diverges.
+    """
+
+    def __init__(
+        self, width: int, height: int, bit_depth: int, color_type: int, interlace: int
+    ) -> None:
+        bits_per_pixel = PNG_CHANNELS[color_type] * bit_depth
+        passes = ADAM7_PASSES if interlace == 1 else ((0, 0, 1, 1),)
+        segments: list[tuple[int, int]] = []
+        for x_start, y_start, x_step, y_step in passes:
+            if width <= x_start or height <= y_start:
+                continue
+            pass_width = (width - x_start + x_step - 1) // x_step
+            pass_height = (height - y_start + y_step - 1) // y_step
+            row_bytes = (pass_width * bits_per_pixel + 7) // 8
+            segments.append((row_bytes, pass_height))
+        self._segments = segments
+        self._index = 0
+        self._rows_left = segments[0][1] if segments else 0
+        self._row_bytes = segments[0][0] if segments else 0
+        self._row_remaining = 0
+        self._need_filter = True
+
+    def feed(self, data: bytes) -> None:
+        position = 0
+        length = len(data)
+        while position < length:
+            if self._index >= len(self._segments):
+                raise InvalidMedia("PNG image data has extra scanlines")
+            if self._need_filter:
+                value = data[position]
+                position += 1
+                if value > 4:
+                    raise InvalidMedia("PNG scanline filter is not valid")
+                self._row_remaining = self._row_bytes
+                self._need_filter = False
+                continue
+            step = min(self._row_remaining, length - position)
+            position += step
+            self._row_remaining -= step
+            if self._row_remaining == 0:
+                self._need_filter = True
+                self._rows_left -= 1
+                if self._rows_left == 0:
+                    self._index += 1
+                    if self._index < len(self._segments):
+                        self._row_bytes, self._rows_left = self._segments[self._index]
+
+    def finish(self) -> None:
+        if self._index < len(self._segments):
+            raise InvalidMedia("PNG image data is incomplete")
+
+
 def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
     if size < 8 or _read_exact(handle, 8, "PNG signature is truncated") != PNG_SIGNATURE:
         raise InvalidMedia("PNG signature is not valid")
     position = 8
     ihdr: tuple[int, int, int, int, int, int, int] | None = None
+    layout: _ScanlineLayout | None = None
     saw_idat = False
     saw_iend = False
     decompressor = zlib.decompressobj()
@@ -198,12 +279,13 @@ def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
                 raise InvalidMedia("PNG dimensions are not valid")
             if width > MAX_DIMENSION or height > MAX_DIMENSION or width * height > MAX_PIXELS:
                 raise InvalidMedia("PNG dimensions exceed the supported limit")
-            if bit_depth not in (1, 2, 4, 8, 16) or color_type not in (0, 2, 3, 4, 6):
+            if color_type not in PNG_CHANNELS or bit_depth not in PNG_BIT_DEPTHS[color_type]:
                 raise InvalidMedia("PNG colour layout is not valid")
             if compression != 0 or filter_method != 0 or interlace not in (0, 1):
                 raise InvalidMedia("PNG compression settings are not valid")
+            layout = _ScanlineLayout(width, height, bit_depth, color_type, interlace)
         elif tag == b"IDAT":
-            if ihdr is None:
+            if ihdr is None or layout is None:
                 raise InvalidMedia("PNG IDAT appears before IHDR")
             saw_idat = True
             remaining = data
@@ -212,6 +294,7 @@ def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
                 expanded += len(chunk)
                 if expanded > expected_limit:
                     raise InvalidMedia("PNG image data exceeds the supported limit")
+                layout.feed(chunk)
                 remaining = decompressor.unconsumed_tail
                 if not remaining:
                     break
@@ -222,7 +305,7 @@ def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
             position += 12 + length
             break
         position += 12 + length
-    if ihdr is None or not saw_idat or not saw_iend:
+    if ihdr is None or layout is None or not saw_idat or not saw_iend:
         raise InvalidMedia("PNG is truncated or incomplete")
     while True:
         chunk = decompressor.decompress(b"", 1024 * 1024)
@@ -231,8 +314,10 @@ def _inspect_png(handle: BinaryIO, size: int) -> dict[str, Any]:
         expanded += len(chunk)
         if expanded > expected_limit:
             raise InvalidMedia("PNG image data exceeds the supported limit")
+        layout.feed(chunk)
     if not decompressor.eof:
         raise InvalidMedia("PNG image data is incomplete")
+    layout.finish()
     width, height, bit_depth, color_type = ihdr[:4]
     return {
         "width": int(width),
