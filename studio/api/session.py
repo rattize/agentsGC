@@ -14,6 +14,7 @@ from studio.api.deps import (
     client_host,
     get_container,
     require_origin,
+    require_scope,
 )
 from studio.api.errors import ApiError
 from studio.core.config import Principal
@@ -73,7 +74,9 @@ async def create_session(
 
 
 @router.get("/session")
-async def get_session(auth: AuthContext = Depends(authenticate)) -> dict[str, object]:
+async def get_session(
+    auth: AuthContext = Depends(require_scope("session")),
+) -> dict[str, object]:
     return session_document(auth.principal)
 
 
