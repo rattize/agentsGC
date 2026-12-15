@@ -3,7 +3,8 @@
 Target audited implementation: `2bac20c` (audit HEAD `e5e0b10`).  Base for this
 package: the three remediation merges `5a4d2ce` (worker), `3a7249e`
 (backends) and `36023fd` (core), plus the QA expectation corrections
-`accf0dc`/`81ad9fa`.  Branch: `fix/r4-qa`; package commit `ff08723`.
+`accf0dc`/`81ad9fa`.  Branch: `fix/r4-qa`; package commit `ff08723`, with the
+Stable Audio exact-fit follow-up `7101400`.
 The diagnostic `audit/recheck-2bac20c/reproduce.py` asserts the *old* defects
 on `2bac20c`; its exit status is **not** acceptance.  The corrected outcomes
 are asserted by `tests/integration/test_recheck4_regressions.py` (10 cases plus
