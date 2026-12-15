@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import socket
 import sqlite3
 import sys
@@ -66,6 +67,25 @@ WRITE_BYTES = (
     "import sys; from pathlib import Path; "
     "Path(sys.argv[1]).write_bytes(bytes.fromhex(sys.argv[2]))"
 )
+#: Native workers stream artifacts through the Core-owned output fd (V02);
+#: direct writes into plan.staging are denied by the read-only fence.
+FRAME_WRITER = """
+import json, os, struct, sys, time
+descriptor = int(os.environ["CREATION_WORKER_OUTPUT_FD"])
+frames = json.loads(sys.argv[1])
+for path, payload_hex in frames:
+    payload = bytes.fromhex(payload_hex)
+    header = json.dumps({"path": path, "size": len(payload)}).encode()
+    frame = struct.pack(">I", len(header)) + header + payload
+    view = memoryview(frame)
+    while view:
+        view = view[os.write(descriptor, view):]
+time.sleep(float(sys.argv[2]))
+"""
+
+
+def _frames(*items: tuple[str, bytes]) -> str:
+    return json.dumps([[path, payload.hex()] for path, payload in items])
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +420,7 @@ async def test_collection_past_a_short_shutdown_grace_keeps_the_store(
 def test_native_worker_over_budget_fails_disk_full_with_zero_fragments(
     tmp_path: Path,
 ) -> None:
-    """Audit case: cap 64 B, reserve 1 B, a child writes 101 B via spawn_worker."""
+    """V02: cap 64 B, two 48 B frames never put 96 B on disk."""
     observed: dict[str, object] = {}
     config = base_config(limits={"store_bytes": 65, "reserve_bytes": 1})
     app = _build_app(tmp_path, config=config)
@@ -414,9 +434,9 @@ def test_native_worker_over_budget_fails_disk_full_with_zero_fragments(
                 sys.executable,
                 "-I",
                 "-c",
-                WRITE_BYTES,
-                str(plan.staging / "child.png"),
-                PNG_101.hex(),
+                FRAME_WRITER,
+                _frames(("one.bin", b"x" * 48), ("two.bin", b"x" * 48)),
+                "0.3",
             ],
         )
         try:
@@ -519,9 +539,9 @@ def test_native_worker_exact_fit_settles_and_publishes(tmp_path: Path) -> None:
                 sys.executable,
                 "-I",
                 "-c",
-                WRITE_BYTES,
-                str(plan.staging / "child.png"),
-                png.hex(),
+                FRAME_WRITER,
+                _frames(("child.png", png)),
+                "0.05",
             ],
         )
         assert await process.wait() == 0
