@@ -27,9 +27,10 @@ import stat
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Mapping, Sequence
+from typing import Iterable, Iterator, Mapping, Sequence
 
 from studio.contracts.runtime import ArtifactCandidate
 from studio.core import media
@@ -41,6 +42,11 @@ FENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 KEY_PATTERN = re.compile(r"^[0-9a-f-]{36}$")
 PENDING_DIR = ".pending"
 INCOMING_DIR = "incoming"
+
+#: Chunked uploads grow their reservation in steps of this size so a single
+#: request does not re-walk the store for every frame.  A step is only taken
+#: when it fits; otherwise exactly the frame size is reserved.
+UPLOAD_RESERVE_STEP = 1024 * 1024
 
 #: Quarantine is bounded so a stream of corrupt or orphaned files cannot fill
 #: the store.  Oldest entries are reclaimed first.
@@ -63,6 +69,63 @@ class StorageError(Exception):
         super().__init__(message)
         self.code = code
         self.public_message = message
+
+
+class _Reservation:
+    """A byte reservation against the shared store budget.
+
+    ``amount`` is the number of bytes reserved but not yet on disk.  Once a
+    chunk is written the caller materialises it: the same bytes move from the
+    ledger into :meth:`ObjectStore.usage`, so ``usage() + reserved_bytes``
+    always accounts for every byte a writer is holding.  A reservation is held
+    while its bytes exist and released on success, error, discard, disconnect
+    and staging cleanup.
+    """
+
+    __slots__ = ("_store", "_amount", "_materialised", "_released")
+
+    def __init__(self, store: ObjectStore) -> None:
+        self._store = store
+        self._amount = 0
+        self._materialised = 0
+        self._released = False
+
+    @property
+    def amount(self) -> int:
+        return self._amount
+
+    @property
+    def materialised(self) -> int:
+        return self._materialised
+
+    def ensure(self, size: int, *, step: int = 0) -> None:
+        """Reserve at least ``size`` bytes that are not on disk yet."""
+        size = int(size)
+        if size <= self._amount:
+            return
+        extra = size - self._amount
+        # Cheap, lock-free probe: a write that cannot possibly fit fails before
+        # taking the ledger lock (and before any bytes are touched).
+        self._store._check_capacity(extra)
+        if step and extra < step and self._store._extend(self, step, probe=True):
+            return
+        self._store._extend(self, extra)
+
+    def materialise(self, size: int) -> None:
+        """Move ``size`` reserved bytes to the on-disk side of the ledger."""
+        if int(size) <= 0:
+            return
+        self._store._materialise(self, int(size))
+
+    def release(self) -> None:
+        self._store._release(self)
+
+    def __enter__(self) -> _Reservation:
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        self.release()
+        return False
 
 
 @dataclass(frozen=True)
@@ -148,6 +211,12 @@ class ObjectStore:
         self._readers: dict[str, int] = {}
         self._pending: set[str] = set()
         self._lock = threading.Lock()
+        # Shared capacity ledger: bytes reserved for writes that are not on
+        # disk yet, keyed by upload temp and by staging fence for the
+        # reservations that must outlive a single call.
+        self._reserved = 0
+        self._upload_reservations: dict[Path, _Reservation] = {}
+        self._staging_reservations: dict[str, _Reservation] = {}
 
     # -- layout ---------------------------------------------------------
     def ensure_layout(self) -> None:
@@ -183,24 +252,45 @@ class ObjectStore:
             self._upload_semaphore = asyncio.Semaphore(self.upload_concurrency)
         return self._upload_semaphore
 
-    def new_upload_temp(self) -> tuple[Path, int]:
+    def new_upload_temp(self, declared_bytes: int | None = None) -> tuple[Path, int]:
+        """Create a private upload temp, reserving ``declared_bytes`` first."""
         self.incoming_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        reservation = self._new_reservation(max(0, int(declared_bytes or 0)))
         path = self.incoming_dir / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
-        descriptor = os.open(
-            path,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
         try:
-            os.fchmod(descriptor, 0o600)
-        except OSError:
-            os.close(descriptor)
-            _unlink(path)
+            descriptor = os.open(
+                path,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            try:
+                os.fchmod(descriptor, 0o600)
+            except OSError:
+                os.close(descriptor)
+                _unlink(path)
+                raise
+        except BaseException:
+            reservation.release()
             raise
+        with self._lock:
+            self._upload_reservations[path] = reservation
         return path, descriptor
+
+    def reserve_upload_bytes(self, path: Path, size: int) -> None:
+        """Reserve room for the next body frame before it is written."""
+        reservation = self._upload_reservation(path)
+        if reservation is not None:
+            reservation.ensure(size, step=UPLOAD_RESERVE_STEP)
+
+    def commit_upload_bytes(self, path: Path, size: int) -> None:
+        """Record that ``size`` reserved upload bytes are now on disk."""
+        reservation = self._upload_reservation(path)
+        if reservation is not None:
+            reservation.materialise(size)
 
     def discard_upload(self, path: Path) -> None:
         _unlink(path)
+        self._release_upload(path)
 
     def cleanup_incoming(self) -> int:
         if not self.incoming_dir.exists():
@@ -209,13 +299,15 @@ class ObjectStore:
         for entry in self.incoming_dir.iterdir():
             if entry.is_file() and not entry.is_symlink():
                 _unlink(entry)
+                self._release_upload(entry)
                 removed += 1
         return removed
 
     # -- capacity -------------------------------------------------------
     def usage(self) -> int:
+        """Every byte the store holds: objects, quarantine, staging, incoming."""
         total = 0
-        for base in (self.objects_dir, self.quarantine_dir):
+        for base in (self.objects_dir, self.quarantine_dir, self.staging_dir):
             if not base.exists():
                 continue
             for directory, dirnames, files in os.walk(base):
@@ -227,6 +319,12 @@ class ObjectStore:
                         continue
         return total
 
+    @property
+    def reserved_bytes(self) -> int:
+        """Reserved bytes that are not on disk yet."""
+        with self._lock:
+            return self._reserved
+
     def _check_capacity(self, additional: int) -> None:
         if additional <= 0:
             return
@@ -236,20 +334,101 @@ class ObjectStore:
         if free_bytes(self.root) < additional + self.limits.reserve_bytes:
             raise StorageError("DISK_FULL", "The data filesystem is full")
 
+    def _new_reservation(self, amount: int = 0) -> _Reservation:
+        reservation = _Reservation(self)
+        if amount > 0:
+            reservation.ensure(amount)
+        return reservation
+
+    def _extend(self, reservation: _Reservation, extra: int, *, probe: bool = False) -> bool:
+        """Reserve ``extra`` more bytes atomically against ``usage()``."""
+        extra = int(extra)
+        with self._lock:
+            if reservation._released:
+                raise StorageError("INTERNAL", "A storage reservation was released")
+            if extra <= 0:
+                return True
+            budget = self.limits.store_bytes - self.limits.reserve_bytes
+            if self.usage() + self._reserved + extra > budget:
+                if probe:
+                    return False
+                raise StorageError("DISK_FULL", "The configured storage is full")
+            if free_bytes(self.root) < self._reserved + extra + self.limits.reserve_bytes:
+                if probe:
+                    return False
+                raise StorageError("DISK_FULL", "The data filesystem is full")
+            reservation._amount += extra
+            self._reserved += extra
+            return True
+
+    def _materialise(self, reservation: _Reservation, size: int) -> None:
+        with self._lock:
+            if reservation._released:
+                raise StorageError("INTERNAL", "A storage reservation was released")
+            if size > reservation._amount:
+                raise StorageError("INTERNAL", "A write exceeded its reservation")
+            reservation._amount -= size
+            reservation._materialised += size
+            self._reserved -= size
+
+    def _release(self, reservation: _Reservation) -> None:
+        with self._lock:
+            if reservation._released:
+                return
+            reservation._released = True
+            self._reserved -= reservation._amount
+            reservation._amount = 0
+
+    def _upload_reservation(self, path: Path) -> _Reservation | None:
+        with self._lock:
+            return self._upload_reservations.get(Path(path))
+
+    def _release_upload(self, path: Path) -> None:
+        with self._lock:
+            reservation = self._upload_reservations.pop(Path(path), None)
+        if reservation is not None:
+            reservation.release()
+
+    def _release_staging(self, fence: str) -> None:
+        with self._lock:
+            reservation = self._staging_reservations.pop(fence, None)
+        if reservation is not None:
+            reservation.release()
+
+    def _release_all_staging(self) -> None:
+        with self._lock:
+            reservations = list(self._staging_reservations.values())
+            self._staging_reservations.clear()
+        for reservation in reservations:
+            reservation.release()
+
+    def _reset_reservations(self) -> None:
+        """Drop in-process reservations; startup recovery owns the bytes."""
+        with self._lock:
+            reservations = list(self._upload_reservations.values())
+            reservations.extend(self._staging_reservations.values())
+            self._upload_reservations.clear()
+            self._staging_reservations.clear()
+        for reservation in reservations:
+            reservation.release()
+
     # -- staging cleanup ------------------------------------------------
     def cleanup_staging(self, fence: str) -> None:
         if not FENCE_PATTERN.match(fence):
             return
         shutil.rmtree(self.staging_dir / fence, ignore_errors=True)
+        self._release_staging(fence)
 
     def cleanup_all_staging(self) -> int:
         if not self.staging_dir.exists():
+            self._release_all_staging()
             return 0
         removed = 0
         for entry in self.staging_dir.iterdir():
             if entry.is_dir() and not entry.is_symlink():
                 shutil.rmtree(entry, ignore_errors=True)
                 removed += 1
+        self._release_all_staging()
         return removed
 
     # -- stable staging access -----------------------------------------
@@ -318,7 +497,10 @@ class ObjectStore:
 
     # -- placement ------------------------------------------------------
     def _copy_fd_to_temp(
-        self, source_fd: int, expected_bytes: int
+        self,
+        source_fd: int,
+        expected_bytes: int,
+        reservation: _Reservation | None = None,
     ) -> tuple[str, Path, Path, int, str]:
         key = str(uuid.uuid4())
         target = self.object_path(key)
@@ -342,6 +524,8 @@ class ObjectStore:
                     raise StorageError("ARTIFACT_INVALID", "An artifact changed while being copied")
                 digest.update(chunk)
                 _write_all(descriptor, chunk)
+                if reservation is not None:
+                    reservation.materialise(len(chunk))
             os.fsync(descriptor)
         except StorageError:
             os.close(descriptor)
@@ -377,8 +561,15 @@ class ObjectStore:
                 raise StorageError("DISK_FULL", "The data filesystem is full") from None
             raise StorageError("ARTIFACT_INVALID", "An artifact could not be stored") from None
 
-    def _place_fd(self, source_fd: int, expected_bytes: int) -> StoredObject:
-        key, target, temp, written, sha256 = self._copy_fd_to_temp(source_fd, expected_bytes)
+    def _place_fd(
+        self,
+        source_fd: int,
+        expected_bytes: int,
+        reservation: _Reservation | None = None,
+    ) -> StoredObject:
+        key, target, temp, written, sha256 = self._copy_fd_to_temp(
+            source_fd, expected_bytes, reservation
+        )
         try:
             self._finalise_temp(temp, target)
         except BaseException:
@@ -386,10 +577,15 @@ class ObjectStore:
             raise
         return StoredObject(key=key, path=target, bytes=written, sha256=sha256)
 
-    def _place_file(self, source: Path, expected_bytes: int) -> StoredObject:
+    def _place_file(
+        self,
+        source: Path,
+        expected_bytes: int,
+        reservation: _Reservation | None = None,
+    ) -> StoredObject:
         descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
-            return self._place_fd(descriptor, expected_bytes)
+            return self._place_fd(descriptor, expected_bytes, reservation)
         finally:
             os.close(descriptor)
 
@@ -397,35 +593,36 @@ class ObjectStore:
         """Store already-validated bytes (used by asset import)."""
         if not data:
             raise StorageError("ARTIFACT_INVALID", "The uploaded file is empty")
-        self._check_capacity(len(data))
-        key = str(uuid.uuid4())
-        target = self.object_path(key)
-        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temp = target.parent / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
-        digest = hashlib.sha256(data).hexdigest()
-        descriptor = os.open(
-            temp,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
-        try:
-            _write_all(descriptor, data)
-            os.fsync(descriptor)
-        except OSError as exc:
-            os.close(descriptor)
-            _unlink(temp)
-            _rmdir_if_empty(target.parent)
-            if exc.errno in (28, 122):
-                raise StorageError("DISK_FULL", "The data filesystem is full") from None
-            raise StorageError("INTERNAL", "The file could not be stored") from None
-        else:
-            os.close(descriptor)
-        try:
-            self._finalise_temp(temp, target)
-        except BaseException:
-            _unlink(temp)
-            raise
-        return StoredObject(key=key, path=target, bytes=len(data), sha256=digest)
+        with self._new_reservation(len(data)) as reservation:
+            key = str(uuid.uuid4())
+            target = self.object_path(key)
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            temp = target.parent / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+            digest = hashlib.sha256(data).hexdigest()
+            descriptor = os.open(
+                temp,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            try:
+                _write_all(descriptor, data)
+                os.fsync(descriptor)
+            except OSError as exc:
+                os.close(descriptor)
+                _unlink(temp)
+                _rmdir_if_empty(target.parent)
+                if exc.errno in (28, 122):
+                    raise StorageError("DISK_FULL", "The data filesystem is full") from None
+                raise StorageError("INTERNAL", "The file could not be stored") from None
+            else:
+                os.close(descriptor)
+            reservation.materialise(len(data))
+            try:
+                self._finalise_temp(temp, target)
+            except BaseException:
+                _unlink(temp)
+                raise
+            return StoredObject(key=key, path=target, bytes=len(data), sha256=digest)
 
     def put_file(self, source: Path) -> StoredObject:
         """Copy a Core-owned upload file into the object store."""
@@ -435,8 +632,8 @@ class ObjectStore:
             raise StorageError("ARTIFACT_INVALID", "The uploaded file is missing") from None
         if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
             raise StorageError("ARTIFACT_INVALID", "The uploaded file is empty")
-        self._check_capacity(int(info.st_size))
-        return self._place_file(source, int(info.st_size))
+        with self._new_reservation(int(info.st_size)) as reservation:
+            return self._place_file(source, int(info.st_size), reservation)
 
     def collect(
         self,
@@ -463,68 +660,74 @@ class ObjectStore:
                 total += int(info.st_size)
                 if total > self.limits.max_job_bytes:
                     raise StorageError("ARTIFACT_INVALID", "The job output is too large")
-            self._check_capacity(total)
-            collected: list[CollectedArtifact] = []
-            try:
-                for candidate, descriptor, size in opened:
-                    key, target, temp, written, sha256 = self._copy_fd_to_temp(descriptor, size)
-                    try:
-                        after = os.fstat(descriptor)
-                        if after.st_size != size or after.st_nlink != 1:
-                            raise StorageError(
-                                "ARTIFACT_INVALID", "An artifact changed while being copied"
-                            )
-                        try:
-                            format_name, media_type = media.detect_path(temp)
-                        except media.UnsupportedMedia:
-                            raise StorageError(
-                                "ARTIFACT_INVALID", "The artifact format is not supported"
-                            ) from None
-                        if str(candidate.format) != format_name:
-                            raise StorageError(
-                                "ARTIFACT_INVALID", "The artifact format does not match its bytes"
-                            )
-                        if str(candidate.media_type) != media_type:
-                            raise StorageError(
-                                "ARTIFACT_INVALID", "The artifact media type does not match its bytes"
-                            )
-                        try:
-                            metadata = media.inspect_path(format_name, temp, written)
-                        except (media.InvalidMedia, media.UnsupportedMedia):
-                            raise StorageError(
-                                "ARTIFACT_INVALID", "The artifact bytes are not valid"
-                            ) from None
-                        # Core-owned inspection values come only from the
-                        # validated copy.  Adapter keys that collide are
-                        # rejected (dropped), never merged over the derived
-                        # values; non-colliding extras are retained.
-                        for key_name, value in candidate.metadata.items():
-                            if str(key_name) not in media.CORE_METADATA_KEYS:
-                                metadata[str(key_name)] = value
-                        self._finalise_temp(temp, target)
-                    except BaseException:
-                        _unlink(temp)
-                        _unlink(target)
-                        _rmdir_if_empty(target.parent)
-                        raise
-                    collected.append(
-                        CollectedArtifact(
-                            key=key,
-                            relative_path=str(candidate.relative_path),
-                            path=target,
-                            bytes=written,
-                            sha256=sha256,
-                            format=format_name,
-                            media_type=media_type,
-                            role=str(candidate.role),
-                            preview_kind=candidate.preview_kind,
-                            parents=tuple(str(parent) for parent in candidate.parent_paths),
-                            metadata=metadata,
+            # One reservation covers every object before a single byte is
+            # copied, so concurrent writers cannot pass the same quota check.
+            with self._new_reservation(total) as reservation:
+                collected: list[CollectedArtifact] = []
+                try:
+                    for candidate, descriptor, size in opened:
+                        key, target, temp, written, sha256 = self._copy_fd_to_temp(
+                            descriptor, size, reservation
                         )
-                    )
-            except BaseException:
-                self.discard(collected)
-                raise
+                        try:
+                            after = os.fstat(descriptor)
+                            if after.st_size != size or after.st_nlink != 1:
+                                raise StorageError(
+                                    "ARTIFACT_INVALID", "An artifact changed while being copied"
+                                )
+                            try:
+                                format_name, media_type = media.detect_path(temp)
+                            except media.UnsupportedMedia:
+                                raise StorageError(
+                                    "ARTIFACT_INVALID", "The artifact format is not supported"
+                                ) from None
+                            if str(candidate.format) != format_name:
+                                raise StorageError(
+                                    "ARTIFACT_INVALID",
+                                    "The artifact format does not match its bytes",
+                                )
+                            if str(candidate.media_type) != media_type:
+                                raise StorageError(
+                                    "ARTIFACT_INVALID",
+                                    "The artifact media type does not match its bytes",
+                                )
+                            try:
+                                metadata = media.inspect_path(format_name, temp, written)
+                            except (media.InvalidMedia, media.UnsupportedMedia):
+                                raise StorageError(
+                                    "ARTIFACT_INVALID", "The artifact bytes are not valid"
+                                ) from None
+                            # Core-owned inspection values come only from the
+                            # validated copy.  Adapter keys that collide are
+                            # rejected (dropped), never merged over the derived
+                            # values; non-colliding extras are retained.
+                            for key_name, value in candidate.metadata.items():
+                                if str(key_name) not in media.CORE_METADATA_KEYS:
+                                    metadata[str(key_name)] = value
+                            self._finalise_temp(temp, target)
+                        except BaseException:
+                            _unlink(temp)
+                            _unlink(target)
+                            _rmdir_if_empty(target.parent)
+                            raise
+                        collected.append(
+                            CollectedArtifact(
+                                key=key,
+                                relative_path=str(candidate.relative_path),
+                                path=target,
+                                bytes=written,
+                                sha256=sha256,
+                                format=format_name,
+                                media_type=media_type,
+                                role=str(candidate.role),
+                                preview_kind=candidate.preview_kind,
+                                parents=tuple(str(parent) for parent in candidate.parent_paths),
+                                metadata=metadata,
+                            )
+                        )
+                except BaseException:
+                    self.discard(collected)
+                    raise
         finally:
             for _, descriptor, _ in opened:
                 try:
@@ -545,53 +748,92 @@ class ObjectStore:
                 continue
 
     # -- private worker inputs -----------------------------------------
+    @contextmanager
+    def _input_reservation(self, fence: str) -> Iterator[_Reservation]:
+        """The per-fence reservation that lives until the staging cleanup."""
+        with self._lock:
+            reservation = self._staging_reservations.get(fence)
+            created = reservation is None
+            if reservation is None:
+                reservation = _Reservation(self)
+                self._staging_reservations[fence] = reservation
+        try:
+            yield reservation
+        except BaseException:
+            if created and reservation.materialised == 0:
+                with self._lock:
+                    if self._staging_reservations.get(fence) is reservation:
+                        self._staging_reservations.pop(fence, None)
+                reservation.release()
+            raise
+
     def private_inputs(self, fence: str, inputs: Mapping[str, Path]) -> dict[str, Path]:
         """Copy originals into a private, read-only per-job input directory."""
         base = self.staging_path(fence) / "inputs"
         base.mkdir(parents=True, exist_ok=True, mode=0o700)
-        copies: dict[str, Path] = {}
-        for asset_id, source in inputs.items():
-            if not KEY_PATTERN.fullmatch(str(asset_id)):
-                raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
-            descriptor = os.open(
-                source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-            )
-            try:
-                info = os.fstat(descriptor)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        opened: list[tuple[str, int, int]] = []
+        total = 0
+        try:
+            for asset_id, source in inputs.items():
+                if not KEY_PATTERN.fullmatch(str(asset_id)):
                     raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
-                target = base / str(asset_id)
-                temp = base / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
-                writer = os.open(
-                    temp,
-                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
-                    0o400,
+                descriptor = os.open(
+                    source,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
                 )
                 try:
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    while chunk := os.read(descriptor, CHUNK_BYTES):
-                        _write_all(writer, chunk)
-                    os.fsync(writer)
+                    info = os.fstat(descriptor)
                 except BaseException:
-                    _unlink(temp)
+                    os.close(descriptor)
                     raise
-                finally:
-                    os.close(writer)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    os.close(descriptor)
+                    raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
+                opened.append((str(asset_id), descriptor, int(info.st_size)))
+                total += int(info.st_size)
+            with self._input_reservation(fence) as reservation:
+                # Reserve every copy before the first byte is written.
+                reservation.ensure(total)
+                copies: dict[str, Path] = {}
+                for asset_id, descriptor, _size in opened:
+                    target = base / asset_id
+                    temp = base / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+                    writer = os.open(
+                        temp,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                        0o400,
+                    )
+                    try:
+                        os.lseek(descriptor, 0, os.SEEK_SET)
+                        while chunk := os.read(descriptor, CHUNK_BYTES):
+                            _write_all(writer, chunk)
+                            reservation.materialise(len(chunk))
+                        os.fsync(writer)
+                    except BaseException:
+                        _unlink(temp)
+                        raise
+                    finally:
+                        os.close(writer)
+                    try:
+                        os.replace(temp, target)
+                    except BaseException:
+                        _unlink(temp)
+                        raise
+                    copies[asset_id] = target
+                _fsync_dir(base)
+                return copies
+        finally:
+            for _, descriptor, _ in opened:
                 try:
-                    os.replace(temp, target)
-                except BaseException:
-                    _unlink(temp)
-                    raise
-                copies[str(asset_id)] = target
-            finally:
-                os.close(descriptor)
-        _fsync_dir(base)
-        return copies
+                    os.close(descriptor)
+                except OSError:
+                    pass
 
     def cleanup_inputs(self, fence: str) -> None:
         if not FENCE_PATTERN.match(fence):
             return
         shutil.rmtree(self.staging_path(fence) / "inputs", ignore_errors=True)
+        self._release_staging(fence)
 
     # -- delivery and reclamation --------------------------------------
     def open_object(
@@ -700,6 +942,7 @@ class ObjectStore:
     # -- recovery -------------------------------------------------------
     def recover_orphans(self, known_keys: Iterable[str]) -> dict[str, int]:
         known = set(known_keys)
+        self._reset_reservations()
         self.quarantine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.pending_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         summary = {

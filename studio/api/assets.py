@@ -82,7 +82,13 @@ async def _receive_upload(request: Request, container: Container):
         if declared_length > limit:
             raise ApiError(413, "TOO_LARGE", "The request body is too large")
     try:
-        path, descriptor = container.objects.new_upload_temp()
+        # A declared length is reserved before a single byte is read; a chunked
+        # body grows the same reservation frame by frame.
+        path, descriptor = container.objects.new_upload_temp(declared_length)
+    except StorageError as exc:
+        if exc.code == "DISK_FULL":
+            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
+        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
     except OSError as exc:
         if exc.errno in (errno.ENOSPC, errno.EDQUOT):
             raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
@@ -91,13 +97,21 @@ async def _receive_upload(request: Request, container: Container):
     try:
         with os.fdopen(descriptor, "wb") as writer:
             async for chunk in read_chunks(request, limit):
+                container.objects.reserve_upload_bytes(path, len(chunk))
                 received += len(chunk)
                 writer.write(chunk)
+                writer.flush()
+                container.objects.commit_upload_bytes(path, len(chunk))
             writer.flush()
             os.fsync(writer.fileno())
     except ApiError:
         container.objects.discard_upload(path)
         raise
+    except StorageError as exc:
+        container.objects.discard_upload(path)
+        if exc.code == "DISK_FULL":
+            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
+        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
     except OSError as exc:
         container.objects.discard_upload(path)
         if exc.errno in (errno.ENOSPC, errno.EDQUOT):
