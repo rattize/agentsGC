@@ -155,3 +155,56 @@ Recheck gate at `77fe395` + the KI-5 test correction:
 
 A16 real GPU/systemd, real Stable Audio qualification, GitHub Actions
 execution and product-specific MCP clients remain unverified operator gates.
+
+## Independent re-audit (2f601bc) — S01–S09
+
+The third re-audit reports are preserved under `audit/recheck-2f601bc/`.  The
+audited implementation is `2f601bc`; the remediation base is `2cc8c6a` (all
+R01–R10 fixes plus the audit record).  Findings and the integration map live in
+`tests/integration/RECHECK2_REGRESSIONS.md`.
+
+| Package | Findings | Branch | State |
+|---|---|---|---|
+| G1 Runtime/Core ownership | S02, S03, S04, S07 | `fix/g1-ownership` | merged (`eda2ff9`) |
+| G2 HTTP readiness / capability | S01, S06 | `fix/g2-capability` | merged (`1bdd97e`) |
+| G3 storage / deadline / PNG | S05, S08, S09 | `fix/g3-store-media` | merged (`efb4312`) |
+| G4 integration QA | S01–S09 regressions and release gate | `fix/g4-qa` | merged (`2e468f2`) |
+| Core integration fixes | CPU health in the capability refresh; claim-bounded `SQLITE_BUSY` | `main` | `003f9df`, `b8e030c` |
+
+| Finding | Correction | Regression evidence |
+|---|---|---|
+| S01 delayed readiness | managed start waits in a bounded, cancellable `readiness_seconds` window (default 5 s, also bounded by the claim minus 1 s); only transport refusals retry; missing credentials, 401/403 and degraded services fail immediately; one load and one generate POST, and no generate retry after an uncertain acknowledgement | `tests/backends/test_stable_audio_readiness.py`, `tests/integration/test_recheck2_regressions.py` (S01) |
+| S02 non-loopback binding | Core preflight rejects any non-loopback endpoint before `Runtime.start`; a refused start marks the GPU backends invalid, skips their probes and keeps the CPU control plane serving | `tests/core/test_startup_wiring.py`, `tests/core/test_binding_validation.py`, integration S02 |
+| S03 GPU identity | global `device_uuid` must equal every GPU binding UUID; Runtime re-checks it at start and per GPU plan before any lock/unit action; no multi-GPU support | `tests/runtime/test_binding.py`, `tests/core/test_startup_wiring.py`, integration S03 |
+| S04 stop attribution | historical known PIDs are separated from this stop's completeness; the pre-stop freshness flag is reset before every stop and residual compute is excused only after a trustworthy current read, otherwise quarantine | `tests/runtime/test_stop_attribution.py`, integration S04 |
+| S05 capacity across rename | a written temp stays in the reservation ledger until the rename settles; `usage()` counts settled objects, intake, staging and quarantine; `usage() + reserved_bytes` never exceeds the budget across a concurrent scan/rename | `tests/core/test_storage_capacity.py`, integration S05 |
+| S06 observed capability | `Container.refresh_catalog()` publishes `describe()`/`last_health` after `runtime.execute` with no probe, unit action or `/v1/backends` read; an over-limit submit is 422 and MCP sees the same document | `tests/core/test_capability_refresh.py`, `tests/e2e/test_mcp_stdio.py`, integration S06 |
+| S07 missing sample | a missing/incomplete sample before any unit start/load/run is `AdmissionWithdrawn("gpu_offline")`; Core requeues and a persistent outage reaches `RESOURCE_WAIT_EXPIRED` with zero side effects | `tests/runtime/test_withdrawal_requeue.py`, integration S07 |
+| S08 busy timeout | publication bounds SQLite's busy timeout by the remaining claim time (≤ 5 s ceiling); an expired busy/locked error becomes `CommitExpired` → `FAILED/TIMEOUT` with zero assets, and cancel ordering is unchanged | `tests/core/test_deadlines.py`, integration S08 |
+| S09 PNG palette/deflate | colour type 3 requires a valid `PLTE` before the first IDAT; `zlib.error` is `InvalidMedia` (import 422, generated `FAILED/ARTIFACT_INVALID`); valid indexed and Adam7 images still pass | `tests/core/test_media_validation.py`, integration S09 |
+
+Integration notes:
+
+- The audit diagnostic `audit/recheck-2f601bc/verify.py` aborts where it
+  asserts the old defect (for example a 4 s submit returning `202`); its exit
+  status is not acceptance.  The corrected outcomes are asserted by
+  `tests/integration/test_recheck2_regressions.py` (19 cases).
+- The S05 audit barrier monkeypatches `_finalise_temp` with the old positional
+  signature; the corrected ledger assertions are used instead.
+- The S08 core test failed once in a loaded full-suite run because SQLite
+  returned `SQLITE_BUSY` microseconds before the monotonic guard.  A
+  claim-bounded wait now raises `CommitExpired` directly; the test passed 20
+  consecutive runs after the change.
+
+Recheck gate at `b8e030c` (+ docs):
+
+- `contracts/validate.py`: **OK**
+- standard pytest: **758 passed, 4 skipped** (two consecutive full runs)
+- MCP: **123 passed**
+- web typecheck/build/tests: **54 passed**
+- browser: **4 passed** (Chromium/Firefox × 1280×900/480×800)
+- real stdio MCP: **3 passed**
+- wheel from an empty directory: migration, one mock job and digest OK
+
+A16 real GPU/NVML/systemd, a real Stable Audio instance, GitHub Actions
+execution and product-specific MCP clients remain unverified operator gates.
