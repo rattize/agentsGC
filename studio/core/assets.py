@@ -847,6 +847,9 @@ class AssetRepository:
                         (asset_id, parent_id),
                     )
                 elif parent_path not in by_path:
+                    # The adapter-provided path is never retained: it can leak
+                    # a host path or worker layout.  Record a safe reason plus
+                    # the artifact's own ordinal/role instead.
                     connection.execute(
                         "INSERT INTO audit_log(at, principal_id, kind, detail_json)"
                         " VALUES (?, NULL, 'provenance_ignored', ?)",
@@ -856,8 +859,9 @@ class AssetRepository:
                                 {
                                     "job_id": job["id"],
                                     "asset_id": asset_id,
-                                    "parent_path": str(parent_path),
                                     "reason": "unknown_parent_path",
+                                    "role": role,
+                                    "ordinal": ordinal,
                                 }
                             ),
                         ),
