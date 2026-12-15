@@ -429,3 +429,27 @@ credentials, a physical `ENOSPC`/power-loss recovery exercise, GitHub Actions
 execution, product MCP clients (OpenCode/Codex/Claude Code) and real SSH/TLS.
 The U02 raw-subprocess bypass remains a documented residual until the internal
 worker boundary is changed by its owners.
+
+### KI-6 fix and final merged gate
+
+KI-6 is resolved by `f7d3521`: `_execute` keeps `Content-Type`/`Content-Length`
+on the generate POST and passes only the authentication headers to the
+body-less `GET /jobs`, cancel, metadata and download requests.  The strict
+`xfail` was removed; the real-loopback U03 success regression now passes with
+one health, one catalogue, one load, one generate and a valid RIFF/WAVE.
+
+Final gate on the merged tree (code `210ad7f` plus the KI-6 test update):
+
+- `contracts/validate.py`: **OK**.
+- `uv run --locked --no-sync pytest -q`: **864 passed, 4 skipped** (245.08 s);
+  the four skips are the opt-in browser cases.
+- MCP: **123 passed**.
+- web typecheck/build: **OK**; **54 tests passed**.
+- Browser (Chromium/Firefox × 1280×900/480×800): **4 passed**.
+- Real stdio MCP + wheel packaging: **8 passed** (six stdio cases including
+  the two U04 cases, two wheel cases).
+- `uvx --offline ruff check --select F821 studio mcp/src mcp/tests tests
+  contracts audit`: **clean**.
+- `audit/recheck-2bac20c/reproduce.py` still exits 1 at its old U01 assertion
+  (`new.ownership.owned` after hand-off); the corrected outcomes are asserted
+  by `tests/integration/test_recheck4_regressions.py` and the owner suites.

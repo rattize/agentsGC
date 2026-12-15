@@ -827,15 +827,6 @@ async def test_real_loopback_persistent_refusal_sends_one_health(
     assert upstream.paths == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Backends defect: _execute reuses the POST headers (including "
-        "Content-Length) for the GET /jobs poll, so a real HTTP transport "
-        "raises LocalProtocolError. Owner: studio/backends/stable_audio. "
-        "Remove this marker when the header scope is fixed."
-    ),
-)
 async def test_real_loopback_success_inside_the_window_loads_and_generates_once(
     tmp_path: Path,
 ) -> None:
