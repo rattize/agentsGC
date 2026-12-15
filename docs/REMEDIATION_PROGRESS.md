@@ -125,3 +125,33 @@ Still unverified: A16 real GPU/NVML/systemd measurements, real Stable Audio
 qualification, GitHub Actions execution, and product-specific MCP clients.
 `systemd-analyze verify ops/runtime/creation-gpu-worker.service` remains a
 static-only check because the example worker executable is not installed.
+
+## Independent re-audit (58e1d50) — R01–R10
+
+The re-audit reports are preserved under `audit/recheck-58e1d50/`.  Findings
+and the integration map live in `tests/integration/RECHECK_REGRESSIONS.md`.
+
+| Finding | Correction | Regression evidence |
+|---|---|---|
+| R01 managed cold start | stopped dedicated unit is a valid `ready` cold state; Runtime starts exactly one unit; authenticated health/cache/revision precedes load; dynamic schema refresh is separate from the execution digest | `tests/integration/test_recheck_regressions.py`, `tests/core/test_managed_cold_start.py` |
+| R02 binding preflight | unit/device/endpoint mismatch refuses before `Runtime.start`; no unit start/stop/reclaim or health request; CPU control plane stays up | `tests/core/test_binding_validation.py`, integration R02 cases |
+| R03 execution admission | the latest sample is re-evaluated before cold start/warm reuse/post-stop replacement; start/load/run stay 0; Core requeues `AdmissionWithdrawn` | `tests/runtime/test_execution_admission.py`, `tests/core/test_execution_withdrawal.py` |
+| R04 stop attribution | pre-stop cgroup completeness is retained; residual compute without attribution → `CLEANUP_UNVERIFIED`/`QUARANTINED`; clean restart recovers | `tests/runtime/test_stop_attribution.py` |
+| R05 writer contention | the claim deadline is guarded after `BEGIN IMMEDIATE` and before COMMIT; expired publication rolls back to `FAILED/TIMEOUT` with zero assets/files | `tests/core/test_publication.py`, `tests/integration/test_recheck_regressions.py` |
+| R06 capacity | one reservation ledger covers objects, staging, incoming, private inputs and pending writes; concurrent writers cannot over-commit | `tests/core/test_storage_capacity.py`, integration R06 cases |
+| R07 preview-only | result roles/parents/preview kinds are validated before publication; preview-only → `FAILED/ARTIFACT_INVALID` with zero assets | `tests/core/test_publication.py`, integration R07 cases |
+| R08 PNG layout | scanline/Adam7 row lengths and filter bytes are validated from the bounded inflate stream; empty/short/extra rows are rejected | `tests/core/test_media_validation.py` |
+| R09 legacy rows | stored model digest is compared before a NULL-fingerprint row may adopt the current snapshot; changed definition fails closed with zero executions | `tests/core/test_snapshot.py`, integration R09 cases |
+| R10 session/provenance | `GET /v1/session` enforces the declared `session` scope (200/401/403); unknown parent audit uses a safe reason without the adapter path | `tests/integration/test_openapi_matrix.py`, `tests/core/test_provenance.py` |
+
+Recheck gate at `77fe395` + the KI-5 test correction:
+
+- `contracts/validate.py`: **OK**
+- standard pytest: **689 passed, 4 skipped**
+- MCP: **123 passed**
+- web typecheck/build/tests: **54 passed**
+- browser: **4 passed** (Chromium/Firefox × 1280×900/480×800)
+- wheel from an empty directory: migration, one mock job and digest OK
+
+A16 real GPU/systemd, real Stable Audio qualification, GitHub Actions
+execution and product-specific MCP clients remain unverified operator gates.
