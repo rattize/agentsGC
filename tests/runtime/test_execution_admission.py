@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from studio.contracts.runtime import RuntimeFault
+from studio.runtime.runtime import AdmissionWithdrawn
 from studio.runtime.units import FakeUnitController
 from tests.runtime.conftest import fake_plan, make_harness, noop_emit
 
@@ -98,6 +99,69 @@ async def test_missing_sample_collapse_withdraws_the_cold_start(tmp_path: Path) 
 
         assert excinfo.value.code == "INTERNAL"
         await _assert_no_work(harness)
+    finally:
+        await harness.runtime.close()
+
+
+async def test_missing_sample_withdraws_with_the_gpu_offline_reason(tmp_path: Path) -> None:
+    """S07: before any side effect the job must requeue, not fail."""
+
+    harness = await make_harness(tmp_path).start()
+    try:
+        plan = fake_plan()
+        assert await harness.runtime.admit(plan) is None
+        harness.observer.fail(1)
+
+        with pytest.raises(AdmissionWithdrawn) as excinfo:
+            await harness.runtime.execute(plan, noop_emit)
+
+        assert excinfo.value.wait_reason == "gpu_offline"
+        # The public enum is unchanged; Core reads ``wait_reason``.
+        assert excinfo.value.code == "INTERNAL"
+        await _assert_no_work(harness)
+    finally:
+        await harness.runtime.close()
+
+
+async def test_incomplete_sample_withdraws_with_the_gpu_offline_reason(
+    tmp_path: Path,
+) -> None:
+    harness = await make_harness(tmp_path).start()
+    try:
+        plan = fake_plan()
+        assert await harness.runtime.admit(plan) is None
+        harness.observer.fail_compute(1)
+
+        with pytest.raises(AdmissionWithdrawn) as excinfo:
+            await harness.runtime.execute(plan, noop_emit)
+
+        assert excinfo.value.wait_reason == "gpu_offline"
+        await _assert_no_work(harness)
+    finally:
+        await harness.runtime.close()
+
+
+async def test_warm_reuse_with_a_missing_sample_is_a_requeue(tmp_path: Path) -> None:
+    harness = await make_harness(tmp_path).start()
+    try:
+        first = fake_plan()
+        await harness.runtime.execute(first, noop_emit)
+        await harness.runtime.finish(first.fence, keep_warm=True)
+
+        second = fake_plan(
+            fence="fence-2", job_id="00000000-0000-4000-8000-000000000002"
+        )
+        assert await harness.runtime.admit(second) is None
+        harness.observer.fail(1)
+
+        with pytest.raises(AdmissionWithdrawn) as excinfo:
+            await harness.runtime.execute(second, noop_emit)
+
+        assert excinfo.value.wait_reason == "gpu_offline"
+        # The warm worker was neither reused nor restarted.
+        assert harness.unit.start_calls == 1
+        assert len(harness.adapter.load_calls) == 1
+        assert len(harness.adapter.run_calls) == 1
     finally:
         await harness.runtime.close()
 

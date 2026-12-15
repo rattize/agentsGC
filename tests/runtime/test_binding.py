@@ -40,18 +40,20 @@ class TaggedUnit(FakeUnitController):
 
 
 def two_backend_settings(tmp_path: Path, **overrides: object) -> dict[str, object]:
+    # One Studio owns one GPU: the global identity and every GPU binding name
+    # the same device (S03).  Two backends still prove per-backend unit routing.
     settings: dict[str, object] = {
         "mode": "fake",
-        "device_uuid": "GPU-global",
+        "device_uuid": "GPU-fixture",
         "lock_path": str(tmp_path / "gpu.lock"),
         "units": {"mock": "worker-mock", "stable-audio": "worker-audio"},
         "backends": {
             "mock": {
-                "device_uuid": "GPU-mock",
+                "device_uuid": "GPU-fixture",
                 "endpoint": "http://127.0.0.1:8765",
             },
             "stable-audio": {
-                "device_uuid": "GPU-audio",
+                "device_uuid": "GPU-fixture",
                 "endpoint": "http://127.0.0.1:8766",
             },
         },
@@ -213,8 +215,8 @@ async def test_bindings_are_reported_for_diagnostics(tmp_path: Path) -> None:
     harness = await TwoBackend(tmp_path).start()
     try:
         assert harness.runtime.unit_bindings == {
-            "mock": ("worker-mock", "GPU-mock", "http://127.0.0.1:8765"),
-            "stable-audio": ("worker-audio", "GPU-audio", "http://127.0.0.1:8766"),
+            "mock": ("worker-mock", "GPU-fixture", "http://127.0.0.1:8765"),
+            "stable-audio": ("worker-audio", "GPU-fixture", "http://127.0.0.1:8766"),
         }
     finally:
         await harness.close()
@@ -226,6 +228,11 @@ async def _refused_start(tmp_path: Path, settings: dict[str, object]) -> Runtime
         await harness.runtime.start()
     assert excinfo.value.code == "INTERNAL"
     assert excinfo.value.public_message == "Runtime configuration is invalid"
+    # A refused configuration starts, stops and reclaims nothing.
+    assert harness.mock_unit.start_calls == 0
+    assert harness.mock_unit.stop_calls == []
+    assert harness.audio_unit.start_calls == 0
+    assert harness.audio_unit.stop_calls == []
     return excinfo.value
 
 
@@ -270,6 +277,55 @@ async def test_nvml_requires_a_device_uuid_per_binding(tmp_path: Path) -> None:
     await _refused_start(tmp_path, settings)
 
 
+async def test_device_identity_mismatch_refuses_start_without_any_unit_action(
+    tmp_path: Path,
+) -> None:
+    """The observer's global UUID and the binding's UUID must be the same GPU."""
+
+    settings = two_backend_settings(tmp_path)
+    settings["device_uuid"] = "GPU-observed"
+    settings["backends"]["mock"]["device_uuid"] = "GPU-bound"
+    await _refused_start(tmp_path, settings)
+
+    # Admission and execution under the same identity are refused too, so a
+    # mismatched profile can never start the worker of another GPU.
+    harness = TwoBackend(tmp_path, settings=settings)
+    with pytest.raises(RuntimeFault) as excinfo:
+        await harness.runtime.admit(mock_plan())
+    assert excinfo.value.code == "INTERNAL"
+    assert harness.mock_unit.start_calls == 0
+    assert harness.mock_unit.stop_calls == []
+
+
+async def test_missing_global_device_uuid_with_a_bound_gpu_is_refused(
+    tmp_path: Path,
+) -> None:
+    settings = two_backend_settings(tmp_path, device_uuid=None)
+    settings["backends"] = {
+        "mock": {"endpoint": "http://127.0.0.1:8765"},
+        "stable-audio": {"endpoint": "http://127.0.0.1:8766"},
+    }
+    await _refused_start(tmp_path, settings)
+
+
+async def test_one_matching_device_identity_starts_and_is_reported(
+    tmp_path: Path,
+) -> None:
+    harness = await TwoBackend(tmp_path).start()
+    try:
+        status = await harness.runtime.status()
+        assert status["device_uuid"] == "GPU-fixture"
+        assert {
+            device for _, device, _ in harness.runtime.unit_bindings.values()
+        } == {"GPU-fixture"}
+
+        await harness.runtime.execute(mock_plan(), noop_emit)
+        assert harness.mock_unit.start_calls == 1
+        assert harness.audio_unit.start_calls == 0
+    finally:
+        await harness.close()
+
+
 async def test_gpu_plan_for_a_cpu_only_backend_is_refused(tmp_path: Path) -> None:
     settings = two_backend_settings(tmp_path)
     settings["backends"]["mock"] = {"lane": "cpu"}
@@ -299,7 +355,7 @@ async def test_cpu_lane_adapter_needs_no_gpu_binding(tmp_path: Path) -> None:
     settings["units"] = {"stable-audio": "worker-audio"}
     settings["backends"] = {
         "stable-audio": {
-            "device_uuid": "GPU-audio",
+            "device_uuid": "GPU-fixture",
             "endpoint": "http://127.0.0.1:8766",
         }
     }
