@@ -102,11 +102,11 @@ def test_collect_rejects_an_inode_swap_after_open(tmp_path, monkeypatch) -> None
     (staging / "out.png").write_bytes(original)
     real = store._copy_fd_to_temp
 
-    def swap_then_copy(source_fd, expected_bytes):
+    def swap_then_copy(source_fd, expected_bytes, *args, **kwargs):
         temp_path = staging / "replacement.png"
         temp_path.write_bytes(replacement)
         os.replace(temp_path, staging / "out.png")
-        return real(source_fd, expected_bytes)
+        return real(source_fd, expected_bytes, *args, **kwargs)
 
     monkeypatch.setattr(store, "_copy_fd_to_temp", swap_then_copy)
     with pytest.raises(StorageError) as excinfo:
