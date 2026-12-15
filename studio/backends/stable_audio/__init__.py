@@ -199,10 +199,12 @@ class _HealthSnapshot:
 
     ``transport_refusal`` is the only retryable startup state: no HTTP response
     was received at all because the connection was refused.  ``expired`` marks a
-    response that arrived after the readiness deadline, which is a readiness
-    decision (never retried, never followed by a load).  ``qualified`` is the
-    adapter's verified-capability flag: the observed duration bound is only
-    advertised while it is true.
+    response that did not complete inside the readiness deadline, which is a
+    readiness decision (never retried, never followed by a load).
+    ``max_duration`` is the raw value this probe observed.  ``qualified`` is
+    true only when that value was published together with its qualification
+    (a fully ``ok`` probe or a successful load); it is not the adapter's
+    current flag, which ``StableAudioAdapter.qualified`` reports.
     """
 
     status: Literal["ok", "degraded", "offline"]
@@ -305,10 +307,11 @@ class StableAudioAdapter:
             settings.get("readiness_seconds"), _DEFAULT_READINESS_SECONDS, minimum=0.0
         )
         self._observed_max_duration: float | None = None
-        #: True only while the observed duration bound is verified: set by a
-        #: fully ``ok`` authenticated probe or by a successful ``load`` response,
-        #: cleared at the start of every load attempt.  ``describe`` never
-        #: advertises the observed bound while this is false.
+        #: True only while the observed duration bound is verified: set together
+        #: with the value by a fully ``ok`` authenticated probe or by a
+        #: successful ``load`` response, cleared at the start of every load
+        #: attempt.  A failed/degraded probe leaves it untouched.  ``describe``
+        #: never advertises the observed bound while this is false.
         self._qualified = False
         self._timeout_seconds = _as_int(settings.get("timeout_seconds"), 600)
         self._max_artifact_bytes = _as_int(
@@ -412,8 +415,15 @@ class StableAudioAdapter:
         startup health check to downgrade an unhealthy model.  Keys: ``status``,
         ``cuda_available``, ``cached``, ``revision``, ``max_duration``,
         ``model``, ``repo``, ``health_code``, ``models_code``, ``expired`` and
-        ``qualified``.  ``max_duration`` is the last observed upstream value;
-        it is only advertised by ``describe`` while ``qualified`` is true.
+        ``qualified``.
+
+        ``max_duration`` is the raw value *this* probe observed (``None`` when
+        the response did not complete).  ``qualified`` is true only when that
+        value was published, i.e. on a fully ``ok`` probe or a successful load.
+        A degraded probe therefore reports its raw value with
+        ``qualified=False`` even while the adapter still advertises an earlier
+        qualified bound; read :attr:`qualified` and ``describe`` for the bound
+        in force.
         """
 
         if self._last_health is None:
@@ -425,9 +435,12 @@ class StableAudioAdapter:
         """True when the observed duration bound is verified and advertised.
 
         A fully ``ok`` authenticated probe or a successful ``POST
-        /models/load`` sets it; every load attempt clears it first, so a failed
-        load never advertises the value it merely observed.  A failed generation
-        does not clear it.  No I/O is performed by this property.
+        /models/load`` publishes the observed bound and sets it; every load
+        attempt clears it first, so a failed load never advertises the value it
+        merely observed.  A failed or degraded probe leaves it (and the
+        published value) untouched.  A failed generation does not clear it.
+        When the probe reported no bound there is nothing to qualify, so the
+        flag stays false.  No I/O is performed by this property.
         """
 
         return self._qualified
@@ -606,18 +619,38 @@ class StableAudioAdapter:
         headers: Mapping[str, str],
         deadline: float | None,
     ) -> httpx.Response:
-        return await client.get(
-            path, headers=headers, timeout=self._request_timeout(deadline)
-        )
+        """One GET bounded by the whole remaining readiness window.
+
+        ``httpx`` applies its read timeout per read operation, so a server that
+        sends headers immediately and then trickles the body can keep one
+        exchange alive far beyond the configured timeout.  ``asyncio.timeout``
+        bounds the complete exchange, including reading the full response body.
+        The caller checks the deadline before issuing the request, so an
+        expired window never starts a new one; the guard here is defence in
+        depth.
+        """
+
+        timeout = self._request_timeout(deadline)
+        if deadline is None:
+            return await client.get(path, headers=headers, timeout=timeout)
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(remaining):
+            return await client.get(path, headers=headers, timeout=timeout)
 
     def _read_health_document(
         self, document: Mapping[str, object] | None
     ) -> tuple[bool | None, float | None]:
         """Read the CUDA flag and ``service_max_duration`` from ``/health``.
 
-        The observed limit is recorded even when the catalogue is empty or
-        broken, so ``last_health`` can report what the service actually said.
-        ``describe`` publishes it only while the adapter is qualified.
+        The observed limit is **probe-local**: it is returned to the caller and
+        recorded in ``last_health`` so the raw value can be reported, but it is
+        never written to the published bound here.  A degraded probe (a failed
+        catalogue, CUDA/cache/revision mismatch, late answer) therefore cannot
+        replace a bound that an earlier fully verified probe qualified.  Only
+        :meth:`health` (fully ``ok``) and a successful :meth:`load` publish the
+        value together with the qualification flag.
         """
 
         cuda: bool | None = None
@@ -634,45 +667,55 @@ class StableAudioAdapter:
             value = float(raw_duration)
             if value > 0:
                 max_duration = value
-                self._observed_max_duration = value
         return cuda, max_duration
 
     async def _probe(self, *, deadline: float | None = None) -> _HealthSnapshot:
         """Read ``/health`` and ``/models`` and decide real readiness.
 
-        ``deadline`` is the monotonic end of the readiness window.  It bounds
-        each request (:meth:`_request_timeout`) and the decision: a response
-        that arrives after it is not accepted (``expired``) and no further GET
-        is sent once it has passed.  ``health`` passes no deadline, so a
-        diagnostic probe is never bounded by a readiness window.
+        ``deadline`` is the monotonic end of the readiness window.  One
+        deadline bounds the complete exchange of each GET, including reading
+        the full response body (:meth:`_get`).  A response that is still in
+        flight at the deadline is cancelled, never accepted (``expired``), and
+        no further GET is sent once the deadline has passed.  ``health`` passes
+        no deadline, so a diagnostic probe is never bounded by a readiness
+        window.
 
-        The probe never raises.  A connection refusal before any response is
-        the only ``transport_refusal`` (the sole retryable startup state).  A
-        read timeout, protocol error or reset is a decision, not a startup
-        wait.  ``/health``'s explicit non-200 answer is preserved and the
-        catalogue is not requested; a catalogue failure after a ``200`` health
-        is a reachable-but-degraded service.
+        The probe never raises (except cancellation).  A connection refusal
+        before any response is the only ``transport_refusal`` (the sole
+        retryable startup state).  A read timeout, protocol error, reset or a
+        window expiry is a decision, not a startup wait.  ``/health``'s
+        explicit non-200 answer is preserved and the catalogue is not
+        requested; a catalogue failure after a ``200`` health is a
+        reachable-but-degraded service.
+
+        ``max_duration`` is the raw value this probe observed; the snapshot's
+        ``qualified`` flag is false until :meth:`health` or :meth:`load`
+        publishes it.
         """
 
-        qualified = self._qualified
         if not self._enabled:
-            return _HealthSnapshot("offline", qualified=qualified)
+            return _HealthSnapshot("offline")
         client = self._client
         if client is None:
-            return _HealthSnapshot("offline", qualified=qualified)
+            return _HealthSnapshot("offline")
         headers = self._auth_headers()
         if headers is None:
-            return _HealthSnapshot("offline", qualified=qualified)
+            return _HealthSnapshot("offline")
 
         loop = asyncio.get_running_loop()
+        if deadline is not None and loop.time() >= deadline:
+            # The window was consumed before the first request: issue nothing.
+            return _HealthSnapshot("offline", expired=True)
         try:
             health_response = await self._get(client, "/health", headers, deadline)
         except (httpx.ConnectError, httpx.ConnectTimeout):
-            return _HealthSnapshot(
-                "offline", transport_refusal=True, qualified=qualified
-            )
+            return _HealthSnapshot("offline", transport_refusal=True)
+        except TimeoutError:
+            # The response (headers and/or body) did not finish inside the
+            # window.  Nothing was observed and nothing is retried.
+            return _HealthSnapshot("degraded", expired=True)
         except httpx.HTTPError:
-            return _HealthSnapshot("offline", qualified=qualified)
+            return _HealthSnapshot("offline")
 
         health_code = health_response.status_code
         health_document = _json_object(health_response) if health_code == 200 else None
@@ -689,7 +732,6 @@ class StableAudioAdapter:
                 health_code=health_code,
                 cuda_available=cuda,
                 max_duration=max_duration,
-                qualified=qualified,
             )
 
         if deadline is not None and loop.time() >= deadline:
@@ -702,7 +744,6 @@ class StableAudioAdapter:
                 cuda_available=cuda,
                 max_duration=max_duration,
                 expired=True,
-                qualified=qualified,
             )
 
         try:
@@ -715,7 +756,14 @@ class StableAudioAdapter:
                 health_code=health_code,
                 cuda_available=cuda,
                 max_duration=max_duration,
-                qualified=qualified,
+            )
+        except TimeoutError:
+            return _HealthSnapshot(
+                "degraded",
+                health_code=health_code,
+                cuda_available=cuda,
+                max_duration=max_duration,
+                expired=True,
             )
         except httpx.HTTPError:
             return _HealthSnapshot(
@@ -723,7 +771,6 @@ class StableAudioAdapter:
                 health_code=health_code,
                 cuda_available=cuda,
                 max_duration=max_duration,
-                qualified=qualified,
             )
 
         models_code = models_response.status_code
@@ -794,17 +841,33 @@ class StableAudioAdapter:
             model=matched_name or self._model_name,
             repo=matched_repo or self._model_repo,
             expired=expired,
-            qualified=qualified,
         )
+
+    def _publish_observed(self, max_duration: float | None) -> None:
+        """Publish an observed bound and its qualification flag together.
+
+        Only a fully ``ok`` probe or a successful ``POST /models/load`` calls
+        this.  When the probe reported no bound there is nothing new to
+        publish, so the previous value and flag stay untouched instead of
+        advertising an unrelated stale value as verified.
+        """
+
+        if max_duration is None:
+            return
+        self._observed_max_duration = max_duration
+        self._qualified = True
 
     async def health(self) -> LiteralHealth:
         snapshot = await self._probe()
         if snapshot.status == "ok":
             # A fully verified authenticated probe (health 200, catalogue 200,
-            # CUDA, cached, pinned revision) qualifies the observed bound.  It
-            # performs no load and no unit action.
-            self._qualified = True
-            snapshot = replace(snapshot, qualified=True)
+            # CUDA, cached, pinned revision) publishes the observed bound.  A
+            # failed/degraded probe publishes nothing: the previous qualified
+            # value and flag stay untouched.  No load and no unit action.
+            self._publish_observed(snapshot.max_duration)
+            snapshot = replace(
+                snapshot, qualified=snapshot.max_duration is not None
+            )
         self._last_health = snapshot
         return snapshot.status
 
@@ -824,7 +887,9 @@ class StableAudioAdapter:
         )
         return max(0.0, min(self._readiness_seconds, deadline_budget))
 
-    async def _probe_until_ready(self, plan: Plan) -> _HealthSnapshot:
+    async def _probe_until_ready(
+        self, plan: Plan
+    ) -> tuple[_HealthSnapshot, float | None]:
         """Retry only a connection refusal, inside one monotonic deadline.
 
         ``systemctl start`` returning does not mean the HTTP listener is
@@ -832,8 +897,13 @@ class StableAudioAdapter:
         ``GET /health`` + ``GET /models`` pair used by ``health``, bounded by a
         single monotonic deadline.  Only a connection refusal before any
         response is retried; a read timeout, a protocol error, an explicit
-        answer (401/403, any non-200) or a late response is a decision.
-        ``asyncio.sleep`` keeps the wait cancellable.
+        answer (401/403, any non-200), a window expiry or a late response is a
+        decision.  ``asyncio.sleep`` keeps the wait cancellable.
+
+        The deadline is checked at the top of every iteration, immediately
+        before the retry GET, so a sleep/backoff that reaches the deadline never
+        sends another request.  The deadline is returned so the caller can also
+        check it immediately before the load decision.
 
         Zero-window rule: ``readiness_seconds == 0`` (or a claim deadline with
         no room left after the safety margin) performs exactly one probe with
@@ -846,16 +916,26 @@ class StableAudioAdapter:
         # A zero window is the documented one-probe rule: no deadline rejection
         # (there is no wait to outlive), only one attempt.
         deadline = loop.time() + window if window > 0 else None
+        snapshot: _HealthSnapshot | None = None
         while True:
+            if deadline is not None and loop.time() >= deadline:
+                # The window (including a sleep/backoff) elapsed: issue no
+                # further request.  Keep the last refusal/decision detail.
+                if snapshot is None:
+                    snapshot = _HealthSnapshot("offline", expired=True)
+                else:
+                    snapshot = replace(snapshot, expired=True)
+                self._last_health = snapshot
+                return snapshot, deadline
             snapshot = await self._probe(deadline=deadline)
             self._last_health = snapshot
             if not snapshot.transport_refusal:
-                return snapshot
+                return snapshot, deadline
             if deadline is None:
-                return snapshot
+                return snapshot, deadline
             remaining = deadline - loop.time()
             if remaining <= 0:
-                return snapshot
+                return snapshot, deadline
             await asyncio.sleep(min(_READINESS_POLL_SECONDS, remaining))
 
     # -- errors ---------------------------------------------------------
@@ -901,13 +981,19 @@ class StableAudioAdapter:
 
         A load attempt starts unqualified: the observed duration bound is only
         advertised after the service confirms the load, so a failed load keeps
-        the configured/service bound.
+        the configured/service bound.  The readiness deadline is checked again
+        immediately before the load decision: a probe that became usable only
+        as the window elapsed never sends the POST.
         """
 
         self._require_model(plan)
         self._qualified = False
         client, headers = self._require_headers()
-        snapshot = await self._probe_until_ready(plan)
+        snapshot, deadline = await self._probe_until_ready(plan)
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            raise RuntimeFault(
+                "MODEL_UNAVAILABLE", "The audio service did not become ready in time"
+            )
         if snapshot.health_code in (401, 403):
             # A reachable service rejected the credentials: retrying cannot help
             # and must not reach the load or generation endpoints.
@@ -939,9 +1025,15 @@ class StableAudioAdapter:
                 "UPSTREAM_ERROR", "The audio service did not accept the load request"
             ) from None
         if response.status_code in (200, 201, 202, 204):
-            self._qualified = True
+            # The successful load qualifies the bound this probe observed.  The
+            # value and the flag are published together, and the snapshot is
+            # marked as the qualified one.
+            self._publish_observed(snapshot.max_duration)
             if self._last_health is not None:
-                self._last_health = replace(self._last_health, qualified=True)
+                self._last_health = replace(
+                    self._last_health,
+                    qualified=snapshot.max_duration is not None,
+                )
             revision = self._revision_from_response(response)
             if revision is not None:
                 self._revisions[plan.fence] = revision
