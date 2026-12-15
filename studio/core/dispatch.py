@@ -269,6 +269,7 @@ class Dispatcher:
         if self.container.runtime_degraded:
             self._gpu_quarantined = True
             return
+        recovery_jobs = sorted(self._quarantined_jobs)
         try:
             status = await self.container.runtime.status()
         except Exception:
@@ -282,18 +283,17 @@ class Dispatcher:
             and not self._unverified_transitions
             and not self.container.objects.native_active
         ):
-            # Runtime has proved recovery, so quarantined slots can be freed.
-            # These are durable writes: keep them off the event loop like every
-            # other tick write (U06).  Release every held slot *before* clearing
-            # the quarantine flag and the pending set: a transient SQLITE_BUSY
-            # must keep both so the next tick retries instead of leaking the
-            # slot forever (V04).  ``release_slot`` is idempotent, so a retry
-            # after a partial pass is safe.
+            # The observation covers the jobs already pending when it began.
+            # Retire each job after its durable release. A busy write or a
+            # concurrent failure leaves work for a fresh observation.
             try:
-                for job_id in sorted(self._quarantined_jobs):
+                for job_id in recovery_jobs:
                     await self._io.run(
                         RECOVERY_IO, self.container.jobs.release_slot, job_id
                     )
+                    self._quarantined_jobs.discard(job_id)
+                if self._recovery_pending():
+                    return
                 await self._io.run(
                     RECOVERY_IO, self.container.jobs.audit, "gpu_recovered"
                 )
@@ -304,8 +304,13 @@ class Dispatcher:
                 # pending job stay pending for the next tick.
                 logger.info("gpu recovery deferred code=DB_BUSY")
                 return
-            self._gpu_quarantined = False
-            self._quarantined_jobs.clear()
+            self._gpu_quarantined = self._recovery_pending()
+
+    def _recovery_pending(self) -> bool:
+        return bool(
+            self._quarantined_jobs or self._unverified_transitions
+            or self.container.objects.native_active
+        )
 
     async def _schedule_lane(self, lane: str) -> None:
         if lane == "gpu" and self._gpu_quarantined:

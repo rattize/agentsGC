@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -336,7 +337,7 @@ def _directory_chain(
         chain = [current]
         for index, part in enumerate(parts):
             if create_children and index:
-                _verify_directory_chain(parts[:index], chain)
+                _verify_directory_chain(base, parts[:index], chain)
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(part, mode=0o700, dir_fd=current)
             current = os.open(part, DIRECTORY_FLAGS, dir_fd=current)
@@ -345,45 +346,54 @@ def _directory_chain(
         yield chain
 
 
-def _verify_directory_chain(parts: tuple[str, ...], chain: list[int]) -> None:
+def _verify_directory_chain(base: Path, parts: tuple[str, ...], chain: list[int]) -> None:
+    if not os.path.samestat(os.stat(base, follow_symlinks=False), os.fstat(chain[0])):
+        raise StorageError("ARTIFACT_INVALID", "The worker output directory changed")
     for parent, part, child in zip(chain, parts, chain[1:]):
         current = os.stat(part, dir_fd=parent, follow_symlinks=False)
         if not os.path.samestat(current, os.fstat(child)):
             raise StorageError("ARTIFACT_INVALID", "The worker output directory changed")
 
 
-def _place_native_file(source: int, destination: int, name: str, verify: Callable[[], None]) -> None:
-    """Install a frame atomically without replacing an existing staged entry."""
-    original = os.stat(name, dir_fd=source, follow_symlinks=False)
-    if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
-        raise StorageError("ARTIFACT_INVALID", "The worker output file changed")
-    verify()
-    descriptor = os.open(
-        name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
-        0o600, dir_fd=destination,
-    )
-    try:
-        owned = os.fstat(descriptor)
-    finally:
-        os.close(descriptor)
-    try:
+def _native_entry_matches(parent: int, name: str, expected: os.stat_result) -> bool:
+    return os.path.samestat(os.stat(name, dir_fd=parent, follow_symlinks=False), expected)
+
+
+@contextmanager
+def _place_native_file(
+    source: int, destination: int, name: str, verify: Callable[[], None]
+) -> Iterator[os.stat_result]:
+    """Keep a placed inode pinned until the enclosing batch succeeds."""
+    with contextlib.ExitStack() as evidence:
+        original_fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=source
+        )
+        evidence.callback(os.close, original_fd)
+        original = os.fstat(original_fd)
+        if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+            raise StorageError("ARTIFACT_INVALID", "The worker output file changed")
         verify()
-        placeholder = os.stat(name, dir_fd=destination, follow_symlinks=False)
-        if not os.path.samestat(placeholder, owned):
-            raise StorageError("ARTIFACT_INVALID", "The worker output path was reused")
-        os.replace(name, name, src_dir_fd=source, dst_dir_fd=destination)
-        owned = original
-        with contextlib.suppress(OSError):
+        placeholder_fd = os.open(
+            name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600, dir_fd=destination,
+        )
+        evidence.callback(os.close, placeholder_fd)
+        placeholder = os.fstat(placeholder_fd)
+        try:
+            verify()
+            if not _native_entry_matches(destination, name, placeholder):
+                raise StorageError("ARTIFACT_INVALID", "The worker output path was reused")
+            os.replace(name, name, src_dir_fd=source, dst_dir_fd=destination)
             os.fsync(destination)
-        verify()
-    except BaseException:
-        # Roll back in the pinned directory, including if its visible path
-        # was replaced by a link. Leave somebody else's entry alone.
-        with contextlib.suppress(FileNotFoundError):
-            current = os.stat(name, dir_fd=destination, follow_symlinks=False)
-            if os.path.samestat(current, owned):
-                os.unlink(name, dir_fd=destination)
-        raise
+            verify()
+            yield original
+        except BaseException:
+            # The visible path may now name a different directory or inode.
+            with contextlib.suppress(FileNotFoundError):
+                current = os.stat(name, dir_fd=destination, follow_symlinks=False)
+                if os.path.samestat(current, placeholder) or os.path.samestat(current, original):
+                    os.unlink(name, dir_fd=destination)
+            raise
 
 
 def _make_tree_readonly(root: Path) -> list[tuple[tuple[str, ...], os.stat_result]]:
@@ -711,28 +721,34 @@ class _NativeProcess:
 
     def _move_output(self) -> None:
         """Move accepted files into staging after the group is gone."""
-        for relative, _source, _size in self._accepted:
-            parts = self._store._parts(relative)
-            parents = (self._fence, *parts[:-1])
-            try:
-                with (
-                    _directory_chain(self._output_dir, parts[:-1]) as source,
-                    _directory_chain(
-                        self._store.staging_dir, parents, create_children=True
-                    ) as target,
-                ):
-                    _place_native_file(
-                        source[-1], target[-1], parts[-1],
-                        lambda: _verify_directory_chain(parents, target),
+        staging = self._store.staging_dir
+        placed = []
+        try:
+            with contextlib.ExitStack() as batch:
+                for relative, _source, _size in self._accepted:
+                    parts = self._store._parts(relative)
+                    parents = (self._fence, *parts[:-1])
+                    target = batch.enter_context(
+                        _directory_chain(staging, parents, create_children=True)
                     )
-            except OSError as exc:
-                if exc.errno in (28, 122):
-                    raise StorageError(
-                        "DISK_FULL", "The data filesystem is full"
-                    ) from None
+                    verify = functools.partial(_verify_directory_chain, staging, parents, target)
+                    with _directory_chain(self._output_dir, parts[:-1]) as source:
+                        original = batch.enter_context(
+                            _place_native_file(source[-1], target[-1], parts[-1], verify)
+                        )
+                    placed.append((verify, target[-1], parts[-1], original))
+                for verify, target_fd, name, original in placed:
+                    verify()
+                    if not _native_entry_matches(target_fd, name, original):
+                        raise StorageError("ARTIFACT_INVALID", "The worker output file changed")
+        except OSError as exc:
+            if exc.errno in (28, 122):
                 raise StorageError(
-                    "ARTIFACT_INVALID", "The worker output could not be stored"
+                    "DISK_FULL", "The data filesystem is full"
                 ) from None
+            raise StorageError(
+                "ARTIFACT_INVALID", "The worker output could not be stored"
+            ) from None
         self._store._remove_native_output(self._fence)
 
     def _settle_sync(self, *, abort: bool, remove_staging: bool = True) -> RuntimeFault | None:
