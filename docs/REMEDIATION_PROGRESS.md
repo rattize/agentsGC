@@ -318,3 +318,114 @@ The four skips are the opt-in browser cases, executed separately above.  The
 audit diagnostic `audit/recheck-0d9a9ea/verify.py` still exits 1 at its
 old-defect assertions; the corrected observations are recorded above and are
 asserted by `tests/integration/test_recheck3_regressions.py`.
+
+## Independent re-audit (2bac20c) — U01–U06
+
+The fifth re-audit reports are preserved under `audit/recheck-2bac20c/`.  The
+audited implementation is `2bac20c` (audit HEAD `e5e0b10`).  Base for this
+package: the three remediation merges `5a4d2ce` (worker), `3a7249e`
+(backends) and `36023fd` (core), plus the QA expectation corrections
+`accf0dc`/`81ad9fa`.  Branch: `fix/r4-qa`; package commit `ff08723`, with
+the Stable Audio exact-fit follow-up `7101400` (this record follows in the docs
+commit).  Findings and the integration map live in
+`tests/integration/RECHECK4_REGRESSIONS.md`.
+
+| Package | Findings | Branch | State |
+|---|---|---|---|
+| Core hand-off / progress / DB loop | U01, U05, U06 | `fix/r4-core` | merged (`36023fd`) |
+| Backends readiness / qualified bound | U03, U04 | `fix/r4-backend` | merged (`3a7249e`) |
+| Worker native staging budget | U02 | `fix/r4-worker` | merged (`5a4d2ce`) |
+| Integration QA | U01–U06 regressions and release gate | `fix/r4-qa` | this record |
+
+| Finding | Correction | Regression evidence | Before → after (fixture) |
+|---|---|---|---|
+| U01 stale writer after hand-off | the final ownership check and SQL `COMMIT` run inside a process-wide `commit_guard`; `Container.release_store` takes the same guard before deactivating ownership and releasing the `flock`; `Dispatcher._io` tracks publication, claim, expiry, recovery and collection/copy I/O, and `close` waits past the grace until the real writer ends | `test_recheck4_regressions.py::test_final_commit_guard_keeps_the_store_until_the_writer_ends`, `test_collection_past_a_short_shutdown_grace_keeps_the_store`; preserved T01 cases and the real-process graceful hand-off/SIGKILL/second-Core cases | audit: the old thread committed `POST_PROCESSING→SUCCEEDED` and published 2 assets after the next owner took the lock; a collection past the 0.1 s grace deleted 2 staging files under the next owner → now a second `Container` gets `StoreLocked` while the real `COMMIT`/copy is held, the writer finishes before hand-off, the next owner sees no post-hand-off change, and the recovered job is `INTERRUPTED` with old staging reclaimed |
+| U02 native child exceeds the store budget | `spawn_worker` is the supported native boundary: the staging gate reserves the whole output quota before the child starts, the child gets `RLIMIT_FSIZE` in its own process group, a monitor kills a tree that grows past the quota, and the wrapper settles the ledger and raises `DISK_FULL`; a raw `create_subprocess_exec` bypass is charged by `usage()` and rejected at collection | `test_native_worker_over_budget_fails_disk_full_with_zero_fragments`, `test_raw_subprocess_bypass_is_charged_and_rejected_at_collection`, `test_native_worker_exact_fit_settles_and_publishes`, `test_stable_audio_exact_fit_settles_inside_the_budget`; preserved T02 mock exact-fit/concurrent/cancel/restart and Stable Audio normal paths | audit: cap 64 B, raw child usage 101 B, reserved 0, later `DISK_FULL` → now a `spawn_worker` child writing 101 B is `FAILED/DISK_FULL`, zero assets/fragments, sampled `usage+reserved <= 64`; a valid 79 B child plus its 79 B placement fits exactly in 158 B, a normal Stable Audio WAV plus its placement copy fits exactly in `2 x 4044 B`, and the raw bypass is documented as not stopped mid-write but is charged (101 B) and rejected at collection with zero assets |
+| U03 readiness window does not bound the whole body/retry | one monotonic deadline bounds the complete HTTP exchange including body reads; the deadline is checked before every retry GET and before the load decision | `test_real_loopback_slow_body_ends_readiness_near_the_window`, `test_real_loopback_persistent_refusal_sends_one_health`; preserved T03 slow health/models, 401/403, read timeout and cancellation; the real loopback success case is a strict `xfail` for the Backends header defect below | audit: 120 ms window, trickled body took 0.285 s, one `/health`; 35 ms window sent a second `/health` at 35.6 ms → now the loopback body ends at ~0.12 s with only `/health`, no `/models`/load/generate; the 35 ms persistent refusal sends exactly one `/health`; a success inside the window still performs one load and one generate once the header defect is fixed |
+| U04 a degraded probe widens the qualified bound | the `/health` observation is probe-local; only a fully `ok` probe or a successful load publishes the value and qualification together | `tests/e2e/test_mcp_stdio.py::test_mcp_keeps_the_qualified_bound_when_a_reprobe_is_degraded`, `test_mcp_reports_the_configured_bound_after_a_failed_load`; preserved T04 integration and stdio cases | audit: REST max/default 3/3 → 20/10, 4 s 422 → 503, adapter `qualified=True` → now after a health 20 s + catalogue 503 re-probe REST and the real stdio MCP still advertise 3/3, a 4 s submit is 422 while healthy and 503 while degraded (never accepted), a fully ok re-probe publishes 20/10 over both surfaces, a failed load keeps 30/10 unqualified and still accepts 4 s, and reading `get_model` adds no probe/start |
+| U05 another job's marker expiry deletes a fresh marker | marker expiry, the throttle decision, the write and terminal cleanup are one critical section; the marker lock is taken inside the SQLite write transaction | `test_marker_expiry_is_serialised_with_a_fresh_update`; preserved T06 cases | audit: the same fence accepted two ordinary updates and revision +2 → now A's fresh update waits for B's paused expiry, is accepted exactly once, the second same-tick update is refused, revision +1; `PREPARING→LOADING→RUNNING` transitions are immediate; failure and requeue leave no marker |
+| U06 SQLite writer wait blocks the API loop | wait-deadline expiry, lane claims and recovery writes run in the tracked worker-thread lane; a busy writer defers the tick instead of stalling the loop | `test_tick_and_loop_stay_responsive_during_sqlite_writer_contention`; preserved S08 busy-writer cases | audit: a 20 ms callback ran after 0.431 s → now with a real `BEGIN IMMEDIATE` held ~0.4 s the callback runs well under 0.15 s, the real tick waits off-loop and completes after release; three holds exceed the 1 s claim deadline, so the paused publication still settles `FAILED/TIMEOUT` with zero assets/files |
+
+### Reproduce.py observations
+
+`PYTHONPATH=. uv run --locked --no-sync python audit/recheck-2bac20c/reproduce.py`
+exits **1** at its first old-defect assertion (`commit_after_final_check` line
+125).  The exit status is not acceptance.  Running the diagnostic checks
+individually gives:
+
+- U01 commit: aborts at the old-defect assertion; the second owner cannot
+  acquire while the writer is held, so the diagnostic's "new owner already
+  owns" premise no longer holds.
+- U01 collection: `FileNotFoundError` when it tries to list the staging tree
+  after shutdown; the fixed Core has already removed it only after the copy
+  ended (the audit expected it to survive under the next owner).
+- U02 raw bypass: prints
+  `cap=64, usage=101, reserved=0; FAILED/DISK_FULL, assets=0` — the raw child is
+  charged and rejected at collection (documented residual), not stopped
+  mid-write.
+- U03 slow body, U03 refusal, U04, U05 and U06 abort where they assert the old
+  defect (late body, two `/health` GETs, widened 20/10 bound, two accepted
+  updates, 0.431 s callback).  The corrected outcomes are the integration/e2e
+  assertions listed above.
+
+### Gate at `fix/r4-qa`
+
+- `UV_OFFLINE=1 uv run --locked --no-sync python contracts/validate.py`:
+  **OK** (OpenAPI, shared schemas/examples, transitions, MCP mapping, stub).
+- `UV_OFFLINE=1 uv run --locked --no-sync pytest -q`: **863 passed, 4 skipped,
+  1 xfailed**, 241.81 s.  The four skips are the opt-in browser cases; the
+  xfail is the strict Backends header defect below.
+- `(cd mcp && UV_OFFLINE=1 uv run --locked --no-sync pytest -q)`: **123
+  passed**, 5.23 s.
+- `(cd web && npm run typecheck && npm run build && npm test)`: typecheck and
+  production build **OK** (Vite 500 kB chunk warning only), **54 tests
+  passed**.
+- `CREATION_BROWSER_TESTS=1 ... pytest tests/e2e/test_browser_smoke.py -v`:
+  **4 passed**, 59.24 s — Chromium 1280×900, Firefox 1280×900, Chromium
+  480×800, Firefox 480×800.
+- `pytest -q tests/e2e/test_mcp_stdio.py tests/core/test_wheel_packaging.py`:
+  **8 passed**, 12.55 s (six real stdio MCP cases including the two new U04
+  cases, and two wheel cases).
+- Wheel: built and unpacked into a temporary directory, then run from an empty
+  working directory; migration, one mock job (`SUCCEEDED`, artifacts present)
+  and the config digest (64 hex) succeeded (`tests/core/test_wheel_packaging.py`).
+- `uvx --offline ruff check --select F821 studio mcp/src mcp/tests tests
+  contracts audit`: **clean**.
+- U06 contention/deadline case: three separate reruns plus three internal
+  0.4 s writer holds each, all green.
+
+### Newly found application defect (owner: Backends)
+
+`studio/backends/stable_audio/__init__.py::_execute` reuses the POST request
+headers (including `Content-Length`) for `_poll`, `_cancel_upstream`,
+`_metadata` and `_download`.  A GET with a non-zero `Content-Length` and no
+body is rejected by `h11` before it leaves the client:
+
+```text
+h11._util.LocalProtocolError: Too little data for declared Content-Length
+```
+
+Reproduction: real app + real `StableAudioAdapter`, replace its client with a
+real `httpx.AsyncClient` pointed at a loopback Stable Audio fixture, then run
+`adapter.load(plan)` and `adapter.run(plan, emit)`.  `/health`, `/models`,
+`/models/load` and `/audio/generate` succeed; the first `GET /jobs/{id}` raises
+the error and the job settles `FAILED/WORKER_CRASH`.  The audit's MockTransport
+success case never exercises real HTTP framing.  The U03 success regression is
+a strict `xfail` until the header scope is fixed; it will XPASS (and fail the
+strict marker) when the Backends owner corrects it.  No application file was
+edited by this QA package.
+
+### Fixtures versus physical measurements and unverified operator gates
+
+Every U01–U06 measurement uses fixtures: a fake dedicated unit, a fake NVML
+observer, an `httpx.MockTransport` or a loopback HTTP fixture, temporary SQLite
+and a temporary data root.  The U02 byte counts are configured-ledger and
+temporary-filesystem measurements, not physical disk measurements; the U06
+writer hold is a temporary SQLite file, not a power-loss test.
+
+Unverified operator gates (none claimed by this record): A16 real
+GPU/NVML/systemd measurements, a real Stable Audio instance and real
+credentials, a physical `ENOSPC`/power-loss recovery exercise, GitHub Actions
+execution, product MCP clients (OpenCode/Codex/Claude Code) and real SSH/TLS.
+The U02 raw-subprocess bypass remains a documented residual until the internal
+worker boundary is changed by its owners.

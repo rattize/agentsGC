@@ -85,6 +85,34 @@ in `tests/e2e/test_mcp_stdio.py`; the map is
 [RECHECK3_REGRESSIONS.md](RECHECK3_REGRESSIONS.md).  This QA package found no
 new application defect while writing those regressions.
 
+## Recheck of `2bac20c` (U01–U06)
+
+The Core/Backends/Worker corrections are integrated.  The independent
+diagnostic still aborts where it asserts the old defect, so its exit status is
+not acceptance.  U01–U06 are asserted by
+`tests/integration/test_recheck4_regressions.py`, the two U04 cases in
+`tests/e2e/test_mcp_stdio.py` and the preserved owner-suite regressions; the map
+is [RECHECK4_REGRESSIONS.md](RECHECK4_REGRESSIONS.md).  This package found one
+new application defect (KI-6).
+
+### KI-6 — Stable Audio GET reuses the POST Content-Length (open, Backends)
+
+- **Owner:** Backends (`studio/backends/stable_audio/__init__.py::_execute`).
+- **Observed:** `_execute` passes the POST request headers — including
+  `Content-Length` — to `_poll`, `_cancel_upstream`, `_metadata` and
+  `_download`.  A real HTTP transport rejects the body-less GET before sending
+  it: `h11._util.LocalProtocolError: Too little data for declared
+  Content-Length`.  The job settles `FAILED/WORKER_CRASH`.
+- **Reproduction:** real app + real `StableAudioAdapter`, a real
+  `httpx.AsyncClient` against a loopback Stable Audio fixture, then
+  `adapter.load(plan)` and `adapter.run(plan, emit)`.  `/health`, `/models`,
+  `/models/load` and `/audio/generate` succeed; the first `GET /jobs/{id}`
+  raises.  The audit's MockTransport success case never exercises real HTTP
+  framing.
+- **Regression:** `tests/integration/test_recheck4_regressions.py::test_real_loopback_success_inside_the_window_loads_and_generates_once`
+  is a strict `xfail`; it asserts one load, one generate and a valid WAV and
+  will XPASS once the header scope is fixed.
+
 ## Flaky test observed during the F5 gate
 
 ### KI-5 — mixed collect/upload capacity assertion was over-specified (test defect, resolved)
