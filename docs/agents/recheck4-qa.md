@@ -30,16 +30,20 @@ The diagnostic `audit/recheck-2bac20c/reproduce.py` reproduces the defects on
   into a 64 B store: `FAILED/DISK_FULL`, zero assets, no staging/object
   fragment, and a sampler never observes `usage()+reserved_bytes > 64`.
   Normal mock/Stable Audio, exact-fit, concurrent upload/private input and
-  cancel/restart reclaim still pass.
+  cancel/restart reclaim still pass.  The audit's raw
+  `asyncio.create_subprocess_exec` bypass is a documented residual: the
+  supported native boundary is `spawn_worker`; assert that bypass is charged
+  and rejected at collection, not that it is stopped mid-write.
 - **U03** a real loopback server that streams a body every ~35 ms with a
   120 ms readiness window → readiness fails near the window, only `/health`
   (no `/models`), zero load/generate, `MODEL_UNAVAILABLE`; a 35 ms window with
   persistent connection refusal sends exactly one `/health`; a success just
   inside the window still performs one load and one generate with a valid WAV.
 - **U04** qualify 3 s, then `/v1/backends` sees health 20 s + catalogue 503:
-  REST and real stdio MCP `get_model` still advertise 3/3 and a 4 s submit is
-  422; a fully ok re-probe with 20 s publishes 20; a failed load keeps 30;
-  no extra probe/start.
+  REST and real stdio MCP `get_model` still advertise 3/3; a 4 s submit is
+  never accepted (the healthy 3 s state returns 422, and the degraded backend
+  may return 503 `MODEL_UNAVAILABLE` before validation).  A fully ok re-probe
+  with 20 s publishes 20; a failed load keeps 30; no extra probe/start.
 - **U05** two CPU fences and a fixed clock; pause one job's marker expiry
   before the pop, record A's new progress, resume: A accepts exactly one
   normal update, the second same-tick update is refused, revision +1; state
