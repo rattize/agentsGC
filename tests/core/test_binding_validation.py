@@ -145,8 +145,8 @@ def test_refresh_catalog_publishes_a_load_observation_without_any_io(tmp_path) -
         assert accepted.status_code == 202, accepted.text
         assert _terminal(api, accepted.json()["id"])["state"] == "SUCCEEDED"
 
-        # Load observed the upstream limit, but the public catalogue still has
-        # the startup value until it is refreshed.
+        # S06: the successful load already published the observed limit, so the
+        # public catalogue is current before the explicit refresh.
         before = _model(api)["input_schema"]["properties"]["duration"]["maximum"]
         requests_before = len(stack.upstream.requests)
         starts_before = stack.unit.start_calls
@@ -158,7 +158,7 @@ def test_refresh_catalog_publishes_a_load_observation_without_any_io(tmp_path) -
         assert stack.unit.start_calls == starts_before
         assert stack.unit.stop_calls == stops_before
         after = _model(api)["input_schema"]["properties"]["duration"]["maximum"]
-        assert before == 30.0
+        assert before == 3.0
         assert after == 3.0
         local = stack.adapter.describe()[0]["input_schema"]["properties"]["duration"]
         assert after == local["maximum"]

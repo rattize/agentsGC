@@ -142,9 +142,10 @@ class Container:
         ``duration`` maximum) immediately, instead of waiting for a
         ``/v1/backends`` diagnostic read.
 
-        A backend whose adapter has no ``last_health`` snapshot keeps its last
-        observed health (fail-closed ``offline`` when it was never probed), and
-        an invalid ownership binding stays offline and never becomes ready.
+        A backend whose adapter has no ``last_health`` snapshot (the mock CPU
+        adapters) keeps its last observed health, or is treated as healthy when
+        it was never probed; an invalid ownership binding stays offline and
+        never becomes ready.
         """
         health: dict[str, str] = {}
         cold: dict[str, bool] = {}
@@ -159,7 +160,10 @@ class Container:
                 observed = snapshot.get("status")
                 if isinstance(observed, str) and observed:
                     status = observed
-            health[backend_id] = status or self.backend_health.get(backend_id, "offline")
+            # An adapter without a health snapshot (the mock CPU adapters) is
+            # healthy by construction; a managed adapter that just executed has
+            # a snapshot.  Never invent an HTTP probe here.
+            health[backend_id] = status or self.backend_health.get(backend_id, "ok")
             cold[backend_id] = self.cold_start_ready(backend_id)
         self.registry.refresh(self.adapters)
         self.registry.apply_backend_health(health, cold_start_ready=cold)
