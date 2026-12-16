@@ -99,6 +99,8 @@ NATIVE_MONITOR_INTERVAL = 0.02
 #: the boundary stops waiting for it.  The whole group is already signalled.
 NATIVE_REAP_TIMEOUT = 10.0
 
+DISK_FULL_ERRNOS = (errno.ENOSPC, errno.EDQUOT)
+
 STORAGE_CODES = frozenset(
     {"ARTIFACT_INVALID", "DISK_FULL", "CLEANUP_UNVERIFIED", "INTERNAL"}
 )
@@ -269,7 +271,8 @@ def _force_rmtree(path: Path) -> None:
     except FileNotFoundError:
         return
     except NotADirectoryError:
-        _unlink(path)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
         return
     try:
         _make_dirs_writable(fd)
@@ -518,6 +521,9 @@ class _NativeProcess:
         "_accepted_total",
         "_stop_reader",
         "_reader_failure",
+        "_quiesced",
+        "_prepared_cleanup",
+        "_discard_staging",
         "_settled",
         "_failure",
         "_killed",
@@ -555,6 +561,9 @@ class _NativeProcess:
         self._accepted_total = 0
         self._stop_reader = threading.Event()
         self._reader_failure: RuntimeFault | None = None
+        self._quiesced = False
+        self._prepared_cleanup = False
+        self._discard_staging = False
         self._settled = False
         self._failure: RuntimeFault | None = None
         self._killed = False
@@ -653,7 +662,7 @@ class _NativeProcess:
                     0o600,
                 )
             except OSError as exc:
-                if exc.errno in (errno.EMFILE, errno.ENFILE):
+                if exc.errno in (*DISK_FULL_ERRNOS, errno.EMFILE, errno.ENFILE):
                     raise
                 raise _ProtocolError("the output path is not available") from None
             try:
@@ -690,9 +699,9 @@ class _NativeProcess:
             self._kill_group()
         except OSError as exc:
             self._reader_failure = RuntimeFault(
-                "DISK_FULL" if exc.errno in (28, 122) else "INTERNAL",
+                "DISK_FULL" if exc.errno in DISK_FULL_ERRNOS else "INTERNAL",
                 "The configured storage is full"
-                if exc.errno in (28, 122)
+                if exc.errno in DISK_FULL_ERRNOS
                 else "The worker output could not be read",
             )
             self._killed = True
@@ -782,14 +791,13 @@ class _NativeProcess:
                     if not _native_entry_matches(target, name, original):
                         raise StorageError("ARTIFACT_INVALID", "The worker output file changed")
         except OSError as exc:
-            if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            if exc.errno in DISK_FULL_ERRNOS:
                 raise StorageError("DISK_FULL", "The data filesystem is full") from None
             if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ENOSYS, errno.EOPNOTSUPP):
                 raise StorageError("INTERNAL", "Native placement is unavailable") from None
             raise StorageError(
                 "ARTIFACT_INVALID", "The worker output could not be stored"
             ) from None
-        self._store._remove_native_output(self._fence)
 
     def _settle_sync(self, *, abort: bool, remove_staging: bool = True) -> RuntimeFault | None:
         """Settle only after the supervisor and the actual reader prove quiescence."""
@@ -799,23 +807,37 @@ class _NativeProcess:
             if abort:
                 self._stop_reader.set()
                 self._kill_group()
-            try:
-                _await_native_reap(self._output_dir)
-            except StorageError as exc:
-                self._stop_reader.set()
+            if not self._quiesced:
+                try:
+                    _await_native_reap(self._output_dir)
+                except StorageError as exc:
+                    self._stop_reader.set()
+                    if self._reader.ident is not None:
+                        self._reader.join()
+                    self._close_read_fd()
+                    raise RuntimeFault(exc.code, exc.public_message) from None
                 if self._reader.ident is not None:
                     self._reader.join()
                 self._close_read_fd()
-                raise RuntimeFault(exc.code, exc.public_message) from None
-            if self._reader.ident is not None:
-                self._reader.join()
-            self._close_read_fd()
-            self._kill_group()
-            return self._settle_output(
-                abort=abort or self._stop_reader.is_set(), remove_staging=remove_staging
-            )
+                self._kill_group()
+                # Cleanup may remove the supervisor's marker before failing.
+                self._quiesced = True
+            abort = abort or self._stop_reader.is_set()
+            if not self._prepared_cleanup:
+                self._prepare_settlement(abort=abort, remove_staging=remove_staging)
+            if abort and remove_staging:
+                self._discard_staging = True
+            try:
+                if self._discard_staging:
+                    _force_rmtree(self._root)
+                self._store._close_native(self._fence, self._root, self._reservation)
+            except OSError:
+                raise RuntimeFault("INTERNAL", "The native output could not be cleaned up") from None
+            self._settled = True
+            return self._failure
 
-    def _settle_output(self, *, abort: bool, remove_staging: bool) -> RuntimeFault | None:
+    def _prepare_settlement(self, *, abort: bool, remove_staging: bool) -> None:
+        """Choose the outcome once so a cleanup retry cannot replay placement."""
         code = self._process.returncode
         growth = self._store._tree_bytes(self._root) - self._baseline
         failure = self._reader_failure
@@ -825,36 +847,21 @@ class _NativeProcess:
             over = True
         if code is not None and code == -getattr(signal, "SIGXFSZ", 25):
             over = True
+        self._store._restore_native_modes(self._fence)
         if over or abort:
-            self._store._restore_native_modes(self._fence)
-            self._store._remove_native_output(self._fence)
-            # Drop the worker's tree while it is still excluded from usage(),
-            # so no capacity sample ever counts the over-budget bytes.
-            if remove_staging:
-                _force_rmtree(self._root)
+            self._discard_staging = remove_staging
         else:
             try:
-                self._store._restore_native_modes(self._fence)
                 self._move_output()
             except StorageError as exc:
                 failure = RuntimeFault(exc.code, exc.public_message)
                 over = True
-                self._store._remove_native_output(self._fence)
-                # A valid staging parent with a conflicting entry is left to
-                # ordinary fence cleanup. The batch has removed its own files.
-                if not isinstance(exc, _NativeDestinationOccupied):
-                    _force_rmtree(self._root)
-        self._store._close_native(self._fence, self._root, self._reservation)
-        self._settled = True
-        if abort:
-            self._failure = None
-        elif over:
-            self._failure = failure or RuntimeFault(
-                "DISK_FULL", "The configured storage is full"
-            )
-        else:
-            self._failure = None
-        return self._failure
+                # Leave a verified parent and its conflicting entry to ordinary
+                # fence cleanup. The batch has removed its own files.
+                self._discard_staging = not isinstance(exc, _NativeDestinationOccupied)
+        if not abort and over:
+            self._failure = failure or RuntimeFault("DISK_FULL", "The configured storage is full")
+        self._prepared_cleanup = True
 
     async def _settle(
         self, *, abort: bool, remove_staging: bool = True
@@ -1004,6 +1011,7 @@ class _StoreStagingGate:
     ) -> _NativeProcess:
         store = self.store
         read_fd = write_fd = control_read = control_write = None
+        launched = False
         try:
             output_dir = store._begin_native_output(self.fence, self.root)
             read_fd, write_fd = os.pipe()
@@ -1016,14 +1024,24 @@ class _StoreStagingGate:
                 argv, quota, kwargs, env=base_env, pass_fds=(write_fd,),
                 control=control_read, lease=output_dir,
             )
-        except Exception:
-            store._close_native(self.fence, self.root, reservation)
+            launched = True
+        except Exception as exc:
+            disk_full = isinstance(exc, OSError) and exc.errno in DISK_FULL_ERRNOS
+            try:
+                store._close_native(self.fence, self.root, reservation)
+            except OSError:
+                with store._lock:
+                    store._failed_native_launches.add(self.fence)
+                if not disk_full:
+                    raise StorageError("INTERNAL", "The native output could not be cleaned up") from None
+            if disk_full:
+                raise StorageError("DISK_FULL", "The data filesystem is full") from None
             raise
         finally:
             for fd in (write_fd, control_read):
                 if fd is not None:
                     _close_fd(fd)
-            if self.fence not in store._native_reservations:
+            if not launched:
                 for fd in (read_fd, control_write):
                     if fd is not None:
                         _close_fd(fd)
@@ -1150,6 +1168,8 @@ class ObjectStore:
         self._native_excluded: dict[Path, int] = {}
         self._native_processes: dict[str, _NativeProcess] = {}
         self._native_launches: dict[str, asyncio.Task[_NativeProcess]] = {}
+        self._failed_native_launches: set[str] = set()
+        self._failed_launch_cleanup = threading.Lock()
         # Original staging permissions to restore once a native child is gone,
         # and the Core-owned output directory for each live fence.
         self._native_modes: dict[str, list[tuple[tuple[str, ...], os.stat_result]]] = {}
@@ -1527,15 +1547,12 @@ class ObjectStore:
         self.native_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         output = self.native_dir / fence
         output.mkdir(mode=0o700)
-        try:
-            (output / ".active").touch(exist_ok=False)
-            saved = _make_tree_readonly(root)
-        except BaseException:
-            _force_rmtree(output)
-            raise
+        with self._lock:
+            self._native_output[fence] = output
+        (output / ".active").touch(exist_ok=False)
+        saved = _make_tree_readonly(root)
         with self._lock:
             self._native_modes[fence] = saved
-            self._native_output[fence] = output
         return output
 
     def _restore_native_modes(self, fence: str) -> None:
@@ -1546,25 +1563,37 @@ class ObjectStore:
 
     def _remove_native_output(self, fence: str) -> None:
         with self._lock:
-            output = self._native_output.pop(fence, None)
+            output = self._native_output.get(fence)
         if output is not None:
             _force_rmtree(output)
+            with self._lock:
+                self._native_output.pop(fence, None)
 
     def stop_native(self, fence: str) -> None:
         """Stop a fence without cleaning other staging or releasing an unverified lease."""
         with self._lock:
             process = self._native_processes.get(fence)
-            launching = process is None and fence in self._native_reservations
-        if launching:
-            raise StorageError("CLEANUP_UNVERIFIED", "A native worker is still starting")
+            reservation = self._native_reservations.get(fence)
+            launch_failed = fence in self._failed_native_launches
         if process is not None:
             process._settle_sync(abort=True, remove_staging=False)
+        elif reservation is not None:
+            if not launch_failed:
+                raise StorageError("CLEANUP_UNVERIFIED", "A native worker is still starting")
+            # A failed launch has no process wrapper to serialize its cleanup.
+            with self._failed_launch_cleanup:
+                with self._lock:
+                    if self._native_reservations.get(fence) is not reservation:
+                        return
+                self._close_native(fence, self.staging_dir / fence, reservation)
 
     async def stop_native_async(self, fence: str) -> None:
         if (launch := self._native_launches.get(fence)) is not None:
             await asyncio.gather(asyncio.shield(launch), return_exceptions=True)
         if (process := self._native_processes.get(fence)) is not None:
             await process._settle(abort=True, remove_staging=False)
+        elif fence in self._native_reservations:
+            await asyncio.to_thread(self.stop_native, fence)
 
     async def drain_native(self) -> None:
         with self._lock:
@@ -1626,6 +1655,7 @@ class ObjectStore:
             if owned:
                 self._native_reservations.pop(fence, None)
                 self._native_processes.pop(fence, None)
+                self._failed_native_launches.discard(fence)
                 key = Path(root).resolve()
                 with self._native_lock:
                     remaining = self._native_excluded.get(key, 0) - 1
