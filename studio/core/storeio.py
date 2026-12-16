@@ -66,6 +66,7 @@ class StoreIO:
         self._deferred: set[str] = set()
         self._callbacks: dict[str, list[Callable[[], None]]] = {}
         self._cleanup_running: dict[str, asyncio.Future[Any]] = {}
+        self._cleanup_waiters: dict[str, int] = {}
         self._cleanup_generation: dict[str, int] = {}
         self._last_cleanup_result: dict[
             str, tuple[Exception | None, list[tuple[int, Exception]]]
@@ -86,6 +87,14 @@ class StoreIO:
 
     def require_cleanup(self, fence: str) -> None:
         self._pending_cleanup.add(fence)
+
+    def register_cleanup(
+        self, key: str, cleanup: Callable[[], None] | None = None
+    ) -> None:
+        """Keep a recovered operation pending for the next tracked retry."""
+        self._pending_cleanup.add(key)
+        if cleanup is not None:
+            self._callbacks.setdefault(key, []).append(cleanup)
 
     def _begin_inflight(self, key: str) -> None:
         if key not in self._inflight:
@@ -231,8 +240,15 @@ class StoreIO:
             else:
                 self._pending_cleanup.add(key)
             self._cleanup_running.pop(key, None)
-            self._cleanup_generation[key] = self._cleanup_generation.get(key, 0) + 1
-            self._last_cleanup_result[key] = (staging_error, failed)
+            if self._cleanup_waiters.get(key):
+                # Only retain a generation/result while a cleanup_fence caller
+                # is actually waiting to consume it.  Completed one-off
+                # operations (for example per-upload keys) retain no history.
+                self._cleanup_generation[key] = self._cleanup_generation.get(key, 0) + 1
+                self._last_cleanup_result[key] = (staging_error, failed)
+            else:
+                self._cleanup_generation.pop(key, None)
+                self._last_cleanup_result.pop(key, None)
             if not result.done():
                 result.set_result((staging_error, failed))
             self._finish_inflight(key)
@@ -260,24 +276,34 @@ class StoreIO:
 
     async def cleanup_fence(self, fence: str) -> None:
         """Wait for this fence's writers, then track its cleanup off-loop."""
+        self._cleanup_waiters[fence] = self._cleanup_waiters.get(fence, 0) + 1
         before = self._cleanup_generation.get(fence, 0)
-        while (idle := self._fence_idle.get(fence)) is not None:
-            await idle.wait()
-        if self._cleanup_generation.get(fence, 0) != before:
-            # A deferred/existing cleanup pass finished while we waited; use
-            # its result instead of running a duplicate pass in the same call.
-            staging_error, failed = self._last_cleanup_result.get(
-                fence, (None, [])
-            )
-        else:
-            result = self._start_cleanup(fence)
-            staging_error, failed = await asyncio.shield(result)
-        if staging_error is not None:
-            self._pending_cleanup.add(fence)
-            raise staging_error
-        if failed:
-            self._pending_cleanup.add(fence)
-            raise failed[0][1]
+        try:
+            while (idle := self._fence_idle.get(fence)) is not None:
+                await idle.wait()
+            if self._cleanup_generation.get(fence, 0) != before:
+                # A deferred/existing cleanup pass finished while we waited;
+                # use its result instead of running a duplicate pass.
+                staging_error, failed = self._last_cleanup_result.get(
+                    fence, (None, [])
+                )
+            else:
+                result = self._start_cleanup(fence)
+                staging_error, failed = await asyncio.shield(result)
+            if staging_error is not None:
+                self._pending_cleanup.add(fence)
+                raise staging_error
+            if failed:
+                self._pending_cleanup.add(fence)
+                raise failed[0][1]
+        finally:
+            remaining = self._cleanup_waiters.get(fence, 1) - 1
+            if remaining > 0:
+                self._cleanup_waiters[fence] = remaining
+            else:
+                self._cleanup_waiters.pop(fence, None)
+                self._cleanup_generation.pop(fence, None)
+                self._last_cleanup_result.pop(fence, None)
 
     def flush(self) -> None:
         """Schedule every deferred cleanup whose I/O has ended."""

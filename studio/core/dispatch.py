@@ -83,6 +83,9 @@ class Dispatcher:
         # fences; GPU slots stay in the set until Runtime recovery.
         self._quarantined_jobs: set[str] = set()
         self._pending_releases: dict[str, tuple[str, str]] = {}
+        # True when GPU-labelled quarantine jobs established the current gate;
+        # lets GPU recovery ignore unrelated CPU/remote quarantine jobs.
+        self._gpu_quarantine_scope = False
         self._unverified_transitions = 0
         # Per-job cancellation handlers run in their own tasks so a held GPU
         # stop never blocks the CPU lane.
@@ -320,6 +323,10 @@ class Dispatcher:
             self._gpu_quarantined = True
             return
         recovery_jobs = sorted(self._quarantined_jobs)
+        lanes = {job_id: self._quarantine_lane(job_id) for job_id in recovery_jobs}
+        scoped = self._gpu_quarantine_scope or any(
+            lane == "gpu" for lane in lanes.values()
+        )
         try:
             status = await self.container.runtime.status()
         except Exception:
@@ -331,20 +338,30 @@ class Dispatcher:
         elif (
             self._gpu_quarantined and state in ("IDLE", "RESIDENT_IDLE")
             and not self._unverified_transitions
-            and not self._io.pending_cleanup
-            and not self.container.objects.native_active
         ):
             # The observation covers the jobs already pending when it began.
-            # Retire each job after its durable release. A busy write or a
+            # Retire each job only after its own fence cleanup is confirmed
+            # and the durable slot release commits. A busy write or a
             # concurrent failure leaves work for a fresh observation.
             try:
                 for job_id in recovery_jobs:
+                    target = self._pending_releases.get(job_id)
+                    if target is not None:
+                        fence, _lane = target
+                        if not self._fence_cleanup_confirmed(fence):
+                            continue
                     await self._io.run(
                         RECOVERY_IO, self.container.jobs.release_slot, job_id
                     )
                     self._quarantined_jobs.discard(job_id)
                     self._pending_releases.pop(job_id, None)
-                if self._recovery_pending():
+                if scoped:
+                    # A GPU-labelled recovery is independent of unrelated
+                    # pending uploads and non-GPU quarantine work.
+                    pending = self._gpu_scope_pending()
+                else:
+                    pending = self._recovery_pending()
+                if pending:
                     return
                 await self._io.run(
                     RECOVERY_IO, self.container.jobs.audit, "gpu_recovered"
@@ -356,7 +373,28 @@ class Dispatcher:
                 # pending job stay pending for the next tick.
                 logger.info("gpu recovery deferred code=DB_BUSY")
                 return
-            self._gpu_quarantined = self._recovery_pending()
+            pending_after = (
+                self._gpu_scope_pending() if scoped else self._recovery_pending()
+            )
+            self._gpu_quarantined = pending_after
+            if not self._gpu_quarantined:
+                self._gpu_quarantine_scope = False
+
+    def _quarantine_lane(self, job_id: str) -> str:
+        target = self._pending_releases.get(job_id)
+        if target is not None:
+            return target[1]
+        # Legacy/manually registered quarantines in this code base are GPU
+        # slots; actual CPU/remote jobs always carry a release mapping.
+        return "gpu"
+
+    def _gpu_scope_pending(self) -> bool:
+        if self._unverified_transitions:
+            return True
+        return any(
+            self._quarantine_lane(job_id) == "gpu"
+            for job_id in self._quarantined_jobs
+        )
 
     def _recovery_pending(self) -> bool:
         return bool(
@@ -925,7 +963,7 @@ class Dispatcher:
             await self.container.runtime.finish(claim.fence, keep_warm=True)
         except RuntimeFault as fault:
             if fault.code == "CLEANUP_UNVERIFIED":
-                await self._enter_quarantine()
+                await self._enter_quarantine(claim.lane)
         except Exception:
             pass
 
@@ -1187,20 +1225,24 @@ class Dispatcher:
             lane = str(row["lane"]) if row is not None and row["lane"] else "gpu"
         self._unverified_transitions += 1
         try:
-            await self._enter_quarantine()
+            await self._enter_quarantine(lane)
             if await self._write_transition(
                 fence, self.container.jobs.fail, job_id, fence, "CLEANUP_UNVERIFIED",
                 message, release_slot=False, allow_cancelling=True,
             ):
                 self._quarantined_jobs.add(job_id)
-                if lane != "gpu":
-                    # Non-GPU slots are released once *this* fence's cleanup is
-                    # confirmed, independently of GPU state and other fences.
-                    self._pending_releases[job_id] = (fence, lane)
+                # Every unverified job keeps its fence/lane association so
+                # GPU recovery and CPU/remote release can judge their own
+                # target fence independently.
+                self._pending_releases[job_id] = (fence, lane)
+                if lane == "gpu":
+                    self._gpu_quarantine_scope = True
         finally:
             self._unverified_transitions -= 1
 
-    async def _enter_quarantine(self) -> None:
+    async def _enter_quarantine(self, lane: str | None = None) -> None:
+        if lane == "gpu":
+            self._gpu_quarantine_scope = True
         if not self._gpu_quarantined:
             self._gpu_quarantined = True
             await self._write_transition(

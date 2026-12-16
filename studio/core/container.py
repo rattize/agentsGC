@@ -24,7 +24,7 @@ from studio.core.jobs import JobRepository
 from studio.core.ratelimit import RateLimiter
 from studio.core.registry import ModelDefinition, ModelRegistry
 from studio.core.sessions import SessionStore
-from studio.core.storeio import StoreIO
+from studio.core.storeio import IMPORT_IO, StoreIO
 from studio.core.storelock import (
     StoreLock,
     StoreLocked,
@@ -80,6 +80,7 @@ class Container:
         #: dispatcher and the REST asset import both run their worker threads
         #: through it, so shutdown waits for them before releasing the store.
         self.store_io = StoreIO(self.objects)
+        self.objects.io_tracker = self.store_io
         self.dispatcher = Dispatcher(self)
         self.runtime_degraded = False
         self.runtime_error: str | None = None
@@ -138,6 +139,12 @@ class Container:
             self._cursor_secret = self._cursor_secret or self._load_or_create_secret()
             self.sync_catalog()
             self.jobs.recover_after_restart()
+            for path in self.objects.take_failed_incoming():
+                operation = f"{IMPORT_IO}:startup:{path.name}"
+                self.store_io.register_cleanup(
+                    operation,
+                    lambda path=path: self.objects.discard_upload(path),
+                )
         except BaseException:
             # Failed startup must not leave a stale owner behind.
             self.release_store()

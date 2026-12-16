@@ -47,7 +47,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from studio.contracts.runtime import ArtifactCandidate, RuntimeFault
 from studio.core import media
@@ -981,6 +981,13 @@ class _StoreStagingGate:
                 pending.abort()
                 raise StorageError("INTERNAL", "The staged write was not committed")
 
+    async def _tracked(self, func: Callable[..., Any], *args: Any) -> Any:
+        store = self.store
+        tracker = getattr(store, "io_tracker", None)
+        if tracker is not None:
+            return await tracker.run(self.fence, func, *args)
+        return await asyncio.to_thread(func, *args)
+
     async def spawn(
         self, argv: Sequence[str], **kwargs: object
     ) -> _NativeProcess:
@@ -1026,7 +1033,9 @@ class _StoreStagingGate:
         output_dir: Path | None = None
         wrapper: _NativeProcess | None = None
         try:
-            output_dir = store._begin_native_output(self.fence, self.root)
+            output_dir = await self._tracked(
+                store._begin_native_output, self.fence, self.root
+            )
             read_fd, write_fd = os.pipe()
             control_read, control_write = os.pipe()
             provided_env = kwargs.get("env")
@@ -1038,8 +1047,10 @@ class _StoreStagingGate:
                 control=control_read, lease=output_dir,
             )
             # The supervisor is spawned but cannot start the worker until the
-            # durable permission state is recorded and the grant byte arrives.
-            store._permit_native_output(output_dir)
+            # durable permission state is recorded off-loop and the grant byte
+            # arrives.  Both the creation and permission sync are tracked as
+            # real store I/O so shutdown cannot release the lock early.
+            await self._tracked(store._permit_native_output, output_dir)
             _write_all(control_write, b"L")
             wrapper = _NativeProcess(
                 store, self.fence, self.root, reservation, quota, baseline,
@@ -1073,7 +1084,9 @@ class _StoreStagingGate:
                     with contextlib.suppress(Exception):
                         await process.wait()
             try:
-                store._close_native(self.fence, self.root, reservation)
+                await self._tracked(
+                    store._close_native, self.fence, self.root, reservation
+                )
             except OSError:
                 with store._lock:
                     store._failed_native_launches.add(self.fence)
@@ -1186,6 +1199,11 @@ class ObjectStore:
         #: unit tests; when present, every store mutation calls ``require()`` so
         #: a writer that lost the store cannot touch staging or placement.
         self.ownership: object | None = None
+        #: Optional shared StoreIO tracker installed by Core's composition root
+        #: so native lease creation/permission I/O is tracked across shutdown.
+        self.io_tracker: object | None = None
+        # Upload temps whose startup unlink failed and still await retry.
+        self._failed_incoming: set[Path] = set()
         # Shared capacity ledger: bytes reserved for writes that are not on
         # disk yet, keyed by upload temp and by staging fence for the
         # reservations that must outlive a single call.
@@ -1334,16 +1352,36 @@ class ObjectStore:
     def cleanup_incoming(self) -> int:
         if not self.incoming_dir.exists():
             return 0
+        with self._lock:
+            failed = set(self._failed_incoming)
         removed = 0
         for entry in self.incoming_dir.iterdir():
             if entry.is_file() and not entry.is_symlink():
                 try:
                     os.unlink(entry)
                 except OSError:
+                    failed.add(entry)
                     continue
                 self._release_upload(entry)
+                failed.discard(entry)
                 removed += 1
+        remaining = set()
+        for path in failed:
+            try:
+                if path.is_file() and not path.is_symlink():
+                    remaining.add(path)
+            except OSError:
+                continue
+        with self._lock:
+            self._failed_incoming = remaining
         return removed
+
+    def take_failed_incoming(self) -> tuple[Path, ...]:
+        """Return recovered upload temps that still await tracked removal."""
+        with self._lock:
+            failed = tuple(sorted(self._failed_incoming))
+            self._failed_incoming.clear()
+        return failed
 
     # -- capacity -------------------------------------------------------
     def usage(self) -> int:
@@ -2552,6 +2590,12 @@ class ObjectStore:
             return summary
         for directory, dirnames, files in os.walk(self.objects_dir):
             dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+            if Path(directory) == self.incoming_dir:
+                # Intake temps are handled by cleanup_incoming (and retained
+                # for an in-process retry when unlink fails); never quarantine
+                # a known upload temp as a generic orphan.
+                dirnames[:] = []
+                continue
             for name in files:
                 scanned_name = name
                 summary["scanned"] += 1
