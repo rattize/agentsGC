@@ -1006,8 +1006,11 @@ class _StoreStagingGate:
         store._require_ownership()
         if self._closed:
             raise StorageError("INTERNAL", "The staging area was released")
-        reservation, quota, baseline = store._open_native(self.fence, self.root)
-        launch = asyncio.create_task(self._launch(argv, kwargs, reservation, quota, baseline))
+        # Reservation, lease creation, permission sync and grant all live in
+        # one tracked task.  A stop intent arriving while the quota scan is
+        # still running is observed after that real I/O returns, and cleanup
+        # releases the delayed reservation without ever spawning a worker.
+        launch = asyncio.create_task(self._launch(argv, kwargs))
         store._native_launches[self.fence] = launch
 
         def launched(task: asyncio.Task[_NativeProcess]) -> None:
@@ -1031,18 +1034,25 @@ class _StoreStagingGate:
             raise
 
     async def _launch(
-        self, argv: Sequence[str], kwargs: Mapping[str, object],
-        reservation: _Reservation, quota: int, baseline: int,
+        self, argv: Sequence[str], kwargs: Mapping[str, object]
     ) -> _NativeProcess:
         store = self.store
         read_fd = write_fd = control_read = control_write = None
         process: asyncio.subprocess.Process | None = None
         output_dir: Path | None = None
         wrapper: _NativeProcess | None = None
+        reservation: _Reservation | None = None
+        quota = baseline = 0
+
         def stopped() -> bool:
             return store._native_stop_requested(self.fence)
 
         try:
+            if stopped():
+                raise StorageError("INTERNAL", "The native launch was stopped")
+            reservation, quota, baseline = await self._tracked(
+                store._open_native, self.fence, self.root
+            )
             if stopped():
                 raise StorageError("INTERNAL", "The native launch was stopped")
             output_dir = await self._tracked(
@@ -1073,7 +1083,11 @@ class _StoreStagingGate:
                 # control pipe and reaps the supervisor without starting a
                 # child process.
                 raise StorageError("INTERNAL", "The native launch was stopped")
-            _write_all(control_write, b"L")
+            granted = await self._tracked(
+                store._grant_native_launch, self.fence, control_write
+            )
+            if not granted:
+                raise StorageError("INTERNAL", "The native launch was stopped")
             wrapper = _NativeProcess(
                 store, self.fence, self.root, reservation, quota, baseline,
                 process, read_fd, control_write, output_dir,
@@ -1105,15 +1119,16 @@ class _StoreStagingGate:
                         process.kill()
                     with contextlib.suppress(Exception):
                         await process.wait()
-            try:
-                await self._tracked(
-                    store._close_native, self.fence, self.root, reservation
-                )
-            except OSError:
-                with store._lock:
-                    store._failed_native_launches.add(self.fence)
-                if not disk_full:
-                    raise StorageError("INTERNAL", "The native output could not be cleaned up") from None
+            if reservation is not None:
+                try:
+                    await self._tracked(
+                        store._close_native, self.fence, self.root, reservation
+                    )
+                except OSError:
+                    with store._lock:
+                        store._failed_native_launches.add(self.fence)
+                    if not disk_full:
+                        raise StorageError("INTERNAL", "The native output could not be cleaned up") from None
             if disk_full:
                 raise StorageError("DISK_FULL", "The data filesystem is full") from None
             raise
@@ -1125,7 +1140,9 @@ class _StoreStagingGate:
                 for fd in (read_fd, control_write):
                     if fd is not None:
                         _close_fd(fd)
-
+                if stopped():
+                    with store._lock:
+                        store._native_stop_intents.discard(self.fence)
 
 @dataclass(frozen=True)
 class StoredObject:
@@ -1248,6 +1265,9 @@ class ObjectStore:
         self._native_launches: dict[str, asyncio.Task[_NativeProcess]] = {}
         self._failed_native_launches: set[str] = set()
         self._native_stop_intents: set[str] = set()
+        # Serialises REST cancellation confirmation (DB commit + stop intent)
+        # against the final grant decision for the same fence.
+        self._native_grant_lock = threading.Lock()
         self._failed_launch_cleanup = threading.Lock()
         # Original staging permissions to restore once a native child is gone,
         # and the Core-owned output directory for each live fence.
@@ -1655,15 +1675,24 @@ class ObjectStore:
         well as the quota: the switch neither loses nor double-counts a byte.
         """
         self._require_ownership()
+        if self._native_stop_requested(fence):
+            raise StorageError("INTERNAL", "The native launch was stopped")
+        # Scanning the target staging tree can be slow real filesystem I/O;
+        # keep it outside the ledger lock so another lane's reservation or
+        # staging write is not serialised behind this walk.
+        baseline = self._tree_bytes(root)
+        self._require_ownership()
+        if self._native_stop_requested(fence):
+            raise StorageError("INTERNAL", "The native launch was stopped")
         with self._lock:
             if fence in self._native_reservations:
                 raise StorageError(
                     "INTERNAL",
                     "A native worker is already running for this staging area",
                 )
-            self._native_stop_intents.discard(fence)
+            if self._native_stop_requested(fence):
+                raise StorageError("INTERNAL", "The native launch was stopped")
             budget = self.limits.store_bytes - self.limits.reserve_bytes
-            baseline = self._tree_bytes(root)
             quota = min(
                 int(self.limits.max_job_bytes),
                 budget - self.usage() - self._reserved,
@@ -1788,9 +1817,38 @@ class ObjectStore:
         with self._lock:
             self._native_stop_intents.add(fence)
 
+    def request_native_stop(self, fence: str) -> None:
+        """Record persisted cancellation intent before any later launch grant."""
+        self._request_native_stop(fence)
+
+    def clear_native_stop_intent(self, fence: str) -> None:
+        with self._lock:
+            if (
+                fence in self._native_launches
+                or fence in self._native_reservations
+                or fence in self._native_processes
+            ):
+                return
+            self._native_stop_intents.discard(fence)
+
     def _native_stop_requested(self, fence: str) -> bool:
         with self._lock:
             return fence in self._native_stop_intents
+
+    @contextmanager
+    def native_cancel_order(self) -> Iterator[None]:
+        """Serialise a persisted cancel commit with a pending launch grant."""
+        with self._native_grant_lock:
+            yield
+
+    def _grant_native_launch(self, fence: str, control_write: int) -> bool:
+        """Send the grant only if no stop intent won the ordering boundary."""
+        with self._native_grant_lock:
+            with self._lock:
+                if fence in self._native_stop_intents:
+                    return False
+                _write_all(control_write, b"L")
+                return True
 
     def stop_native(self, fence: str) -> None:
         """Stop a fence without cleaning other staging or releasing an unverified lease."""

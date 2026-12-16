@@ -810,6 +810,7 @@ class Dispatcher:
         finally:
             self._mark_execution_ended(claim.fence)
             await self._cleanup_fence(claim.fence)
+            self.container.objects.clear_native_stop_intent(claim.fence)
 
     async def _execute_inner(self, claim: Claim, plan) -> None:
         jobs = self.container.jobs

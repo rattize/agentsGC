@@ -7,6 +7,7 @@ run inside a transaction; the dispatcher owns those.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -745,21 +746,42 @@ class JobRepository:
         return self.begin_cancelling(job_id, fence)
 
     def request_cancel(self, principal: Principal, job_id: str) -> dict[str, Any]:
-        with self._db.transaction() as connection:
-            row = self._visible(connection, principal, job_id)
-            project_id = row["project_id"]
-            allowed = row["principal_id"] == principal.id or (
-                principal.role == "operator" and project_id in principal.projects
-            )
-            if not allowed:
-                raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
-            state = row["state"]
-            if state == "QUEUED":
-                self._transition(connection, job_id, ("QUEUED",), "CANCELLED")
-            elif state in RUNNING_STATES:
-                self._transition(connection, job_id, (state,), "CANCELLING")
-            current = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            return self._document(connection, current)
+        order = (
+            self._objects.native_cancel_order()
+            if self._objects is not None
+            else contextlib.nullcontext()
+        )
+        fence: str | None = None
+        state = ""
+        with order:
+            with self._db.transaction() as connection:
+                row = self._visible(connection, principal, job_id)
+                project_id = row["project_id"]
+                allowed = row["principal_id"] == principal.id or (
+                    principal.role == "operator" and project_id in principal.projects
+                )
+                if not allowed:
+                    raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
+                state = str(row["state"])
+                fence = str(row["fence"]) if row["fence"] else None
+                if state == "QUEUED":
+                    self._transition(connection, job_id, ("QUEUED",), "CANCELLED")
+                elif state in RUNNING_STATES:
+                    self._transition(connection, job_id, (state,), "CANCELLING")
+                current = connection.execute(
+                    "SELECT * FROM jobs WHERE id = ?", (job_id,)
+                ).fetchone()
+                document = self._document(connection, current)
+            if (
+                self._objects is not None
+                and fence is not None
+                and state in (*RUNNING_STATES, "CANCELLING")
+            ):
+                # The durable cancellation wins the ordering boundary before
+                # this request returns, even if Dispatcher cancellation
+                # propagation is delayed.
+                self._objects.request_native_stop(fence)
+            return document
 
     # -- dispatcher support ---------------------------------------------
     def free_slots(self, lane: str) -> list[str]:
@@ -944,7 +966,9 @@ class JobRepository:
             )
             if changed:
                 self._release_slot(connection, job_id)
-            return changed
+        if changed and self._objects is not None:
+            self._objects.clear_native_stop_intent(fence)
+        return changed
 
     def mark_post_processing(self, job_id: str, fence: str) -> bool:
         with self._db.transaction() as connection:
@@ -996,7 +1020,14 @@ class JobRepository:
             )
             if changed and release_slot:
                 self._release_slot(connection, job_id)
-            return changed
+        if (
+            changed
+            and release_slot
+            and self._objects is not None
+            and fence is not None
+        ):
+            self._objects.clear_native_stop_intent(fence)
+        return changed
 
     def fail_timeout(self, job_id: str, fence: str | None) -> bool:
         """Terminal TIMEOUT after a persisted timeout intent and verified stop."""
@@ -1013,7 +1044,9 @@ class JobRepository:
             )
             if changed:
                 self._release_slot(connection, job_id)
-            return changed
+        if changed and self._objects is not None and fence is not None:
+            self._objects.clear_native_stop_intent(fence)
+        return changed
 
     def finish_cancelled(self, job_id: str, fence: str | None) -> bool:
         with self._db.transaction() as connection:
@@ -1029,7 +1062,9 @@ class JobRepository:
             )
             if changed:
                 self._release_slot(connection, job_id)
-            return changed
+        if changed and self._objects is not None and fence is not None:
+            self._objects.clear_native_stop_intent(fence)
+        return changed
 
     def cancelling_jobs(self) -> list[dict[str, Any]]:
         with self._db.connect() as connection:
