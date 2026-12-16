@@ -330,11 +330,17 @@ class Dispatcher:
         try:
             status = await self.container.runtime.status()
         except Exception:
+            # A failed observation only proves the GPU is temporarily unknown.
+            # The next healthy observation decides recovery from actual GPU
+            # quarantine work; unrelated upload/CPU/remote cleanup must not
+            # keep this gate closed.
             self._gpu_quarantined = True
+            self._gpu_quarantine_scope = True
             return
         state = str(status.get("state", ""))
         if state == "QUARANTINED":
             self._gpu_quarantined = True
+            self._gpu_quarantine_scope = True
         elif (
             self._gpu_quarantined and state in ("IDLE", "RESIDENT_IDLE")
             and not self._unverified_transitions

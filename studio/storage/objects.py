@@ -1020,7 +1020,14 @@ class _StoreStagingGate:
         try:
             return await asyncio.shield(launch)
         except asyncio.CancelledError:
-            await asyncio.shield(store.stop_native_async(self.fence))
+            try:
+                await asyncio.shield(store.stop_native_async(self.fence))
+            except Exception:
+                # Cleanup ownership remains with the fence and is retried by
+                # the cancellation/shutdown path; the originating cancellation
+                # still propagates so a cancelled task cannot leave an
+                # unretrieved exception on the event loop.
+                pass
             raise
 
     async def _launch(
@@ -1032,10 +1039,17 @@ class _StoreStagingGate:
         process: asyncio.subprocess.Process | None = None
         output_dir: Path | None = None
         wrapper: _NativeProcess | None = None
+        def stopped() -> bool:
+            return store._native_stop_requested(self.fence)
+
         try:
+            if stopped():
+                raise StorageError("INTERNAL", "The native launch was stopped")
             output_dir = await self._tracked(
                 store._begin_native_output, self.fence, self.root
             )
+            if stopped():
+                raise StorageError("INTERNAL", "The native launch was stopped")
             read_fd, write_fd = os.pipe()
             control_read, control_write = os.pipe()
             provided_env = kwargs.get("env")
@@ -1046,11 +1060,19 @@ class _StoreStagingGate:
                 argv, quota, kwargs, env=base_env, pass_fds=(write_fd,),
                 control=control_read, lease=output_dir,
             )
+            if stopped():
+                raise StorageError("INTERNAL", "The native launch was stopped")
             # The supervisor is spawned but cannot start the worker until the
             # durable permission state is recorded off-loop and the grant byte
             # arrives.  Both the creation and permission sync are tracked as
             # real store I/O so shutdown cannot release the lock early.
             await self._tracked(store._permit_native_output, output_dir)
+            if stopped():
+                # Stop intent won while the durable permission sync was in
+                # flight.  The outer cleanup denies the grant by closing the
+                # control pipe and reaps the supervisor without starting a
+                # child process.
+                raise StorageError("INTERNAL", "The native launch was stopped")
             _write_all(control_write, b"L")
             wrapper = _NativeProcess(
                 store, self.fence, self.root, reservation, quota, baseline,
@@ -1225,6 +1247,7 @@ class ObjectStore:
         self._native_processes: dict[str, _NativeProcess] = {}
         self._native_launches: dict[str, asyncio.Task[_NativeProcess]] = {}
         self._failed_native_launches: set[str] = set()
+        self._native_stop_intents: set[str] = set()
         self._failed_launch_cleanup = threading.Lock()
         # Original staging permissions to restore once a native child is gone,
         # and the Core-owned output directory for each live fence.
@@ -1638,6 +1661,7 @@ class ObjectStore:
                     "INTERNAL",
                     "A native worker is already running for this staging area",
                 )
+            self._native_stop_intents.discard(fence)
             budget = self.limits.store_bytes - self.limits.reserve_bytes
             baseline = self._tree_bytes(root)
             quota = min(
@@ -1760,12 +1784,26 @@ class ObjectStore:
             os.close(descriptor)
         _force_rmtree(retired)
 
+    def _request_native_stop(self, fence: str) -> None:
+        with self._lock:
+            self._native_stop_intents.add(fence)
+
+    def _native_stop_requested(self, fence: str) -> bool:
+        with self._lock:
+            return fence in self._native_stop_intents
+
     def stop_native(self, fence: str) -> None:
         """Stop a fence without cleaning other staging or releasing an unverified lease."""
         self._stop_native(fence, remove_staging=False)
 
     def _stop_native(self, fence: str, *, remove_staging: bool) -> None:
         with self._lock:
+            if (
+                fence in self._native_launches
+                or fence in self._native_reservations
+                or fence in self._native_processes
+            ):
+                self._native_stop_intents.add(fence)
             process = self._native_processes.get(fence)
             reservation = self._native_reservations.get(fence)
             launch_failed = fence in self._failed_native_launches
@@ -1779,11 +1817,25 @@ class ObjectStore:
                 with self._lock:
                     if self._native_reservations.get(fence) is not reservation:
                         return
-                if remove_staging:
-                    _force_rmtree(self.staging_dir / fence)
-                self._close_native(fence, self.staging_dir / fence, reservation)
+                try:
+                    if remove_staging:
+                        _force_rmtree(self.staging_dir / fence)
+                    self._close_native(fence, self.staging_dir / fence, reservation)
+                except OSError:
+                    raise StorageError(
+                        "CLEANUP_UNVERIFIED", "The native worker could not be recovered"
+                    ) from None
 
     async def stop_native_async(self, fence: str) -> None:
+        with self._lock:
+            if (
+                fence in self._native_launches
+                or fence in self._native_reservations
+                or fence in self._native_processes
+            ):
+                # Publish stop intent before waiting on launch I/O so a launch
+                # still completing permission sync suppresses its grant.
+                self._native_stop_intents.add(fence)
         if (launch := self._native_launches.get(fence)) is not None:
             await asyncio.gather(asyncio.shield(launch), return_exceptions=True)
         if (process := self._native_processes.get(fence)) is not None:
@@ -1916,6 +1968,7 @@ class ObjectStore:
                 reservation._released = True
                 self._reserved -= reservation._amount
                 reservation._amount = 0
+            self._native_stop_intents.discard(fence)
 
     def _release_native(self, fence: str) -> None:
         """Drop a fence's native reservation and exclusion (cleanup/restart)."""
@@ -1923,6 +1976,7 @@ class ObjectStore:
         with self._lock:
             reservation = self._native_reservations.pop(fence, None)
             self._native_processes.pop(fence, None)
+            self._native_stop_intents.discard(fence)
             key = Path(self.staging_dir / fence).resolve()
             with self._native_lock:
                 self._native_excluded.pop(key, None)
@@ -1937,6 +1991,7 @@ class ObjectStore:
             reservations = list(self._native_reservations.values())
             self._native_reservations.clear()
             self._native_processes.clear()
+            self._native_stop_intents.clear()
             with self._native_lock:
                 self._native_excluded.clear()
             for reservation in reservations:
