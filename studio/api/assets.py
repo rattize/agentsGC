@@ -6,6 +6,8 @@ import asyncio
 import errno
 import os
 import re
+import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -119,7 +121,81 @@ async def _open_content(container: Container, auth: AuthContext, asset_id: str) 
         raise
 
 
-async def _receive_upload(request: Request, container: Container):
+class _UploadIntake:
+    """Own one upload temp; every disk operation runs in a StoreIO worker."""
+
+    def __init__(self, objects: ObjectStore) -> None:
+        self.objects = objects
+        self.path: Path | None = None
+        self.descriptor: int | None = None
+
+    def open(self, declared_length: int | None) -> Path:
+        path, descriptor = self.objects.new_upload_temp(declared_length)
+        self.path = path
+        self.descriptor = descriptor
+        return path
+
+    def write(self, chunk: bytes) -> None:
+        if self.path is None or self.descriptor is None:
+            raise OSError(errno.EIO, "The upload is not open")
+        # Reserve before the bytes exist; the reservation covers this frame
+        # until the ledger marks it visible after the write.
+        self.objects.reserve_upload_bytes(self.path, len(chunk))
+        view = memoryview(chunk)
+        while view:
+            written = os.write(self.descriptor, view)
+            if written <= 0:
+                raise OSError(errno.EIO, "The upload could not be written")
+            view = view[written:]
+        self.objects.commit_upload_bytes(self.path, len(chunk))
+
+    def finish(self) -> None:
+        if self.descriptor is None:
+            raise OSError(errno.EIO, "The upload is not open")
+        os.fsync(self.descriptor)
+        descriptor = self.descriptor
+        os.close(descriptor)
+        self.descriptor = None
+
+    def cleanup(self) -> None:
+        descriptor = self.descriptor
+        self.descriptor = None
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        path = self.path
+        if path is not None:
+            self.objects.discard_upload(path)
+            self.path = None
+
+
+def _upload_api_error(exc: BaseException) -> ApiError:
+    if isinstance(exc, StorageError):
+        if exc.code == "DISK_FULL":
+            return ApiError(503, "DISK_FULL", "The configured storage is full")
+        return ApiError(500, "INTERNAL", "The upload could not be stored")
+    if isinstance(exc, OSError):
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            return ApiError(503, "DISK_FULL", "The configured storage is full")
+        return ApiError(500, "INTERNAL", "The upload could not be stored")
+    return ApiError(500, "INTERNAL", "The upload could not be stored")
+
+
+async def _cleanup_upload(
+    container: Container, operation: str, cleanup
+) -> None:
+    """Run cleanup off-loop now, or defer it while a worker still runs."""
+    if container.store_io.has_inflight(operation):
+        container.store_io.cleanup(operation, cleanup)
+        return
+    await container.store_io.cleanup_key(operation, cleanup)
+
+
+async def _receive_upload(
+    request: Request, container: Container, operation: str | None = None
+):
     limit = container.settings.limits.upload_bytes
     declared = request.headers.get("content-length")
     declared_length: int | None = None
@@ -130,52 +206,40 @@ async def _receive_upload(request: Request, container: Container):
             raise ApiError(400, "INVALID_INPUT", "The request body length is not valid") from None
         if declared_length > limit:
             raise ApiError(413, "TOO_LARGE", "The request body is too large")
-    try:
-        # A declared length is reserved before a single byte is read; a chunked
-        # body grows the same reservation frame by frame.
-        path, descriptor = container.objects.new_upload_temp(declared_length)
-    except StorageError as exc:
-        if exc.code == "DISK_FULL":
-            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
-        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
-    except OSError as exc:
-        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
-            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
-        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
+    operation = operation or f"{IMPORT_IO}:{uuid.uuid4().hex}"
+    intake = _UploadIntake(container.objects)
     received = 0
     try:
-        with os.fdopen(descriptor, "wb") as writer:
-            async for chunk in read_chunks(request, limit):
-                container.objects.reserve_upload_bytes(path, len(chunk))
-                received += len(chunk)
-                writer.write(chunk)
-                writer.flush()
-                container.objects.commit_upload_bytes(path, len(chunk))
-            writer.flush()
-            os.fsync(writer.fileno())
+        # Every receive step is a tracked worker call: stream reads stay on
+        # the event loop, while temp creation, writes, reservation updates and
+        # fsync never block it.  A cancelled waiter leaves the worker tracked;
+        # cleanup is deferred until the real write ends.
+        await container.store_io.run(operation, intake.open, declared_length)
+        async for chunk in read_chunks(request, limit):
+            await container.store_io.run(operation, intake.write, chunk)
+            received += len(chunk)
+        await container.store_io.run(operation, intake.finish)
     except ApiError:
-        container.objects.discard_upload(path)
+        await _cleanup_upload(container, operation, intake.cleanup)
         raise
-    except StorageError as exc:
-        container.objects.discard_upload(path)
-        if exc.code == "DISK_FULL":
-            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
-        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
-    except OSError as exc:
-        container.objects.discard_upload(path)
-        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
-            raise ApiError(503, "DISK_FULL", "The configured storage is full") from None
-        raise ApiError(500, "INTERNAL", "The upload could not be stored") from None
+    except (StorageError, OSError) as exc:
+        error = _upload_api_error(exc)
+        await _cleanup_upload(container, operation, intake.cleanup)
+        raise error from None
     except BaseException:
-        container.objects.discard_upload(path)
+        try:
+            await _cleanup_upload(container, operation, intake.cleanup)
+        except asyncio.CancelledError:
+            pass
         raise
     if received <= 0:
-        container.objects.discard_upload(path)
+        await _cleanup_upload(container, operation, intake.cleanup)
         raise ApiError(422, "INVALID_INPUT", "The uploaded file is empty")
     if declared_length is not None and received != declared_length:
-        container.objects.discard_upload(path)
+        await _cleanup_upload(container, operation, intake.cleanup)
         raise ApiError(400, "INVALID_INPUT", "The request body length does not match")
-    return path
+    assert intake.path is not None
+    return intake.path
 
 
 @router.get("/assets")
@@ -207,16 +271,17 @@ async def import_asset(
     key = _idempotency_key(request)
     ensure_project(container.settings, auth.principal, project_id)
     _require_octet_stream(request)
+    operation = f"{IMPORT_IO}:{uuid.uuid4().hex}"
     async with container.objects.upload_semaphore():
-        path = await _receive_upload(request, container)
-        operation = f"{IMPORT_IO}:{path.name}"
+        path = await _receive_upload(request, container, operation)
         try:
             # The import copies the upload into the object store and commits its
             # row in a worker thread.  It is tracked by the composition root's
             # shared store-I/O tracker so a cancelled request (whose thread
             # cannot be cancelled) still finishes before the data root is handed
             # to the next owner.  The upload temp is only removed after that
-            # thread really ended.
+            # thread really ended; an unlink failure stays tracked for a later
+            # dispatcher tick instead of failing this committed response.
             asset = await container.store_io.run(
                 operation,
                 container.assets.import_asset_file,
@@ -227,8 +292,10 @@ async def import_asset(
                 key,
             )
         finally:
-            container.store_io.cleanup(
-                operation, lambda: container.objects.discard_upload(path)
+            await _cleanup_upload(
+                container,
+                operation,
+                lambda: container.objects.discard_upload(path),
             )
     return JSONResponse(
         asset, status_code=201, headers={"Location": f"/v1/assets/{asset['id']}"}

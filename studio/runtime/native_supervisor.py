@@ -44,6 +44,22 @@ def _reap(leader: subprocess.Popen[bytes]) -> None:
         time.sleep(0.01)
 
 
+def _await_grant(control: int) -> bool:
+    """Wait for Core's launch permission byte; EOF means permission was denied."""
+    while True:
+        try:
+            ready, _, _ = select.select([control], [], [], 0.05)
+        except InterruptedError:
+            continue
+        if not ready:
+            continue
+        try:
+            data = os.read(control, 1)
+        except OSError:
+            return False
+        return data == b"L"
+
+
 def _supervise(
     control: int, quota: int, inherited: tuple[int, ...], argv: list[str]
 ) -> int:
@@ -51,6 +67,9 @@ def _supervise(
         raise OSError("Could not establish native worker ownership")
     resource.setrlimit(resource.RLIMIT_FSIZE, (quota, quota))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    if not _await_grant(control):
+        # Core stopped before granting permission: never start a worker.
+        return -signal.SIGKILL
     try:
         if select.select([control], [], [], 0)[0]:
             return -signal.SIGKILL
@@ -85,9 +104,13 @@ def main() -> None:
     code = _supervise(
         int(control), int(quota), tuple(map(int, sys.argv[5:start])), sys.argv[start:]
     )
-    # Atomic evidence for a successor, including when Core died during launch.
-    # The kernel releases the proof lock when the supervisor exits.
-    (lease / ".active").rename(lease / ".reaped")
+    # Atomic evidence for a successor, including when Core died during launch
+    # or denied permission before starting the worker.  The kernel releases
+    # the proof lock when the supervisor exits.
+    try:
+        (lease / ".active").rename(lease / ".reaped")
+    except FileNotFoundError:
+        pass
     if code < 0:
         signum = -code
         if signum not in (signal.SIGKILL, signal.SIGSTOP):

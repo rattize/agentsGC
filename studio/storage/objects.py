@@ -67,6 +67,11 @@ CHUNK_BYTES = 1024 * 1024
 TEMP_PREFIX = ".tmp-"
 FENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RETIRED_NATIVE_PREFIX = ".retired-"
+NEW_NATIVE_PREFIX = ".new-"
+NATIVE_ACTIVE = ".active"
+NATIVE_REAPED = ".reaped"
+NATIVE_PREPARED = ".prepared"
+NATIVE_PERMITTED = ".permitted"
 KEY_PATTERN = re.compile(r"^[0-9a-f-]{36}$")
 PENDING_DIR = ".pending"
 INCOMING_DIR = "incoming"
@@ -1017,7 +1022,9 @@ class _StoreStagingGate:
     ) -> _NativeProcess:
         store = self.store
         read_fd = write_fd = control_read = control_write = None
-        launched = False
+        process: asyncio.subprocess.Process | None = None
+        output_dir: Path | None = None
+        wrapper: _NativeProcess | None = None
         try:
             output_dir = store._begin_native_output(self.fence, self.root)
             read_fd, write_fd = os.pipe()
@@ -1030,9 +1037,41 @@ class _StoreStagingGate:
                 argv, quota, kwargs, env=base_env, pass_fds=(write_fd,),
                 control=control_read, lease=output_dir,
             )
-            launched = True
+            # The supervisor is spawned but cannot start the worker until the
+            # durable permission state is recorded and the grant byte arrives.
+            store._permit_native_output(output_dir)
+            _write_all(control_write, b"L")
+            wrapper = _NativeProcess(
+                store, self.fence, self.root, reservation, quota, baseline,
+                process, read_fd, control_write, output_dir,
+            )
+            with store._lock:
+                store._native_processes[self.fence] = wrapper
+            try:
+                wrapper._reader.start()
+            except RuntimeError:
+                await wrapper._settle(abort=True)
+                raise
+            wrapper._monitor = asyncio.create_task(
+                wrapper._monitor_loop(), name=f"native-budget-{self.fence}"
+            )
+            return wrapper
         except Exception as exc:
             disk_full = isinstance(exc, OSError) and exc.errno in DISK_FULL_ERRNOS
+            if process is not None:
+                # Deny or stop the supervisor before removing its lease. A
+                # supervisor that never received the grant byte exits without
+                # spawning the worker.
+                if control_write is not None and wrapper is None:
+                    _close_fd(control_write)
+                    control_write = None
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=NATIVE_REAP_TIMEOUT)
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        process.kill()
+                    with contextlib.suppress(Exception):
+                        await process.wait()
             try:
                 store._close_native(self.fence, self.root, reservation)
             except OSError:
@@ -1047,25 +1086,10 @@ class _StoreStagingGate:
             for fd in (write_fd, control_read):
                 if fd is not None:
                     _close_fd(fd)
-            if not launched:
+            if wrapper is None:
                 for fd in (read_fd, control_write):
                     if fd is not None:
                         _close_fd(fd)
-        wrapper = _NativeProcess(
-            store, self.fence, self.root, reservation, quota, baseline,
-            process, read_fd, control_write, output_dir,
-        )
-        with store._lock:
-            store._native_processes[self.fence] = wrapper
-        try:
-            wrapper._reader.start()
-        except RuntimeError:
-            await wrapper._settle(abort=True)
-            raise
-        wrapper._monitor = asyncio.create_task(
-            wrapper._monitor_loop(), name=f"native-budget-{self.fence}"
-        )
-        return wrapper
 
 
 @dataclass(frozen=True)
@@ -1154,7 +1178,10 @@ class ObjectStore:
         self._upload_semaphore: asyncio.Semaphore | None = None
         self._readers: dict[str, int] = {}
         self._pending: set[str] = set()
-        self._lock = threading.Lock()
+        # Re-entrant because capacity helpers call ``usage()`` while holding
+        # the ledger lock, and ``usage()`` snapshots the active upload state
+        # under the same lock.
+        self._lock = threading.RLock()
         #: Set by Core's lifecycle owner (``StoreOwnership``).  Absent/None in
         #: unit tests; when present, every store mutation calls ``require()`` so
         #: a writer that lost the store cannot touch staging or placement.
@@ -1164,6 +1191,11 @@ class ObjectStore:
         # reservations that must outlive a single call.
         self._reserved = 0
         self._upload_reservations: dict[Path, _Reservation] = {}
+        # Bytes of each active upload temp that are visible to ``usage()``.
+        # The rest of the file is covered by the upload reservation until it
+        # is committed, so a concurrent capacity sample never double-counts
+        # or under-counts bytes while the worker is writing or syncing.
+        self._upload_visible: dict[Path, int] = {}
         self._staging_reservations: dict[str, _Reservation] = {}
         # Adapter-output gates, one per live staging fence.
         self._staging_gates: dict[str, _StoreStagingGate] = {}
@@ -1231,6 +1263,11 @@ class ObjectStore:
         self.incoming_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         reservation = self._new_reservation(max(0, int(declared_bytes or 0)))
         path = self.incoming_dir / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+        with self._lock:
+            self._upload_reservations[path] = reservation
+            # No byte of the new file is visible to the capacity walk yet;
+            # the reservation covers the whole declared length.
+            self._upload_visible[path] = 0
         try:
             descriptor = os.open(
                 path,
@@ -1244,10 +1281,11 @@ class ObjectStore:
                 _unlink(path)
                 raise
         except BaseException:
+            with self._lock:
+                self._upload_reservations.pop(path, None)
+                self._upload_visible.pop(path, None)
             reservation.release()
             raise
-        with self._lock:
-            self._upload_reservations[path] = reservation
         return path, descriptor
 
     def reserve_upload_bytes(self, path: Path, size: int) -> None:
@@ -1258,14 +1296,40 @@ class ObjectStore:
             reservation.ensure(size, step=UPLOAD_RESERVE_STEP)
 
     def commit_upload_bytes(self, path: Path, size: int) -> None:
-        """Record that ``size`` reserved upload bytes are now on disk."""
-        reservation = self._upload_reservation(path)
-        if reservation is not None:
-            reservation.materialise(size)
+        """Move ``size`` uploaded bytes from the reservation into ``usage()``.
+
+        The visible count and the reserved amount change under the ledger
+        lock, so a concurrent capacity sample sees the same total before,
+        during and after the worker writes the frame.
+        """
+        self._require_ownership()
+        size = int(size)
+        if size <= 0:
+            return
+        key = Path(path)
+        with self._lock:
+            reservation = self._upload_reservations.get(key)
+            if reservation is None or reservation._released:
+                raise StorageError("INTERNAL", "An upload reservation is missing")
+            if size > reservation._amount:
+                raise StorageError("INTERNAL", "A write exceeded its reservation")
+            reservation._amount -= size
+            self._reserved -= size
+            self._upload_visible[key] = self._upload_visible.get(key, 0) + size
 
     def discard_upload(self, path: Path) -> None:
-        _unlink(path)
-        self._release_upload(path)
+        """Remove an upload temp; surface unlink failures to the retry tracker."""
+        self._require_ownership()
+        key = Path(path)
+        try:
+            os.unlink(key)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            # Keep the reservation and visibility state: the file is still on
+            # disk and the caller must retain the cleanup for a later retry.
+            raise
+        self._release_upload(key)
 
     def cleanup_incoming(self) -> int:
         if not self.incoming_dir.exists():
@@ -1273,7 +1337,10 @@ class ObjectStore:
         removed = 0
         for entry in self.incoming_dir.iterdir():
             if entry.is_file() and not entry.is_symlink():
-                _unlink(entry)
+                try:
+                    os.unlink(entry)
+                except OSError:
+                    continue
                 self._release_upload(entry)
                 removed += 1
         return removed
@@ -1288,8 +1355,11 @@ class ObjectStore:
         the rename settles them, so they are counted from the ledger instead.
         Counting them here as well would charge one byte twice, and counting a
         temp that is renamed mid-walk would lose it entirely.  Upload intake
-        keeps its name for its whole life, so it is counted here, and every
-        other worker-written byte in staging is charged as soon as it lands.
+        keeps its name for its whole life; only the committed (visible) bytes
+        are counted here and the rest stay in the upload reservation until the
+        worker commits the frame, so the combined total is constant across a
+        write or sync.  Every other worker-written byte in staging is charged
+        as soon as it lands.
 
         A native worker's staging tree is hidden while its whole output quota
         is reserved (U02): ``reserved_bytes`` already carries that quota and
@@ -1299,6 +1369,8 @@ class ObjectStore:
         total = 0
         with self._native_lock:
             excluded = set(self._native_excluded)
+        with self._lock:
+            upload_visible = dict(self._upload_visible)
         for base in (self.objects_dir, self.staging_dir):
             if not base.exists():
                 continue
@@ -1322,10 +1394,15 @@ class ObjectStore:
                 for name in files:
                     if reserved_temp and name.startswith(TEMP_PREFIX):
                         continue
+                    path = Path(directory) / name
                     try:
-                        total += os.lstat(os.path.join(directory, name)).st_size
+                        size = os.lstat(path).st_size
                     except OSError:
                         continue
+                    if path in upload_visible:
+                        total += min(size, upload_visible[path])
+                    else:
+                        total += size
         if self.quarantine_dir.exists():
             for directory, dirnames, files in os.walk(self.quarantine_dir):
                 dirnames[:] = [name for name in dirnames if not name.startswith(".")]
@@ -1478,8 +1555,10 @@ class ObjectStore:
             return self._upload_reservations.get(Path(path))
 
     def _release_upload(self, path: Path) -> None:
+        key = Path(path)
         with self._lock:
-            reservation = self._upload_reservations.pop(Path(path), None)
+            reservation = self._upload_reservations.pop(key, None)
+            self._upload_visible.pop(key, None)
         if reservation is not None:
             reservation.release()
 
@@ -1544,22 +1623,67 @@ class ObjectStore:
     def _begin_native_output(self, fence: str, root: Path) -> Path:
         """Create the private output area and make the child's staging read-only.
 
-        The output area is Core-owned (mode 0700) and outside the directories
-        ``usage()`` walks.  The whole fence quota is already reserved, so its
-        bytes are accounted for by the ledger.  The original staging modes are
-        kept until the group is reaped so Core can restore them before moving
-        the accepted files into place.
+        The lease directory is built in a temporary sibling and renamed into
+        place only after its explicit pre-launch state is durable.  A stop
+        before that rename leaves only a safely removable temporary directory;
+        a stop afterwards leaves a lease whose ``.prepared`` marker proves no
+        launch permission was ever recorded.  The supervisor cannot start the
+        worker until the marker is atomically moved to ``.permitted`` and the
+        control pipe receives the grant byte.
         """
         self.native_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         output = self.native_dir / fence
-        output.mkdir(mode=0o700)
+        temporary = self.native_dir / f"{NEW_NATIVE_PREFIX}{fence}-{uuid.uuid4().hex}"
+        temporary.mkdir(mode=0o700)
+        try:
+            descriptor = os.open(
+                temporary / NATIVE_PREPARED,
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            try:
+                _write_all(descriptor, b"prepared\n")
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            directory = os.open(temporary, DIRECTORY_FLAGS)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            parent = os.open(self.native_dir, DIRECTORY_FLAGS)
+            try:
+                _rename_noreplace(parent, temporary.name, parent, output.name)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                _force_rmtree(temporary)
+            raise
         with self._lock:
             self._native_output[fence] = output
-        (output / ".active").touch(exist_ok=False)
+        # ``Path.touch`` remains the creation point for the supervised proof
+        # file so the capacity/cleanup fault injection remains observable.
+        (output / NATIVE_ACTIVE).touch(exist_ok=False)
+        directory = os.open(output, DIRECTORY_FLAGS)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
         saved = _make_tree_readonly(root)
         with self._lock:
             self._native_modes[fence] = saved
         return output
+
+    def _permit_native_output(self, output: Path) -> None:
+        """Durably record launch permission before the supervisor is granted."""
+        directory = os.open(output, DIRECTORY_FLAGS)
+        try:
+            _rename_noreplace(directory, NATIVE_PREPARED, directory, NATIVE_PERMITTED)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def _restore_native_modes(self, fence: str) -> None:
         with self._lock:
@@ -1646,6 +1770,14 @@ class ObjectStore:
         for fence in fences:
             self.stop_native(fence)
 
+    @staticmethod
+    def _native_marker(directory: Path, name: str) -> bool:
+        try:
+            info = os.lstat(directory / name)
+        except OSError:
+            return False
+        return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
     def recover_native(self) -> None:
         """Verify and clean old leases while the caller holds the data-root lock."""
         try:
@@ -1655,7 +1787,20 @@ class ObjectStore:
         if not stat.S_ISDIR(mode):
             raise StorageError("CLEANUP_UNVERIFIED", "The native lease could not be verified")
         for entry in tuple(self.native_dir.iterdir()):
-            self._recover_native_fence(entry)
+            if entry.name.startswith(NEW_NATIVE_PREFIX):
+                # An interrupted lease construction: no supervisor ever knew
+                # this path, so the temporary directory is safe to remove.
+                try:
+                    mode = entry.lstat().st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISDIR(mode):
+                    raise StorageError(
+                        "CLEANUP_UNVERIFIED", "The native lease could not be verified"
+                    )
+                self._delete_retired_native(entry)
+            else:
+                self._recover_native_fence(entry)
 
     def _recover_native_fence(self, entry: Path) -> None:
         try:
@@ -1664,7 +1809,18 @@ class ObjectStore:
             return
         if not stat.S_ISDIR(mode):
             raise StorageError("CLEANUP_UNVERIFIED", "The native lease could not be verified")
-        fence = entry.name.removeprefix(RETIRED_NATIVE_PREFIX)
+        if entry.name.startswith(RETIRED_NATIVE_PREFIX):
+            fence = entry.name[len(RETIRED_NATIVE_PREFIX):]
+            if not FENCE_PATTERN.fullmatch(fence):
+                raise StorageError("CLEANUP_UNVERIFIED", "The native lease could not be verified")
+            gate = staging_limit(self.staging_dir / fence)
+            if isinstance(gate, _StoreStagingGate):
+                gate.store.stop_native(fence)
+                if not entry.exists():
+                    return
+            self._delete_retired_native(entry)
+            return
+        fence = entry.name
         if not FENCE_PATTERN.fullmatch(fence):
             raise StorageError("CLEANUP_UNVERIFIED", "The native lease could not be verified")
         retired = self.native_dir / (RETIRED_NATIVE_PREFIX + fence)
@@ -1675,15 +1831,29 @@ class ObjectStore:
             gate.store.stop_native(fence)
             if not entry.exists():
                 return
-        if entry != retired:
-            _await_native_reap(entry)
+        if (
+            not self._native_marker(entry, NATIVE_REAPED)
+            and self._native_marker(entry, NATIVE_PREPARED)
+            and not self._native_marker(entry, NATIVE_PERMITTED)
+        ):
+            # The durable pre-launch state proves the supervisor was never
+            # granted permission to start a worker.  Any lingering supervisor
+            # can only observe EOF and exit without spawning.
             self._retire_native_lease(entry, retired)
+            self._delete_retired_native(retired)
+            return
+        _await_native_reap(entry)
+        self._retire_native_lease(entry, retired)
         self._delete_retired_native(retired)
 
     @property
     def native_active(self) -> bool:
         with self._lock:
             return bool(self._native_reservations)
+
+    def native_active_for(self, fence: str) -> bool:
+        with self._lock:
+            return fence in self._native_reservations or fence in self._native_launches
 
     def _close_native(
         self, fence: str, root: Path, reservation: _Reservation
@@ -1766,6 +1936,7 @@ class ObjectStore:
             reservations = list(self._upload_reservations.values())
             reservations.extend(self._staging_reservations.values())
             self._upload_reservations.clear()
+            self._upload_visible.clear()
             self._staging_reservations.clear()
         for reservation in reservations:
             reservation.release()

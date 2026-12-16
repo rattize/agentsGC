@@ -8,6 +8,11 @@ publication and the asset import are tracked under the same fence/key, so a
 staging tree or upload temp is only removed after the copy *and* the
 publication/import ended.
 
+Cleanup itself runs in a worker thread and is tracked like any other store I/O.
+A failed cleanup keeps its operation-specific callbacks (for example the upload
+temp discard) and remains in ``pending_cleanup`` so the dispatcher can retry it
+on a later tick without touching another operation's files.
+
 The tracker is owned by the composition root (:attr:`Container.store_io`) and
 shared by the dispatcher and REST operations that can outlive a request. That lets
 ``Dispatcher.close`` (and therefore the ASGI lifespan) keep the data-root lock
@@ -19,14 +24,17 @@ Public interface (also the QA seam):
 * ``await run(key, func, *args, **kwargs)`` -- run one store-mutating call in a
   worker thread and track it; the worker future is shielded from the awaiting
   task's cancellation, so the tracker observes the real completion.
-* ``cleanup(key, cleanup=None)`` -- remove ``key``'s staging tree (and run the
-  optional extra cleanup callable) now, or defer both while I/O for ``key`` is
-  still in flight.
-* ``await cleanup_fence(key)`` -- wait for the fence's I/O, then run tracked
-  cleanup off the event loop. A failed cleanup stays pending for a later tick.
-* ``flush()`` -- run every deferred cleanup whose I/O has ended.
-* ``await wait(timeout)`` -- wait for tracked I/O; ``None`` waits until every
-  worker really finished, a bounded call returns ``False`` on timeout.
+* ``cleanup(key, cleanup=None)`` -- schedule removal of ``key``'s staging tree
+  (and the optional extra cleanup callable) off the event loop now, or defer
+  both while I/O for ``key`` is still in flight.
+* ``await cleanup_key(key, cleanup=None)`` -- wait for the key's I/O and run
+  one tracked cleanup pass off the event loop, retaining failures for retry.
+* ``await cleanup_fence(key)`` -- the dispatcher variant that raises if the
+  cleanup pass failed; the failed key stays pending for a later tick.
+* ``flush()`` -- schedule every deferred cleanup whose I/O has ended.
+* ``await wait(timeout)`` -- wait for tracked I/O and deferred cleanups;
+  ``None`` waits until every worker really finished, a bounded call returns
+  ``False`` on timeout.
 * ``inflight`` -- number of tracked calls still running.
 """
 
@@ -57,6 +65,11 @@ class StoreIO:
         self._pending_cleanup: set[str] = set()
         self._deferred: set[str] = set()
         self._callbacks: dict[str, list[Callable[[], None]]] = {}
+        self._cleanup_running: dict[str, asyncio.Future[Any]] = {}
+        self._cleanup_generation: dict[str, int] = {}
+        self._last_cleanup_result: dict[
+            str, tuple[Exception | None, list[tuple[int, Exception]]]
+        ] = {}
         self._idle = asyncio.Event()
         self._idle.set()
 
@@ -68,8 +81,36 @@ class StoreIO:
     def pending_cleanup(self) -> frozenset[str]:
         return frozenset(self._pending_cleanup)
 
+    def has_inflight(self, key: str) -> bool:
+        return bool(self._inflight.get(key)) or key in self._cleanup_running
+
     def require_cleanup(self, fence: str) -> None:
         self._pending_cleanup.add(fence)
+
+    def _begin_inflight(self, key: str) -> None:
+        if key not in self._inflight:
+            self._fence_idle.setdefault(key, asyncio.Event())
+            self._idle.clear()
+            self._inflight[key] = 1
+        else:
+            self._inflight[key] += 1
+
+    def _finish_inflight(self, key: str) -> None:
+        remaining = self._inflight.get(key, 1) - 1
+        if remaining > 0:
+            self._inflight[key] = remaining
+            return
+        self._inflight.pop(key, None)
+        if key in self._deferred:
+            self._deferred.discard(key)
+            self._start_cleanup(key)
+            if key in self._inflight:
+                return
+        idle = self._fence_idle.pop(key, None)
+        if idle is not None:
+            idle.set()
+        if not self._inflight:
+            self._idle.set()
 
     async def run(
         self,
@@ -92,11 +133,12 @@ class StoreIO:
     ) -> asyncio.Future[Any]:
         """Register I/O immediately, including at a cancelled response's boundary."""
         loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
-        if fence not in self._inflight:
-            self._fence_idle[fence] = asyncio.Event()
-        self._inflight[fence] = self._inflight.get(fence, 0) + 1
-        self._idle.clear()
+        self._begin_inflight(fence)
+        try:
+            future = loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
+        except BaseException:
+            self._finish_inflight(fence)
+            raise
         future.add_done_callback(functools.partial(self._finished, fence))
         return future
 
@@ -107,17 +149,7 @@ class StoreIO:
             future.exception()
         except BaseException:
             pass
-        remaining = self._inflight.get(fence, 1) - 1
-        if remaining > 0:
-            self._inflight[fence] = remaining
-        else:
-            self._inflight.pop(fence, None)
-            idle = self._fence_idle.pop(fence)
-            if fence in self._deferred:
-                self._clean(fence)
-            idle.set()
-        if not self._inflight:
-            self._idle.set()
+        self._finish_inflight(fence)
 
     def cleanup(
         self,
@@ -128,67 +160,152 @@ class StoreIO:
 
         ``cleanup`` is an optional extra step (for example discarding the
         upload temp of an import) that runs at the same point: immediately when
-        the key is idle, or after its last tracked call really ended.
+        the key is idle, or after its last tracked call really ended.  The
+        actual filesystem work happens in a worker thread and is tracked so a
+        shutdown never hands off the root while it is still running.
         """
         if cleanup is not None:
             self._callbacks.setdefault(fence, []).append(cleanup)
-        if self._inflight.get(fence):
+        if self.has_inflight(fence):
             self._deferred.add(fence)
             return
-        self._clean(fence)
+        self._start_cleanup(fence)
 
-    def _clean(self, fence: str) -> None:
-        self._deferred.discard(fence)
+    def _cleanup_sync(
+        self, key: str, callbacks: list[Callable[[], None]]
+    ) -> tuple[Exception | None, list[tuple[int, Exception]]]:
+        staging_error: Exception | None = None
         try:
-            self._cleanup_staging(fence)
-        except Exception:
-            logger.error("staging cleanup failed code=INTERNAL")
-        for callback in self._callbacks.pop(fence, ()):
+            self._objects.cleanup_staging(key)
+        except Exception as exc:  # sanitised by the caller
+            staging_error = exc
+        failed: list[tuple[int, Exception]] = []
+        for index, callback in enumerate(callbacks):
             try:
                 callback()
-            except Exception:  # pragma: no cover - defensive, sanitised
-                logger.error("deferred cleanup failed code=INTERNAL")
+            except Exception as exc:
+                failed.append((index, exc))
+        return staging_error, failed
+
+    def _start_cleanup(self, key: str) -> asyncio.Future[Any]:
+        loop = asyncio.get_running_loop()
+        running = self._cleanup_running.get(key)
+        if running is not None:
+            self._deferred.add(key)
+            return running
+        callbacks = list(self._callbacks.get(key, ()))
+        result: asyncio.Future[Any] = loop.create_future()
+        self._cleanup_running[key] = result
+        self._begin_inflight(key)
+        try:
+            worker = loop.run_in_executor(
+                None, self._cleanup_sync, key, callbacks
+            )
+        except BaseException:
+            self._cleanup_running.pop(key, None)
+            if not result.done():
+                result.set_result((None, []))
+            self._finish_inflight(key)
+            raise
+
+        def completed(future: asyncio.Future[Any]) -> None:
+            try:
+                staging_error, failed = future.result()
+            except BaseException as exc:
+                staging_error, failed = exc, []
+            current = list(self._callbacks.get(key, ()))
+            snapshot = current[: len(callbacks)]
+            failed_indices = {index for index, _ in failed}
+            kept = [
+                callback
+                for index, callback in enumerate(snapshot)
+                if index in failed_indices
+            ]
+            kept.extend(current[len(callbacks):])
+            if kept:
+                self._callbacks[key] = kept
+            else:
+                self._callbacks.pop(key, None)
+            if staging_error is None and not kept:
+                self._pending_cleanup.discard(key)
+            else:
+                self._pending_cleanup.add(key)
+            self._cleanup_running.pop(key, None)
+            self._cleanup_generation[key] = self._cleanup_generation.get(key, 0) + 1
+            self._last_cleanup_result[key] = (staging_error, failed)
+            if not result.done():
+                result.set_result((staging_error, failed))
+            self._finish_inflight(key)
+
+        worker.add_done_callback(completed)
+        return result
+
+    async def cleanup_key(
+        self, key: str, cleanup: Callable[[], None] | None = None
+    ) -> None:
+        """Wait for the key's writers, then run one tracked cleanup pass.
+
+        Cleanup errors are retained in ``pending_cleanup`` (with their
+        callbacks) for the dispatcher to retry; this method itself does not
+        raise for a failed unlink.  Cancellation of the awaiting task does not
+        cancel the worker cleanup: the result future resolves when the real
+        worker finishes and remains tracked for shutdown.
+        """
+        if cleanup is not None:
+            self._callbacks.setdefault(key, []).append(cleanup)
+        while (idle := self._fence_idle.get(key)) is not None:
+            await idle.wait()
+        result = self._start_cleanup(key)
+        await asyncio.shield(result)
 
     async def cleanup_fence(self, fence: str) -> None:
         """Wait for this fence's writers, then track its cleanup off-loop."""
+        before = self._cleanup_generation.get(fence, 0)
         while (idle := self._fence_idle.get(fence)) is not None:
             await idle.wait()
-        try:
-            await self.run(fence, self._objects.cleanup_staging, fence)
-        except Exception:
-            self.require_cleanup(fence)
-            raise
+        if self._cleanup_generation.get(fence, 0) != before:
+            # A deferred/existing cleanup pass finished while we waited; use
+            # its result instead of running a duplicate pass in the same call.
+            staging_error, failed = self._last_cleanup_result.get(
+                fence, (None, [])
+            )
         else:
-            self._pending_cleanup.discard(fence)
-
-    def _cleanup_staging(self, fence: str) -> None:
-        try:
-            self._objects.cleanup_staging(fence)
-        except Exception:
-            self.require_cleanup(fence)
-            raise
-        else:
-            self._pending_cleanup.discard(fence)
+            result = self._start_cleanup(fence)
+            staging_error, failed = await asyncio.shield(result)
+        if staging_error is not None:
+            self._pending_cleanup.add(fence)
+            raise staging_error
+        if failed:
+            self._pending_cleanup.add(fence)
+            raise failed[0][1]
 
     def flush(self) -> None:
-        """Run every deferred cleanup whose I/O has ended."""
+        """Schedule every deferred cleanup whose I/O has ended."""
         for fence in sorted(self._deferred):
-            if not self._inflight.get(fence):
-                self._clean(fence)
+            if not self.has_inflight(fence):
+                self._deferred.discard(fence)
+                try:
+                    self._start_cleanup(fence)
+                except RuntimeError:  # pragma: no cover - no running loop
+                    self._deferred.add(fence)
 
     async def wait(self, timeout: float | None) -> bool:
-        """Wait for tracked I/O, optionally bounded by ``timeout``.
+        """Wait for tracked I/O and deferred cleanups, optionally bounded.
 
         ``None`` waits until every tracked worker really finished: the data
-        root must not be handed to the next owner while a store write is still
-        running.  A bounded call returns ``False`` when the grace expired with
-        I/O still running; the caller must not release the store lock then.
+        root must not be handed to the next owner while a store write or
+        cleanup is still running.  A bounded call returns ``False`` when the
+        grace expired with work still running; the caller must not release the
+        store lock then.
         """
         try:
             async with asyncio.timeout(timeout):
-                while self._inflight:
+                while True:
+                    if self._deferred and not self._inflight:
+                        self.flush()
+                    if not self._inflight:
+                        break
                     await self._idle.wait()
         except TimeoutError:
             return False
-        self.flush()
         return True
