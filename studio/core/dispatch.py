@@ -83,6 +83,7 @@ class Dispatcher:
         # Per-job cancellation handlers run in their own tasks so a held GPU
         # stop never blocks the CPU lane.
         self._cancel_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cleanup_tasks: dict[str, asyncio.Task[None]] = {}
         self._execution_ended: dict[str, asyncio.Event] = {}
         self._expiring: set[str] = set()
         # The GPU gate refresh and GPU lane scheduling run in the background for
@@ -122,6 +123,9 @@ class Dispatcher:
         for task in list(self._tasks.values()):
             task.cancel()
             pending.append(task)
+        # Cleanup attempts already running retain the same StoreIO protection
+        # as any other worker. No new retry is scheduled after close begins.
+        pending.extend(self._cleanup_tasks.values())
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._tasks.clear()
@@ -171,6 +175,7 @@ class Dispatcher:
         """
         if self._closed:
             return
+        self._start_cleanup_retries()
         expired = await self._expire_wait_deadlines()
         for job_id in expired:
             logger.info("job %s failed RESOURCE_WAIT_EXPIRED", job_id)
@@ -207,7 +212,9 @@ class Dispatcher:
         Test/helper entry point; the production loop keeps ticking instead.
         """
         while True:
-            pending = [*self._tasks.values(), *self._cancel_tasks.values()]
+            pending = [
+                *self._tasks.values(), *self._cancel_tasks.values(), *self._cleanup_tasks.values()
+            ]
             gpu = self._gpu_task
             if gpu is not None and not gpu.done():
                 pending.append(gpu)
@@ -265,6 +272,20 @@ class Dispatcher:
 
         return callback
 
+    def _start_cleanup_retries(self) -> None:
+        active = self._tasks.keys() | self._cancel_tasks.keys() | self._cleanup_tasks.keys()
+        for fence in self._io.pending_cleanup - active - self._expiring:
+            task = asyncio.create_task(self._cleanup_fence(fence), name=f"cleanup-{fence}")
+            self._cleanup_tasks[fence] = task
+            task.add_done_callback(lambda _, fence=fence: self._cleanup_tasks.pop(fence, None))
+
+    async def _cleanup_fence(self, fence: str) -> None:
+        try:
+            await self._io.cleanup_fence(fence)
+        except Exception:
+            # StoreIO retains the failed fence for a later attempt.
+            logger.warning("staging cleanup deferred code=CLEANUP_UNVERIFIED")
+
     async def _refresh_gpu_gate(self) -> None:
         if self.container.runtime_degraded:
             self._gpu_quarantined = True
@@ -281,6 +302,7 @@ class Dispatcher:
         elif (
             self._gpu_quarantined and state in ("IDLE", "RESIDENT_IDLE")
             and not self._unverified_transitions
+            and not self._io.pending_cleanup
             and not self.container.objects.native_active
         ):
             # The observation covers the jobs already pending when it began.
@@ -309,7 +331,7 @@ class Dispatcher:
     def _recovery_pending(self) -> bool:
         return bool(
             self._quarantined_jobs or self._unverified_transitions
-            or self.container.objects.native_active
+            or self._io.pending_cleanup or self.container.objects.native_active
         )
 
     async def _schedule_lane(self, lane: str) -> None:
@@ -493,8 +515,7 @@ class Dispatcher:
             )
         finally:
             self._mark_execution_ended(claim.fence)
-            await self.container.objects.stop_native_async(claim.fence)
-            self._io.cleanup(claim.fence)
+            await self._cleanup_fence(claim.fence)
 
     async def _execute_inner(self, claim: Claim, plan) -> None:
         jobs = self.container.jobs
@@ -751,6 +772,14 @@ class Dispatcher:
         finally:
             self._expiring.discard(claim.fence)
 
+    async def _finish_and_cleanup(self, fence: str) -> None:
+        self._io.require_cleanup(fence)
+        await asyncio.wait_for(
+            self.container.runtime.finish(fence, keep_warm=False),
+            timeout=self.cancel_grace_seconds,
+        )
+        await self._io.cleanup_fence(fence)
+
     async def _settle_timeout(self, claim: Claim) -> None:
         jobs = self.container.jobs
         timeout_won = await self._write_transition(
@@ -761,11 +790,7 @@ class Dispatcher:
         except Exception:
             pass
         try:
-            await self.container.objects.stop_native_async(claim.fence)
-            await asyncio.wait_for(
-                self.container.runtime.finish(claim.fence, keep_warm=False),
-                timeout=self.cancel_grace_seconds,
-            )
+            await self._finish_and_cleanup(claim.fence)
         except Exception:
             await self._fail_unverified(claim.job_id, claim.fence, "The worker could not be stopped")
             return
@@ -796,11 +821,7 @@ class Dispatcher:
             )
             return
         try:
-            await self.container.objects.stop_native_async(claim.fence)
-            await asyncio.wait_for(
-                self.container.runtime.finish(claim.fence, keep_warm=False),
-                timeout=self.cancel_grace_seconds,
-            )
+            await self._finish_and_cleanup(claim.fence)
         except Exception:
             await self._fail_unverified(claim.job_id, claim.fence, "The worker could not be released")
             return
@@ -833,11 +854,7 @@ class Dispatcher:
             except Exception:
                 pass
         try:
-            await self.container.objects.stop_native_async(claim.fence)
-            await asyncio.wait_for(
-                self.container.runtime.finish(claim.fence, keep_warm=False),
-                timeout=self.cancel_grace_seconds,
-            )
+            await self._finish_and_cleanup(claim.fence)
         except Exception:
             await self._fail_unverified(claim.job_id, claim.fence, "The worker could not be stopped")
             return
@@ -879,11 +896,7 @@ class Dispatcher:
                 if await asyncio.to_thread(self.container.jobs.state_of, job_id) != "CANCELLING":
                     return
             try:
-                await self.container.objects.stop_native_async(fence)
-                await asyncio.wait_for(
-                    self.container.runtime.finish(fence, keep_warm=False),
-                    timeout=self.cancel_grace_seconds,
-                )
+                await self._finish_and_cleanup(fence)
             except Exception:
                 await self._fail_unverified(job_id, fence, "The worker could not be stopped")
                 return
@@ -896,6 +909,10 @@ class Dispatcher:
             logger.error("cancel handling failed job_id=%s code=INTERNAL", job_id)
 
     async def _fail_unverified(self, job_id: str, fence: str, message: str) -> None:
+        if fence in self._tasks:
+            # Its finally block, or a later retry, must finish before recovery
+            # can free the quarantined job's slot.
+            self._io.require_cleanup(fence)
         self._unverified_transitions += 1
         try:
             await self._enter_quarantine()

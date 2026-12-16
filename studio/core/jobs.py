@@ -1169,6 +1169,10 @@ class JobRepository:
             "staging_removed": 0,
             "orphans": {},
         }
+        if self._objects is not None:
+            # Recover the workspace before the transaction makes its occupied
+            # slots available. A restarted cleanup may itself be interrupted.
+            summary["staging_removed"] = self._objects.cleanup_all_staging()
         with self._db.transaction() as connection:
             placeholders = ",".join("?" for _ in RUNNING_STATES + ("CANCELLING",))
             rows = connection.execute(
@@ -1208,7 +1212,6 @@ class JobRepository:
                 ),
             )
         if self._objects is not None:
-            summary["staging_removed"] = self._objects.cleanup_all_staging()
             with self._db.connect() as connection:
                 rows = connection.execute(
                     "SELECT storage_key, tombstone_at FROM assets"

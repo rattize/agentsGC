@@ -66,6 +66,7 @@ from studio.storage.staging import (
 CHUNK_BYTES = 1024 * 1024
 TEMP_PREFIX = ".tmp-"
 FENCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+RETIRED_NATIVE_PREFIX = ".retired-"
 KEY_PATTERN = re.compile(r"^[0-9a-f-]{36}$")
 PENDING_DIR = ".pending"
 INCOMING_DIR = "incoming"
@@ -383,9 +384,14 @@ def _renameat2():
 
 def _rename_native_noreplace(source: int, destination: int, name: str) -> None:
     """Move within the Linux store, with the kernel checking destination absence."""
+    _rename_noreplace(source, name, destination, name)
+
+
+def _rename_noreplace(source: int, old_name: str, destination: int, new_name: str) -> None:
     rename_noreplace = 1  # Linux RENAME_NOREPLACE
-    encoded = os.fsencode(name)
-    if _renameat2()(source, encoded, destination, encoded, rename_noreplace) != 0:
+    if _renameat2()(
+        source, os.fsencode(old_name), destination, os.fsencode(new_name), rename_noreplace
+    ) != 0:
         error = ctypes.get_errno()
         raise OSError(error, os.strerror(error))
 
@@ -1565,18 +1571,44 @@ class ObjectStore:
         with self._lock:
             output = self._native_output.get(fence)
         if output is not None:
-            _force_rmtree(output)
+            retired = self.native_dir / (RETIRED_NATIVE_PREFIX + fence)
+            if output != retired:
+                self._retire_native_lease(output, retired)
+                with self._lock:
+                    self._native_output[fence] = retired
+            self._delete_retired_native(retired)
             with self._lock:
                 self._native_output.pop(fence, None)
 
+    def _retire_native_lease(self, lease: Path, retired: Path) -> None:
+        """Persist the verified lease's state in the parent before deleting its contents."""
+        descriptor = os.open(self.native_dir, DIRECTORY_FLAGS)
+        try:
+            _rename_noreplace(descriptor, lease.name, descriptor, retired.name)
+        finally:
+            os.close(descriptor)
+
+    def _delete_retired_native(self, retired: Path) -> None:
+        # A crash after rename or a failed fsync can leave the retire pending.
+        # Flush the parent before starting (or resuming) destructive cleanup.
+        descriptor = os.open(self.native_dir, DIRECTORY_FLAGS)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        _force_rmtree(retired)
+
     def stop_native(self, fence: str) -> None:
         """Stop a fence without cleaning other staging or releasing an unverified lease."""
+        self._stop_native(fence, remove_staging=False)
+
+    def _stop_native(self, fence: str, *, remove_staging: bool) -> None:
         with self._lock:
             process = self._native_processes.get(fence)
             reservation = self._native_reservations.get(fence)
             launch_failed = fence in self._failed_native_launches
         if process is not None:
-            process._settle_sync(abort=True, remove_staging=False)
+            process._settle_sync(abort=True, remove_staging=remove_staging)
         elif reservation is not None:
             if not launch_failed:
                 raise StorageError("CLEANUP_UNVERIFIED", "A native worker is still starting")
@@ -1585,6 +1617,8 @@ class ObjectStore:
                 with self._lock:
                     if self._native_reservations.get(fence) is not reservation:
                         return
+                if remove_staging:
+                    _force_rmtree(self.staging_dir / fence)
                 self._close_native(fence, self.staging_dir / fence, reservation)
 
     async def stop_native_async(self, fence: str) -> None:
@@ -1613,14 +1647,14 @@ class ObjectStore:
             self.stop_native(fence)
 
     def recover_native(self) -> None:
-        """Verify every old lease before startup can recover staging or release slots."""
+        """Verify and clean old leases while the caller holds the data-root lock."""
         try:
             mode = self.native_dir.lstat().st_mode
         except FileNotFoundError:
             return
         if not stat.S_ISDIR(mode):
             raise StorageError("CLEANUP_UNVERIFIED", "The native lease could not be verified")
-        for entry in self.native_dir.iterdir():
+        for entry in tuple(self.native_dir.iterdir()):
             self._recover_native_fence(entry)
 
     def _recover_native_fence(self, entry: Path) -> None:
@@ -1630,14 +1664,21 @@ class ObjectStore:
             return
         if not stat.S_ISDIR(mode):
             raise StorageError("CLEANUP_UNVERIFIED", "The native lease could not be verified")
-        gate = staging_limit(self.staging_dir / entry.name)
+        fence = entry.name.removeprefix(RETIRED_NATIVE_PREFIX)
+        if not FENCE_PATTERN.fullmatch(fence):
+            raise StorageError("CLEANUP_UNVERIFIED", "The native lease could not be verified")
+        retired = self.native_dir / (RETIRED_NATIVE_PREFIX + fence)
+        gate = staging_limit(self.staging_dir / fence)
         if isinstance(gate, _StoreStagingGate):
             # In-process ObjectStore restart fixtures can have a predecessor
             # reader even after worker exit.
-            gate.store.stop_native(entry.name)
+            gate.store.stop_native(fence)
             if not entry.exists():
                 return
-        _await_native_reap(entry)
+        if entry != retired:
+            _await_native_reap(entry)
+            self._retire_native_lease(entry, retired)
+        self._delete_retired_native(retired)
 
     @property
     def native_active(self) -> bool:
@@ -1696,12 +1737,6 @@ class ObjectStore:
                     self._reserved -= reservation._amount
                     reservation._amount = 0
 
-    def _cleanup_native_dir(self) -> None:
-        if not self.native_dir.exists():
-            return
-        for entry in self.native_dir.iterdir():
-            _force_rmtree(entry)
-
     def _close_staging_gate(self, fence: str) -> None:
         gate = self._staging_gates.pop(fence, None)
         if gate is None:
@@ -1735,7 +1770,6 @@ class ObjectStore:
         for reservation in reservations:
             reservation.release()
         self._release_all_native()
-        self._cleanup_native_dir()
 
     # -- staging cleanup ------------------------------------------------
     def cleanup_staging(self, fence: str) -> None:
@@ -1743,8 +1777,9 @@ class ObjectStore:
             return
         # Stop the whole group before removing the tree or restoring the
         # permissions, so a descendant cannot recreate the fence afterwards.
-        self.stop_native(fence)
+        self._stop_native(fence, remove_staging=True)
         self._recover_native_fence(self.native_dir / fence)
+        self._recover_native_fence(self.native_dir / (RETIRED_NATIVE_PREFIX + fence))
         self._close_staging_gate(fence)
         # Retire a gate another in-process owner registered for this fence.
         unregister_staging_limit(self.staging_dir / fence)
@@ -1756,7 +1791,6 @@ class ObjectStore:
         self.recover_native()
         self._close_all_staging_gates()
         self.stop_all_native()
-        self._cleanup_native_dir()
         if not self.staging_dir.exists():
             self._release_all_staging()
             self._release_all_native()

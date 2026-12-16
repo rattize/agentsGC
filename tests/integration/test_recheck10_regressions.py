@@ -53,7 +53,8 @@ async def _exercise_cleanup(root: Path, case: str) -> None:
     app = _build_app(root)
     store = app.state.container.objects
     fence = "aa01-native"
-    output = store.native_dir / fence
+    lease = store.native_dir / fence
+    output = store.native_dir / (storage.RETIRED_NATIVE_PREFIX + fence)
     remove = storage._force_rmtree
     cleanup_failed = False
 
@@ -117,7 +118,7 @@ async def _exercise_cleanup(root: Path, case: str) -> None:
                 await asyncio.wait_for(store.stop_native_async(fence), 5)
 
             assert fence not in store._native_output
-            assert not output.exists() and not store.native_active
+            assert not lease.exists() and not output.exists() and not store.native_active
             assert store.reserved_bytes == 0
             store.cleanup_staging(fence)
             assert not list(store.native_dir.iterdir())

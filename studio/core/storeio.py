@@ -22,6 +22,8 @@ Public interface (also the QA seam):
 * ``cleanup(key, cleanup=None)`` -- remove ``key``'s staging tree (and run the
   optional extra cleanup callable) now, or defer both while I/O for ``key`` is
   still in flight.
+* ``await cleanup_fence(key)`` -- wait for the fence's I/O, then run tracked
+  cleanup off the event loop. A failed cleanup stays pending for a later tick.
 * ``flush()`` -- run every deferred cleanup whose I/O has ended.
 * ``await wait(timeout)`` -- wait for tracked I/O; ``None`` waits until every
   worker really finished, a bounded call returns ``False`` on timeout.
@@ -51,6 +53,8 @@ class StoreIO:
     def __init__(self, objects: ObjectStore) -> None:
         self._objects = objects
         self._inflight: dict[str, int] = {}
+        self._fence_idle: dict[str, asyncio.Event] = {}
+        self._pending_cleanup: set[str] = set()
         self._deferred: set[str] = set()
         self._callbacks: dict[str, list[Callable[[], None]]] = {}
         self._idle = asyncio.Event()
@@ -59,6 +63,13 @@ class StoreIO:
     @property
     def inflight(self) -> int:
         return sum(self._inflight.values())
+
+    @property
+    def pending_cleanup(self) -> frozenset[str]:
+        return frozenset(self._pending_cleanup)
+
+    def require_cleanup(self, fence: str) -> None:
+        self._pending_cleanup.add(fence)
 
     async def run(
         self,
@@ -82,6 +93,8 @@ class StoreIO:
         """Register I/O immediately, including at a cancelled response's boundary."""
         loop = asyncio.get_running_loop()
         future = loop.run_in_executor(None, functools.partial(func, *args, **kwargs))
+        if fence not in self._inflight:
+            self._fence_idle[fence] = asyncio.Event()
         self._inflight[fence] = self._inflight.get(fence, 0) + 1
         self._idle.clear()
         future.add_done_callback(functools.partial(self._finished, fence))
@@ -99,8 +112,10 @@ class StoreIO:
             self._inflight[fence] = remaining
         else:
             self._inflight.pop(fence, None)
+            idle = self._fence_idle.pop(fence)
             if fence in self._deferred:
                 self._clean(fence)
+            idle.set()
         if not self._inflight:
             self._idle.set()
 
@@ -125,14 +140,35 @@ class StoreIO:
     def _clean(self, fence: str) -> None:
         self._deferred.discard(fence)
         try:
-            self._objects.cleanup_staging(fence)
-        except Exception:  # pragma: no cover - defensive, sanitised
+            self._cleanup_staging(fence)
+        except Exception:
             logger.error("staging cleanup failed code=INTERNAL")
         for callback in self._callbacks.pop(fence, ()):
             try:
                 callback()
             except Exception:  # pragma: no cover - defensive, sanitised
                 logger.error("deferred cleanup failed code=INTERNAL")
+
+    async def cleanup_fence(self, fence: str) -> None:
+        """Wait for this fence's writers, then track its cleanup off-loop."""
+        while (idle := self._fence_idle.get(fence)) is not None:
+            await idle.wait()
+        try:
+            await self.run(fence, self._objects.cleanup_staging, fence)
+        except Exception:
+            self.require_cleanup(fence)
+            raise
+        else:
+            self._pending_cleanup.discard(fence)
+
+    def _cleanup_staging(self, fence: str) -> None:
+        try:
+            self._objects.cleanup_staging(fence)
+        except Exception:
+            self.require_cleanup(fence)
+            raise
+        else:
+            self._pending_cleanup.discard(fence)
 
     def flush(self) -> None:
         """Run every deferred cleanup whose I/O has ended."""
