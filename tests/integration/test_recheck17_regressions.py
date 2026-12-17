@@ -788,17 +788,23 @@ async def test_ah02_stale_monitor_result_does_not_affect_reused_fence(
             await _wait_until(marker.exists, 5)
             armed["value"] = True
             assert await asyncio.to_thread(entered.wait, 5)
-            # Cleanup the old fence synchronously while its monitor walk is still
-            # in flight, then reuse the same fence name for a new worker.
-            await asyncio.to_thread(store.cleanup_staging, fence)
-            assert old._settled
+            # Synchronous cleanup must wait for the in-flight monitor walk and
+            # invalidate its stale result before releasing the fence.
+            cleanup = asyncio.create_task(
+                asyncio.to_thread(store.cleanup_staging, fence)
+            )
+            await _wait_until(lambda: old._monitor_closed, 2)
+            assert not cleanup.done()
+            assert old_staging.exists() and store.reserved_bytes > 0
+            release.set()
+            await asyncio.wait_for(cleanup, 5)
+            await asyncio.sleep(0.05)
+            assert old._settled and not old._killed
+            assert not old_staging.exists() and store.reserved_bytes == 0
             new_staging = store.new_staging(fence)
             replacement = await spawn_worker(
                 new_staging, [sys.executable, "-I", "-c", "pass"]
             )
-            release.set()
-            await asyncio.sleep(0.05)
-            assert not old._killed
             assert await asyncio.wait_for(replacement.wait(), 5) == 0
             assert replacement._settled
             assert store.reserved_bytes == 0

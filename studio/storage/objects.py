@@ -522,6 +522,10 @@ class _NativeProcess:
         "_process",
         "_monitor",
         "_monitor_scan",
+        "_monitor_state_lock",
+        "_monitor_active_scans",
+        "_monitor_scans_idle",
+        "_monitor_closed",
         "_reader",
         "_read_fd",
         "_control_fd",
@@ -563,6 +567,11 @@ class _NativeProcess:
         self._baseline = int(baseline)
         self._monitor: asyncio.Task[None] | None = None
         self._monitor_scan: asyncio.Future[int] | None = None
+        self._monitor_state_lock = threading.Lock()
+        self._monitor_active_scans = 0
+        self._monitor_scans_idle = threading.Event()
+        self._monitor_scans_idle.set()
+        self._monitor_closed = False
         self._reader = threading.Thread(target=self._read_output, name="native-output")
         self._settle_lock = threading.Lock()
         self._control_fd: int | None = control_fd
@@ -739,10 +748,34 @@ class _NativeProcess:
     def _monitor_owns_fence(self) -> bool:
         """Whether this worker still owns the fence its scan started for."""
         return (
-            not self._settled
+            not self._monitor_closed
+            and not self._settled
             and self._store._native_reservations.get(self._fence)
             is self._reservation
         )
+
+    def _close_monitor(self) -> None:
+        with self._monitor_state_lock:
+            self._monitor_closed = True
+
+    def _wait_monitor_idle(self) -> None:
+        """Wait in a worker thread until every started monitor walk finished."""
+        self._monitor_scans_idle.wait()
+
+    def _begin_monitor_scan(self) -> bool:
+        with self._monitor_state_lock:
+            if self._monitor_closed:
+                return False
+            self._monitor_active_scans += 1
+            self._monitor_scans_idle.clear()
+            return True
+
+    def _finish_monitor_scan(self) -> None:
+        with self._monitor_state_lock:
+            remaining = max(0, self._monitor_active_scans - 1)
+            self._monitor_active_scans = remaining
+            if remaining == 0:
+                self._monitor_scans_idle.set()
 
     def _track_monitor_scan(self, scan: asyncio.Future[int]) -> asyncio.Future[int]:
         self._monitor_scan = scan
@@ -759,14 +792,29 @@ class _NativeProcess:
         scan.add_done_callback(finished)
         return scan
 
-    def _start_monitor_scan(self) -> asyncio.Future[int]:
+    def _start_monitor_scan(self) -> asyncio.Future[int] | None:
         """Run one monitor walk in a tracked worker thread."""
+        if not self._begin_monitor_scan():
+            return None
         store = self._store
+
+        def scan() -> int:
+            try:
+                return store._tree_bytes(self._root)
+            finally:
+                # Signal thread-based cleanup waiters directly from the worker,
+                # independent of event-loop callback scheduling.
+                self._finish_monitor_scan()
+
         tracker = getattr(store, "io_tracker", None)
-        if tracker is not None:
-            return tracker.start(self._fence, store._tree_bytes, self._root)
-        loop = asyncio.get_running_loop()
-        return loop.run_in_executor(None, store._tree_bytes, self._root)
+        try:
+            if tracker is not None:
+                return tracker.start(self._fence, scan)
+            loop = asyncio.get_running_loop()
+            return loop.run_in_executor(None, scan)
+        except BaseException:
+            self._finish_monitor_scan()
+            raise
 
     async def _wait_monitor_scan(self) -> None:
         """Wait for an in-flight monitor walk before destructive settlement."""
@@ -790,7 +838,10 @@ class _NativeProcess:
             if not self._monitor_owns_fence():
                 # Cleanup or a restart released the fence: stop watching.
                 return
-            scan = self._track_monitor_scan(self._start_monitor_scan())
+            scan = self._start_monitor_scan()
+            if scan is None:
+                return
+            self._track_monitor_scan(scan)
             try:
                 total = await asyncio.shield(scan)
             except asyncio.CancelledError:
@@ -875,6 +926,11 @@ class _NativeProcess:
         with self._settle_lock:
             if self._settled:
                 return self._failure
+            # Align direct synchronous cleanup with the tracked async path:
+            # stop new monitor walks and wait for any real walk worker before
+            # deleting staging or releasing the native reservation.
+            self._close_monitor()
+            self._wait_monitor_idle()
             if abort:
                 self._stop_reader.set()
                 self._kill_group()
@@ -937,6 +993,7 @@ class _NativeProcess:
     async def _settle(
         self, *, abort: bool, remove_staging: bool = True
     ) -> RuntimeFault | None:
+        self._close_monitor()
         monitor = self._monitor
         if monitor is not None:
             monitor.cancel()
@@ -1027,14 +1084,9 @@ class _StoreStagingGate:
             store._require_ownership()
             if self._closed:
                 raise StorageError("INTERNAL", "The staging area was released")
-            with store._lock:
-                native_reserved = self.fence in store._native_reservations
-            if native_reserved:
-                # The native quota hides the whole fence from usage(); settling
-                # an in-process write into that hidden tree would lose bytes.
-                raise StorageError(
-                    "INTERNAL", "The staging area is reserved by a native worker"
-                )
+            # The native quota hides the whole fence from usage(); settling an
+            # in-process write into that hidden tree would lose bytes.
+            store._require_staging_write_allowed(self.fence)
             size = int(size)
             if size < 0:
                 raise StorageError("INTERNAL", "The write size is not valid")
@@ -1822,6 +1874,15 @@ class ObjectStore:
     def _note_staging_write(self, fence: str) -> None:
         with self._lock:
             self._staging_versions[fence] = self._staging_versions.get(fence, 0) + 1
+
+    def _require_staging_write_allowed(self, fence: str) -> None:
+        """Refuse an in-process staging mutation after native exclusion started."""
+        with self._lock:
+            reserved = fence in self._native_reservations
+        if reserved:
+            raise StorageError(
+                "INTERNAL", "The staging area is reserved by a native worker"
+            )
 
     # -- native worker budget (U02) -------------------------------------
     @staticmethod
@@ -2767,6 +2828,10 @@ class ObjectStore:
         self._require_ownership()
         with self.staging_write_scope(fence):
             self._require_ownership()
+            # private input copies share the same exclusion boundary as
+            # write_artifact: once a native reservation owns the fence, adding
+            # bytes to its hidden staging tree would escape the capacity ledger.
+            self._require_staging_write_allowed(fence)
             base = self.staging_path(fence) / "inputs"
             base.mkdir(parents=True, exist_ok=True, mode=0o700)
             opened: list[tuple[str, int, int]] = []
