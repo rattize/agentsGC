@@ -521,6 +521,7 @@ class _NativeProcess:
         "_baseline",
         "_process",
         "_monitor",
+        "_monitor_scan",
         "_reader",
         "_read_fd",
         "_control_fd",
@@ -561,6 +562,7 @@ class _NativeProcess:
         self._quota = int(quota)
         self._baseline = int(baseline)
         self._monitor: asyncio.Task[None] | None = None
+        self._monitor_scan: asyncio.Future[int] | None = None
         self._reader = threading.Thread(target=self._read_output, name="native-output")
         self._settle_lock = threading.Lock()
         self._control_fd: int | None = control_fd
@@ -734,19 +736,77 @@ class _NativeProcess:
         except OSError:
             pass
 
+    def _monitor_owns_fence(self) -> bool:
+        """Whether this worker still owns the fence its scan started for."""
+        return (
+            not self._settled
+            and self._store._native_reservations.get(self._fence)
+            is self._reservation
+        )
+
+    def _track_monitor_scan(self, scan: asyncio.Future[int]) -> asyncio.Future[int]:
+        self._monitor_scan = scan
+
+        def finished(future: asyncio.Future[int]) -> None:
+            if not future.cancelled():
+                try:
+                    future.exception()
+                except BaseException:
+                    pass
+            if self._monitor_scan is future:
+                self._monitor_scan = None
+
+        scan.add_done_callback(finished)
+        return scan
+
+    def _start_monitor_scan(self) -> asyncio.Future[int]:
+        """Run one monitor walk in a tracked worker thread."""
+        store = self._store
+        tracker = getattr(store, "io_tracker", None)
+        if tracker is not None:
+            return tracker.start(self._fence, store._tree_bytes, self._root)
+        loop = asyncio.get_running_loop()
+        return loop.run_in_executor(None, store._tree_bytes, self._root)
+
+    async def _wait_monitor_scan(self) -> None:
+        """Wait for an in-flight monitor walk before destructive settlement."""
+        scan = self._monitor_scan
+        if scan is None:
+            return
+        try:
+            await asyncio.shield(scan)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            pass
+        finally:
+            if scan.done() and self._monitor_scan is scan:
+                self._monitor_scan = None
+
     async def _monitor_loop(self) -> None:
         """Kill the group if the child writes into the read-only tree."""
         while True:
             await asyncio.sleep(NATIVE_MONITOR_INTERVAL)
-            if (
-                self._store._native_reservations.get(self._fence)
-                is not self._reservation
-            ):
+            if not self._monitor_owns_fence():
                 # Cleanup or a restart released the fence: stop watching.
+                return
+            scan = self._track_monitor_scan(self._start_monitor_scan())
+            try:
+                total = await asyncio.shield(scan)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # An observation failure cannot prove a direct write; stop the
+                # monitor rather than dying with an unhandled task exception.
+                return
+            # A slow walk can finish after cleanup released this reservation
+            # (or a new worker reused the same fence name).  Re-check our own
+            # reservation identity before acting on the stale result.
+            if not self._monitor_owns_fence():
                 return
             # The protocol writes only to Core's output area, never staging.
             # Any growth here is a direct write that bypassed the boundary.
-            if self._store._tree_bytes(self._root) > self._baseline:
+            if total > self._baseline:
                 self._killed = True
                 self._kill_group()
                 return
@@ -877,11 +937,18 @@ class _NativeProcess:
     async def _settle(
         self, *, abort: bool, remove_staging: bool = True
     ) -> RuntimeFault | None:
-        if self._monitor is not None:
-            self._monitor.cancel()
+        monitor = self._monitor
+        if monitor is not None:
+            monitor.cancel()
         if abort:
             self._stop_reader.set()
             self._kill_group()
+        if monitor is not None:
+            await asyncio.gather(monitor, return_exceptions=True)
+            self._monitor = None
+        # The monitor may have been cancelled while its tracked walk is still
+        # running in a worker.  Do not delete/release the fence underneath it.
+        await self._wait_monitor_scan()
         result = await asyncio.to_thread(
             self._settle_sync, abort=abort, remove_staging=remove_staging
         )
@@ -952,34 +1019,40 @@ class _StoreStagingGate:
     @contextmanager
     def write(self, size: int) -> Iterator[_PendingWrite]:
         store = self.store
-        store._require_ownership()
-        if self._closed:
-            raise StorageError("INTERNAL", "The staging area was released")
-        if self.fence in store._native_reservations:
-            # The native quota hides the whole fence from usage(); settling an
-            # in-process write into that hidden tree would lose its bytes.
-            # Writers serialise with the native worker instead.
-            raise StorageError(
-                "INTERNAL", "The staging area is reserved by a native worker"
-            )
-        size = int(size)
-        if size < 0:
-            raise StorageError("INTERNAL", "The write size is not valid")
-        # The reservation is taken before the adapter creates any byte, and it
-        # is the same ledger placement/upload writers use, so a concurrent
-        # collection or import cannot pass the quota check first.
-        reservation = store._new_reservation(size)
-        path = self.root / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
-        pending = _PendingWrite(self, path, reservation, size)
-        try:
-            yield pending
-        except BaseException:
-            pending.abort()
-            raise
-        else:
-            if not pending._committed:
+        # Hold the per-fence switch lock for the whole write so a native
+        # exclusion cannot begin midway through a private temp/rename and the
+        # native baseline always observes either none of this write or its
+        # settled bytes.
+        with store.staging_write_scope(self.fence):
+            store._require_ownership()
+            if self._closed:
+                raise StorageError("INTERNAL", "The staging area was released")
+            with store._lock:
+                native_reserved = self.fence in store._native_reservations
+            if native_reserved:
+                # The native quota hides the whole fence from usage(); settling
+                # an in-process write into that hidden tree would lose bytes.
+                raise StorageError(
+                    "INTERNAL", "The staging area is reserved by a native worker"
+                )
+            size = int(size)
+            if size < 0:
+                raise StorageError("INTERNAL", "The write size is not valid")
+            # The reservation is taken before the adapter creates any byte, and
+            # it is the same ledger placement/upload writers use, so a
+            # concurrent collection or import cannot pass the quota check first.
+            reservation = store._new_reservation(size)
+            path = self.root / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+            pending = _PendingWrite(self, path, reservation, size)
+            try:
+                yield pending
+            except BaseException:
                 pending.abort()
-                raise StorageError("INTERNAL", "The staged write was not committed")
+                raise
+            else:
+                if not pending._committed:
+                    pending.abort()
+                    raise StorageError("INTERNAL", "The staged write was not committed")
 
     async def _tracked(self, func: Callable[..., Any], *args: Any) -> Any:
         store = self.store
@@ -1267,6 +1340,12 @@ class ObjectStore:
         self._staging_reservations: dict[str, _Reservation] = {}
         # Adapter-output gates, one per live staging fence.
         self._staging_gates: dict[str, _StoreStagingGate] = {}
+        # Per-fence ordering between in-process staging writes and the native
+        # reservation switch.  ``_staging_versions`` changes on both edges of
+        # a write so a baseline scan overlapping a write is retried.
+        self._staging_write_guard = threading.Lock()
+        self._staging_write_locks: dict[str, tuple[threading.RLock, int]] = {}
+        self._staging_versions: dict[str, int] = {}
         # Native workers started through the gate (U02): one reservation per
         # fence (the worker's whole output quota) and the staging directories
         # whose bytes usage() must not count while that quota is reserved.
@@ -1699,6 +1778,51 @@ class ObjectStore:
         if reservation is not None:
             reservation.release()
 
+    @contextmanager
+    def staging_write_order(self, fence: str) -> Iterator[None]:
+        """Serialise one fence's in-process writes with its native switch."""
+        with self._staging_write_guard:
+            existing = self._staging_write_locks.get(fence)
+            if existing is None:
+                lock = threading.RLock()
+                count = 0
+            else:
+                lock, count = existing
+            self._staging_write_locks[fence] = (lock, count + 1)
+        entered = False
+        try:
+            lock.acquire()
+            entered = True
+            yield
+        finally:
+            if entered:
+                lock.release()
+            with self._staging_write_guard:
+                current = self._staging_write_locks.get(fence)
+                if current is not None:
+                    current_lock, current_count = current
+                    if current_count <= 1:
+                        self._staging_write_locks.pop(fence, None)
+                    else:
+                        self._staging_write_locks[fence] = (
+                            current_lock,
+                            current_count - 1,
+                        )
+
+    @contextmanager
+    def staging_write_scope(self, fence: str) -> Iterator[None]:
+        """Order one fence write and bump its mutation generation on both edges."""
+        with self.staging_write_order(fence):
+            self._note_staging_write(fence)
+            try:
+                yield
+            finally:
+                self._note_staging_write(fence)
+
+    def _note_staging_write(self, fence: str) -> None:
+        with self._lock:
+            self._staging_versions[fence] = self._staging_versions.get(fence, 0) + 1
+
     # -- native worker budget (U02) -------------------------------------
     @staticmethod
     def _tree_bytes(root: Path) -> int:
@@ -1723,17 +1847,20 @@ class ObjectStore:
         fence already held.  The exclusion hides the whole fence from
         ``usage()``, so the ledger reservation covers the existing bytes as
         well as the quota: the switch neither loses nor double-counts a byte.
-        The baseline tree walk, ``usage()`` walk and free-space query all run
-        outside ``_lock``; the reservation is committed only if the ledger
-        version stayed unchanged for that whole interval.
+
+        A same-fence in-process write holds ``staging_write_order`` for its
+        whole lifetime.  The baseline scan runs outside that lock, but the
+        fence's staging version is snapshotted before the scan and checked
+        again while switching the fence to excluded under the lock; any write
+        that overlapped the scan forces a rescan.  Once the switch commits, a
+        later write acquires the ordering lock, observes the native
+        reservation and is refused before touching the tree.  The ledger
+        version provides the same optimistic retry for unrelated fences'
+        writes and reservations without holding ``_lock`` across disk I/O.
         """
         self._require_ownership()
         if self._native_stop_requested(fence):
             raise StorageError("INTERNAL", "The native launch was stopped")
-        # Scanning the target staging tree can be slow real filesystem I/O;
-        # keep it outside the ledger lock so another lane's reservation or
-        # staging write is not serialised behind this walk.
-        baseline = self._tree_bytes(root)
         while True:
             self._require_ownership()
             if self._native_stop_requested(fence):
@@ -1746,41 +1873,62 @@ class ObjectStore:
                     )
                 if self._native_stop_requested(fence):
                     raise StorageError("INTERNAL", "The native launch was stopped")
-                version = self._ledger_version
-            used = self.usage()
-            free = free_bytes(self.root)
-            self._require_ownership()
-            with self._lock:
-                if fence in self._native_reservations:
-                    raise StorageError(
-                        "INTERNAL",
-                        "A native worker is already running for this staging area",
-                    )
+                staging_version = self._staging_versions.get(fence, 0)
+            # Scanning the target staging tree can be slow real filesystem I/O;
+            # keep it outside the ledger lock and write-order lock so another
+            # lane's reservation or another fence's write is not serialised.
+            baseline = self._tree_bytes(root)
+            restart_baseline = False
+            while True:
+                self._require_ownership()
                 if self._native_stop_requested(fence):
                     raise StorageError("INTERNAL", "The native launch was stopped")
-                if self._ledger_version != version:
-                    continue
-                budget = self.limits.store_bytes - self.limits.reserve_bytes
-                quota = min(
-                    int(self.limits.max_job_bytes),
-                    budget - used - self._reserved,
-                )
-                if quota <= 0:
-                    raise StorageError("DISK_FULL", "The configured storage is full")
-                amount = baseline + quota
-                if free < self._reserved + amount + self.limits.reserve_bytes:
-                    raise StorageError("DISK_FULL", "The data filesystem is full")
-                reservation = _Reservation(self)
-                reservation._amount = amount
-                self._reserved += amount
-                self._ledger_version += 1
-                self._native_reservations[fence] = reservation
-                key = Path(root).resolve()
-                with self._native_lock:
-                    self._native_excluded[key] = self._native_excluded.get(key, 0) + 1
-                with self._native_control_lock:
-                    self._native_active.add(fence)
-                return reservation, quota, baseline
+                with self._lock:
+                    ledger_version = self._ledger_version
+                used = self.usage()
+                free = free_bytes(self.root)
+                self._require_ownership()
+                with self.staging_write_order(fence):
+                    with self._lock:
+                        if fence in self._native_reservations:
+                            raise StorageError(
+                                "INTERNAL",
+                                "A native worker is already running for this staging area",
+                            )
+                        if self._native_stop_requested(fence):
+                            raise StorageError("INTERNAL", "The native launch was stopped")
+                        if self._staging_versions.get(fence, 0) != staging_version:
+                            restart_baseline = True
+                        elif self._ledger_version == ledger_version:
+                            budget = self.limits.store_bytes - self.limits.reserve_bytes
+                            quota = min(
+                                int(self.limits.max_job_bytes),
+                                budget - used - self._reserved,
+                            )
+                            if quota <= 0:
+                                raise StorageError("DISK_FULL", "The configured storage is full")
+                            amount = baseline + quota
+                            if free < self._reserved + amount + self.limits.reserve_bytes:
+                                raise StorageError(
+                                    "DISK_FULL", "The data filesystem is full"
+                                )
+                            reservation = _Reservation(self)
+                            reservation._amount = amount
+                            self._reserved += amount
+                            self._ledger_version += 1
+                            self._native_reservations[fence] = reservation
+                            key = Path(root).resolve()
+                            with self._native_lock:
+                                self._native_excluded[key] = (
+                                    self._native_excluded.get(key, 0) + 1
+                                )
+                            with self._native_control_lock:
+                                self._native_active.add(fence)
+                            return reservation, quota, baseline
+                if restart_baseline:
+                    break
+            if restart_baseline:
+                continue
 
     def _begin_native_output(self, fence: str, root: Path) -> Path:
         """Create the private output area and make the child's staging read-only.
@@ -2156,11 +2304,15 @@ class ObjectStore:
         with self._native_control_lock:
             self._native_processes.pop(fence, None)
             self._native_active.discard(fence)
+        # Full staging cleanup is an authorized terminal boundary; only clear
+        # here when no launch/active state remains (the guard re-checks).
+        self.clear_native_stop_intent(fence)
 
     def _release_all_native(self) -> None:
         self.stop_all_native()
         with self._lock:
             reservations = list(self._native_reservations.values())
+            fences = tuple(self._native_reservations)
             self._native_reservations.clear()
             with self._native_lock:
                 self._native_excluded.clear()
@@ -2173,6 +2325,8 @@ class ObjectStore:
         with self._native_control_lock:
             self._native_processes.clear()
             self._native_active.clear()
+        for fence in fences:
+            self.clear_native_stop_intent(fence)
 
     def _close_staging_gate(self, fence: str) -> None:
         gate = self._staging_gates.pop(fence, None)
@@ -2180,6 +2334,8 @@ class ObjectStore:
             return
         gate.close()
         unregister_staging_limit(gate.root)
+        with self._lock:
+            self._staging_versions.pop(fence, None)
 
     def _close_all_staging_gates(self) -> None:
         for fence in list(self._staging_gates):
@@ -2609,66 +2765,68 @@ class ObjectStore:
     def private_inputs(self, fence: str, inputs: Mapping[str, Path]) -> dict[str, Path]:
         """Copy originals into a private, read-only per-job input directory."""
         self._require_ownership()
-        base = self.staging_path(fence) / "inputs"
-        base.mkdir(parents=True, exist_ok=True, mode=0o700)
-        opened: list[tuple[str, int, int]] = []
-        total = 0
-        try:
-            for asset_id, source in inputs.items():
-                if not KEY_PATTERN.fullmatch(str(asset_id)):
-                    raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
-                descriptor = os.open(
-                    source,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-                )
-                try:
-                    info = os.fstat(descriptor)
-                except BaseException:
-                    os.close(descriptor)
-                    raise
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    os.close(descriptor)
-                    raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
-                opened.append((str(asset_id), descriptor, int(info.st_size)))
-                total += int(info.st_size)
-            with self._input_reservation(fence) as reservation:
-                # Reserve every copy before the first byte is written.  The
-                # copy keeps its reservation under the temp name and is
-                # settled only once it appears as ``inputs/<asset>``.
-                reservation.ensure(total)
-                copies: dict[str, Path] = {}
-                for asset_id, descriptor, size in opened:
-                    target = base / asset_id
-                    temp = base / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
-                    writer = os.open(
-                        temp,
-                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
-                        0o400,
+        with self.staging_write_scope(fence):
+            self._require_ownership()
+            base = self.staging_path(fence) / "inputs"
+            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            opened: list[tuple[str, int, int]] = []
+            total = 0
+            try:
+                for asset_id, source in inputs.items():
+                    if not KEY_PATTERN.fullmatch(str(asset_id)):
+                        raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
+                    descriptor = os.open(
+                        source,
+                        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
                     )
                     try:
-                        os.lseek(descriptor, 0, os.SEEK_SET)
-                        while chunk := os.read(descriptor, CHUNK_BYTES):
-                            _write_all(writer, chunk)
-                        os.fsync(writer)
+                        info = os.fstat(descriptor)
                     except BaseException:
-                        _unlink(temp)
+                        os.close(descriptor)
                         raise
-                    finally:
-                        os.close(writer)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        os.close(descriptor)
+                        raise StorageError("ARTIFACT_INVALID", "An input asset is not valid")
+                    opened.append((str(asset_id), descriptor, int(info.st_size)))
+                    total += int(info.st_size)
+                with self._input_reservation(fence) as reservation:
+                    # Reserve every copy before the first byte is written.  The
+                    # copy keeps its reservation under the temp name and is
+                    # settled only once it appears as ``inputs/<asset>``.
+                    reservation.ensure(total)
+                    copies: dict[str, Path] = {}
+                    for asset_id, descriptor, size in opened:
+                        target = base / asset_id
+                        temp = base / f"{TEMP_PREFIX}{uuid.uuid4().hex}"
+                        writer = os.open(
+                            temp,
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_CLOEXEC", 0),
+                            0o400,
+                        )
+                        try:
+                            os.lseek(descriptor, 0, os.SEEK_SET)
+                            while chunk := os.read(descriptor, CHUNK_BYTES):
+                                _write_all(writer, chunk)
+                            os.fsync(writer)
+                        except BaseException:
+                            _unlink(temp)
+                            raise
+                        finally:
+                            os.close(writer)
+                        try:
+                            self._settle_rename(reservation, size, temp, target)
+                        except BaseException:
+                            _unlink(temp)
+                            raise
+                        copies[asset_id] = target
+                    _fsync_dir(base)
+                    return copies
+            finally:
+                for _, descriptor, _ in opened:
                     try:
-                        self._settle_rename(reservation, size, temp, target)
-                    except BaseException:
-                        _unlink(temp)
-                        raise
-                    copies[asset_id] = target
-                _fsync_dir(base)
-                return copies
-        finally:
-            for _, descriptor, _ in opened:
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
+                        os.close(descriptor)
+                    except OSError:
+                        pass
 
     def cleanup_inputs(self, fence: str) -> None:
         if not FENCE_PATTERN.match(fence):
