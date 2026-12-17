@@ -927,13 +927,14 @@ class _NativeProcess:
             if self._settled:
                 return self._failure
             # Align direct synchronous cleanup with the tracked async path:
-            # stop new monitor walks and wait for any real walk worker before
-            # deleting staging or releasing the native reservation.
+            # stop new monitor walks, notify the supervisor to stop/reap the
+            # worker before waiting for any real monitor walk worker, and keep
+            # staging/reservation/flock until both the worker and I/O settle.
             self._close_monitor()
-            self._wait_monitor_idle()
             if abort:
                 self._stop_reader.set()
                 self._kill_group()
+            self._wait_monitor_idle()
             if not self._quiesced:
                 try:
                     _await_native_reap(self._output_dir)

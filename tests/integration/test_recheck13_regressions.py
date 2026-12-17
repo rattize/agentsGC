@@ -590,6 +590,10 @@ async def test_ad04_native_launch_io_off_loop_keeps_rest_and_other_slot_progress
             release.set()
         final = await _wait_terminal_async(api, blocked_job)
         assert final["state"] == "SUCCEEDED" and final["artifact_ids"]
+        # The public terminal state may be visible while the execution task's
+        # tracked staging cleanup is still finishing; wait for it explicitly.
+        await asyncio.wait_for(core.dispatcher.drain(), 5)
+        await _wait_until(lambda: not core.store_io.has_inflight(fence), 5)
         assert not core.store_io.pending_cleanup
         assert not core.store_io.has_inflight(fence)
 
