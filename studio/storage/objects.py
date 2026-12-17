@@ -1007,15 +1007,24 @@ class _StoreStagingGate:
         if self._closed:
             raise StorageError("INTERNAL", "The staging area was released")
         # Reservation, lease creation, permission sync and grant all live in
-        # one tracked task.  A stop intent arriving while the quota scan is
-        # still running is observed after that real I/O returns, and cleanup
-        # releases the delayed reservation without ever spawning a worker.
-        launch = asyncio.create_task(self._launch(argv, kwargs))
-        store._native_launches[self.fence] = launch
+        # one tracked task.  Reject a duplicate launch before creating any
+        # task so the first launch and its persisted stop intent are untouched.
+        with store._native_control_lock:
+            if (
+                self.fence in store._native_launches
+                or self.fence in store._native_active
+            ):
+                raise StorageError(
+                    "INTERNAL",
+                    "A native worker is already running for this staging area",
+                )
+            launch = asyncio.create_task(self._launch(argv, kwargs))
+            store._native_launches[self.fence] = launch
 
         def launched(task: asyncio.Task[_NativeProcess]) -> None:
-            if store._native_launches.get(self.fence) is task:
-                store._native_launches.pop(self.fence, None)
+            with store._native_control_lock:
+                if store._native_launches.get(self.fence) is task:
+                    store._native_launches.pop(self.fence, None)
             if not task.cancelled():
                 task.exception()
 
@@ -1092,7 +1101,7 @@ class _StoreStagingGate:
                 store, self.fence, self.root, reservation, quota, baseline,
                 process, read_fd, control_write, output_dir,
             )
-            with store._lock:
+            with store._native_control_lock:
                 store._native_processes[self.fence] = wrapper
             try:
                 wrapper._reader.start()
@@ -1125,7 +1134,7 @@ class _StoreStagingGate:
                         store._close_native, self.fence, self.root, reservation
                     )
                 except OSError:
-                    with store._lock:
+                    with store._native_control_lock:
                         store._failed_native_launches.add(self.fence)
                     if not disk_full:
                         raise StorageError("INTERNAL", "The native output could not be cleaned up") from None
@@ -1140,9 +1149,6 @@ class _StoreStagingGate:
                 for fd in (read_fd, control_write):
                     if fd is not None:
                         _close_fd(fd)
-                if stopped():
-                    with store._lock:
-                        store._native_stop_intents.discard(self.fence)
 
 @dataclass(frozen=True)
 class StoredObject:
@@ -1245,8 +1251,13 @@ class ObjectStore:
         self._failed_incoming: set[Path] = set()
         # Shared capacity ledger: bytes reserved for writes that are not on
         # disk yet, keyed by upload temp and by staging fence for the
-        # reservations that must outlive a single call.
+        # reservations that must outlive a single call.  Every mutation that
+        # can move bytes between the filesystem walk and the reservation
+        # ledger bumps ``_ledger_version`` under ``_lock``.  Capacity checks
+        # scan the filesystem without holding ``_lock`` and retry if the
+        # version changed, so slow walks never block other loops on the lock.
         self._reserved = 0
+        self._ledger_version = 0
         self._upload_reservations: dict[Path, _Reservation] = {}
         # Bytes of each active upload temp that are visible to ``usage()``.
         # The rest of the file is covered by the upload reservation until it
@@ -1265,17 +1276,23 @@ class ObjectStore:
         self._native_launches: dict[str, asyncio.Task[_NativeProcess]] = {}
         self._failed_native_launches: set[str] = set()
         self._native_stop_intents: set[str] = set()
-        # Serialises REST cancellation confirmation (DB commit + stop intent)
-        # against the final grant decision for the same fence.
+        # Control-state lock is deliberately separate from the capacity
+        # ledger lock (``_lock``) and never held across filesystem walks.
+        self._native_control_lock = threading.RLock()
+        self._native_active: set[str] = set()
+        # Per-fence ordering locks between persisted cancellation and grant.
+        self._native_order_guard = threading.Lock()
+        self._native_order_locks: dict[str, tuple[threading.Lock, int]] = {}
+        # Kept for the legacy no-fence helper; new ordering is per fence.
         self._native_grant_lock = threading.Lock()
         self._failed_launch_cleanup = threading.Lock()
         # Original staging permissions to restore once a native child is gone,
         # and the Core-owned output directory for each live fence.
         self._native_modes: dict[str, list[tuple[tuple[str, ...], os.stat_result]]] = {}
         self._native_output: dict[str, Path] = {}
-        # ``usage()`` reads the exclusion set without the ledger lock (it is
-        # itself called under it), so the set has its own lock.  It is always
-        # taken after ``_lock`` and never takes ``_lock``, so there is no cycle.
+        # ``usage()`` snapshots the exclusion set without the ledger lock, so
+        # the set has its own lock.  It is always taken after ``_lock`` and
+        # never takes ``_lock``, so there is no lock-order cycle.
         self._native_lock = threading.Lock()
 
     # -- layout ---------------------------------------------------------
@@ -1329,6 +1346,7 @@ class ObjectStore:
             # No byte of the new file is visible to the capacity walk yet;
             # the reservation covers the whole declared length.
             self._upload_visible[path] = 0
+            self._ledger_version += 1
         try:
             descriptor = os.open(
                 path,
@@ -1345,6 +1363,7 @@ class ObjectStore:
             with self._lock:
                 self._upload_reservations.pop(path, None)
                 self._upload_visible.pop(path, None)
+                self._ledger_version += 1
             reservation.release()
             raise
         return path, descriptor
@@ -1377,6 +1396,7 @@ class ObjectStore:
             reservation._amount -= size
             self._reserved -= size
             self._upload_visible[key] = self._upload_visible.get(key, 0) + size
+            self._ledger_version += 1
 
     def discard_upload(self, path: Path) -> None:
         """Remove an upload temp; surface unlink failures to the retry tracker."""
@@ -1503,13 +1523,18 @@ class ObjectStore:
     def capacity_used(self) -> int:
         """``usage() + reserved_bytes`` as one consistent ledger reading.
 
-        ``usage()`` walks the filesystem while ``reserved_bytes`` is the
-        in-process ledger; reading them separately can straddle a rename.  This
-        helper takes the ledger lock, so a capacity sampler sees exactly the
-        charge the next writer would be checked against.
+        The filesystem walk runs outside ``_lock``.  Every ledger mutation
+        bumps ``_ledger_version`` under the lock; when the version is stable
+        across the walk the reading cannot have straddled a rename or upload
+        commit, otherwise the walk is repeated.
         """
-        with self._lock:
-            return self.usage() + self._reserved
+        while True:
+            with self._lock:
+                version = self._ledger_version
+            used = self.usage()
+            with self._lock:
+                if self._ledger_version == version:
+                    return used + self._reserved
 
     def _check_capacity(self, additional: int) -> None:
         if additional <= 0:
@@ -1539,25 +1564,42 @@ class ObjectStore:
         return reservation
 
     def _extend(self, reservation: _Reservation, extra: int, *, probe: bool = False) -> bool:
-        """Reserve ``extra`` more bytes atomically against ``usage()``."""
+        """Reserve ``extra`` more bytes atomically against ``usage()``.
+
+        The filesystem walk and free-space query run without ``_lock``.  The
+        reservation is committed only if ``_ledger_version`` is unchanged
+        since the walk began, which makes concurrent capacity decisions
+        serialise on a short in-memory critical section instead of on disk
+        I/O.  A concurrent ledger change simply retries the walk.
+        """
         extra = int(extra)
-        with self._lock:
-            if reservation._released:
-                raise StorageError("INTERNAL", "A storage reservation was released")
-            if extra <= 0:
+        while True:
+            with self._lock:
+                if reservation._released:
+                    raise StorageError("INTERNAL", "A storage reservation was released")
+                if extra <= 0:
+                    return True
+                version = self._ledger_version
+            used = self.usage()
+            free = free_bytes(self.root)
+            with self._lock:
+                if reservation._released:
+                    raise StorageError("INTERNAL", "A storage reservation was released")
+                if self._ledger_version != version:
+                    continue
+                budget = self.limits.store_bytes - self.limits.reserve_bytes
+                if used + self._reserved + extra > budget:
+                    if probe:
+                        return False
+                    raise StorageError("DISK_FULL", "The configured storage is full")
+                if free < self._reserved + extra + self.limits.reserve_bytes:
+                    if probe:
+                        return False
+                    raise StorageError("DISK_FULL", "The data filesystem is full")
+                reservation._amount += extra
+                self._reserved += extra
+                self._ledger_version += 1
                 return True
-            budget = self.limits.store_bytes - self.limits.reserve_bytes
-            if self.usage() + self._reserved + extra > budget:
-                if probe:
-                    return False
-                raise StorageError("DISK_FULL", "The configured storage is full")
-            if free_bytes(self.root) < self._reserved + extra + self.limits.reserve_bytes:
-                if probe:
-                    return False
-                raise StorageError("DISK_FULL", "The data filesystem is full")
-            reservation._amount += extra
-            self._reserved += extra
-            return True
 
     def _materialise(self, reservation: _Reservation, size: int) -> None:
         with self._lock:
@@ -1567,6 +1609,7 @@ class ObjectStore:
                 raise StorageError("INTERNAL", "A write exceeded its reservation")
             reservation._amount -= size
             self._reserved -= size
+            self._ledger_version += 1
 
     def _settle(self, reservation: _Reservation, size: int) -> None:
         """Drop ``size`` bytes that are now visible under their final name.
@@ -1582,6 +1625,7 @@ class ObjectStore:
                 raise StorageError("INTERNAL", "A write exceeded its reservation")
             reservation._amount -= size
             self._reserved -= size
+            self._ledger_version += 1
 
     def _release(self, reservation: _Reservation) -> None:
         with self._lock:
@@ -1590,6 +1634,7 @@ class ObjectStore:
             reservation._released = True
             self._reserved -= reservation._amount
             reservation._amount = 0
+            self._ledger_version += 1
 
     def _settle_rename(
         self,
@@ -1613,11 +1658,13 @@ class ObjectStore:
                 raise StorageError("INTERNAL", "A write exceeded its reservation")
             reservation._amount -= size
             self._reserved -= size
+            self._ledger_version += 1
             try:
                 os.replace(temp, target)
             except OSError as exc:
                 reservation._amount += size
                 self._reserved += size
+                self._ledger_version += 1
                 if exc.errno in (28, 122):
                     raise StorageError("DISK_FULL", "The data filesystem is full") from None
                 raise StorageError(
@@ -1640,12 +1687,15 @@ class ObjectStore:
         with self._lock:
             reservation = self._upload_reservations.pop(key, None)
             self._upload_visible.pop(key, None)
+            self._ledger_version += 1
         if reservation is not None:
             reservation.release()
 
     def _release_staging(self, fence: str) -> None:
         with self._lock:
             reservation = self._staging_reservations.pop(fence, None)
+            if reservation is not None:
+                self._ledger_version += 1
         if reservation is not None:
             reservation.release()
 
@@ -1673,6 +1723,9 @@ class ObjectStore:
         fence already held.  The exclusion hides the whole fence from
         ``usage()``, so the ledger reservation covers the existing bytes as
         well as the quota: the switch neither loses nor double-counts a byte.
+        The baseline tree walk, ``usage()`` walk and free-space query all run
+        outside ``_lock``; the reservation is committed only if the ledger
+        version stayed unchanged for that whole interval.
         """
         self._require_ownership()
         if self._native_stop_requested(fence):
@@ -1681,35 +1734,53 @@ class ObjectStore:
         # keep it outside the ledger lock so another lane's reservation or
         # staging write is not serialised behind this walk.
         baseline = self._tree_bytes(root)
-        self._require_ownership()
-        if self._native_stop_requested(fence):
-            raise StorageError("INTERNAL", "The native launch was stopped")
-        with self._lock:
-            if fence in self._native_reservations:
-                raise StorageError(
-                    "INTERNAL",
-                    "A native worker is already running for this staging area",
-                )
+        while True:
+            self._require_ownership()
             if self._native_stop_requested(fence):
                 raise StorageError("INTERNAL", "The native launch was stopped")
-            budget = self.limits.store_bytes - self.limits.reserve_bytes
-            quota = min(
-                int(self.limits.max_job_bytes),
-                budget - self.usage() - self._reserved,
-            )
-            if quota <= 0:
-                raise StorageError("DISK_FULL", "The configured storage is full")
-            amount = baseline + quota
-            if free_bytes(self.root) < self._reserved + amount + self.limits.reserve_bytes:
-                raise StorageError("DISK_FULL", "The data filesystem is full")
-            reservation = _Reservation(self)
-            reservation._amount = amount
-            self._reserved += amount
-            self._native_reservations[fence] = reservation
-            key = Path(root).resolve()
-            with self._native_lock:
-                self._native_excluded[key] = self._native_excluded.get(key, 0) + 1
-            return reservation, quota, baseline
+            with self._lock:
+                if fence in self._native_reservations:
+                    raise StorageError(
+                        "INTERNAL",
+                        "A native worker is already running for this staging area",
+                    )
+                if self._native_stop_requested(fence):
+                    raise StorageError("INTERNAL", "The native launch was stopped")
+                version = self._ledger_version
+            used = self.usage()
+            free = free_bytes(self.root)
+            self._require_ownership()
+            with self._lock:
+                if fence in self._native_reservations:
+                    raise StorageError(
+                        "INTERNAL",
+                        "A native worker is already running for this staging area",
+                    )
+                if self._native_stop_requested(fence):
+                    raise StorageError("INTERNAL", "The native launch was stopped")
+                if self._ledger_version != version:
+                    continue
+                budget = self.limits.store_bytes - self.limits.reserve_bytes
+                quota = min(
+                    int(self.limits.max_job_bytes),
+                    budget - used - self._reserved,
+                )
+                if quota <= 0:
+                    raise StorageError("DISK_FULL", "The configured storage is full")
+                amount = baseline + quota
+                if free < self._reserved + amount + self.limits.reserve_bytes:
+                    raise StorageError("DISK_FULL", "The data filesystem is full")
+                reservation = _Reservation(self)
+                reservation._amount = amount
+                self._reserved += amount
+                self._ledger_version += 1
+                self._native_reservations[fence] = reservation
+                key = Path(root).resolve()
+                with self._native_lock:
+                    self._native_excluded[key] = self._native_excluded.get(key, 0) + 1
+                with self._native_control_lock:
+                    self._native_active.add(fence)
+                return reservation, quota, baseline
 
     def _begin_native_output(self, fence: str, root: Path) -> Path:
         """Create the private output area and make the child's staging read-only.
@@ -1814,7 +1885,7 @@ class ObjectStore:
         _force_rmtree(retired)
 
     def _request_native_stop(self, fence: str) -> None:
-        with self._lock:
+        with self._native_control_lock:
             self._native_stop_intents.add(fence)
 
     def request_native_stop(self, fence: str) -> None:
@@ -1822,29 +1893,63 @@ class ObjectStore:
         self._request_native_stop(fence)
 
     def clear_native_stop_intent(self, fence: str) -> None:
-        with self._lock:
+        with self._native_control_lock:
             if (
                 fence in self._native_launches
-                or fence in self._native_reservations
-                or fence in self._native_processes
+                or fence in self._native_active
             ):
                 return
             self._native_stop_intents.discard(fence)
 
     def _native_stop_requested(self, fence: str) -> bool:
-        with self._lock:
+        with self._native_control_lock:
             return fence in self._native_stop_intents
 
     @contextmanager
-    def native_cancel_order(self) -> Iterator[None]:
-        """Serialise a persisted cancel commit with a pending launch grant."""
+    def native_cancel_order(self, fence: str | None = None) -> Iterator[None]:
+        """Legacy no-fence guard; new cancellation ordering is per fence."""
+        if fence is not None:
+            with self.native_fence_cancel_order(fence):
+                yield
+            return
         with self._native_grant_lock:
             yield
 
+    @contextmanager
+    def native_fence_cancel_order(self, fence: str) -> Iterator[None]:
+        """Serialise persisted cancellation and grant for one fence only."""
+        with self._native_order_guard:
+            existing = self._native_order_locks.get(fence)
+            if existing is None:
+                lock = threading.Lock()
+                count = 0
+            else:
+                lock, count = existing
+            self._native_order_locks[fence] = (lock, count + 1)
+        entered = False
+        try:
+            lock.acquire()
+            entered = True
+            yield
+        finally:
+            if entered:
+                lock.release()
+            with self._native_order_guard:
+                current = self._native_order_locks.get(fence)
+                if current is not None:
+                    current_lock, current_count = current
+                    if current_count <= 1:
+                        self._native_order_locks.pop(fence, None)
+                    else:
+                        self._native_order_locks[fence] = (
+                            current_lock,
+                            current_count - 1,
+                        )
+
     def _grant_native_launch(self, fence: str, control_write: int) -> bool:
-        """Send the grant only if no stop intent won the ordering boundary."""
-        with self._native_grant_lock:
-            with self._lock:
+        """Send the grant only if no stop intent won the same-fence boundary."""
+        with self.native_fence_cancel_order(fence):
+            with self._native_control_lock:
                 if fence in self._native_stop_intents:
                     return False
                 _write_all(control_write, b"L")
@@ -1855,16 +1960,16 @@ class ObjectStore:
         self._stop_native(fence, remove_staging=False)
 
     def _stop_native(self, fence: str, *, remove_staging: bool) -> None:
-        with self._lock:
+        with self._native_control_lock:
             if (
                 fence in self._native_launches
-                or fence in self._native_reservations
-                or fence in self._native_processes
+                or fence in self._native_active
             ):
                 self._native_stop_intents.add(fence)
             process = self._native_processes.get(fence)
-            reservation = self._native_reservations.get(fence)
             launch_failed = fence in self._failed_native_launches
+        with self._lock:
+            reservation = self._native_reservations.get(fence)
         if process is not None:
             process._settle_sync(abort=True, remove_staging=remove_staging)
         elif reservation is not None:
@@ -1885,20 +1990,23 @@ class ObjectStore:
                     ) from None
 
     async def stop_native_async(self, fence: str) -> None:
-        with self._lock:
+        with self._native_control_lock:
             if (
                 fence in self._native_launches
-                or fence in self._native_reservations
-                or fence in self._native_processes
+                or fence in self._native_active
             ):
                 # Publish stop intent before waiting on launch I/O so a launch
                 # still completing permission sync suppresses its grant.
                 self._native_stop_intents.add(fence)
-        if (launch := self._native_launches.get(fence)) is not None:
+            launch = self._native_launches.get(fence)
+        if launch is not None:
             await asyncio.gather(asyncio.shield(launch), return_exceptions=True)
-        if (process := self._native_processes.get(fence)) is not None:
+        with self._native_control_lock:
+            process = self._native_processes.get(fence)
+            active = fence in self._native_active
+        if process is not None:
             await process._settle(abort=True, remove_staging=False)
-        elif fence in self._native_reservations:
+        elif active:
             await asyncio.to_thread(self.stop_native, fence)
 
     async def drain_native(self) -> None:
@@ -1996,12 +2104,12 @@ class ObjectStore:
 
     @property
     def native_active(self) -> bool:
-        with self._lock:
-            return bool(self._native_reservations)
+        with self._native_control_lock:
+            return bool(self._native_active)
 
     def native_active_for(self, fence: str) -> bool:
-        with self._lock:
-            return fence in self._native_reservations or fence in self._native_launches
+        with self._native_control_lock:
+            return fence in self._native_active or fence in self._native_launches
 
     def _close_native(
         self, fence: str, root: Path, reservation: _Reservation
@@ -2013,8 +2121,6 @@ class ObjectStore:
             owned = self._native_reservations.get(fence) is reservation
             if owned:
                 self._native_reservations.pop(fence, None)
-                self._native_processes.pop(fence, None)
-                self._failed_native_launches.discard(fence)
                 key = Path(root).resolve()
                 with self._native_lock:
                     remaining = self._native_excluded.get(key, 0) - 1
@@ -2022,41 +2128,51 @@ class ObjectStore:
                         self._native_excluded[key] = remaining
                     else:
                         self._native_excluded.pop(key, None)
+            if owned or not reservation._released:
+                self._ledger_version += 1
             if not reservation._released:
                 reservation._released = True
                 self._reserved -= reservation._amount
                 reservation._amount = 0
-            self._native_stop_intents.discard(fence)
+        with self._native_control_lock:
+            if owned:
+                self._native_processes.pop(fence, None)
+                self._failed_native_launches.discard(fence)
+                self._native_active.discard(fence)
 
     def _release_native(self, fence: str) -> None:
         """Drop a fence's native reservation and exclusion (cleanup/restart)."""
         self.stop_native(fence)
         with self._lock:
             reservation = self._native_reservations.pop(fence, None)
-            self._native_processes.pop(fence, None)
-            self._native_stop_intents.discard(fence)
             key = Path(self.staging_dir / fence).resolve()
             with self._native_lock:
                 self._native_excluded.pop(key, None)
+            self._ledger_version += 1
             if reservation is not None and not reservation._released:
                 reservation._released = True
                 self._reserved -= reservation._amount
                 reservation._amount = 0
+        with self._native_control_lock:
+            self._native_processes.pop(fence, None)
+            self._native_active.discard(fence)
 
     def _release_all_native(self) -> None:
         self.stop_all_native()
         with self._lock:
             reservations = list(self._native_reservations.values())
             self._native_reservations.clear()
-            self._native_processes.clear()
-            self._native_stop_intents.clear()
             with self._native_lock:
                 self._native_excluded.clear()
+            self._ledger_version += 1
             for reservation in reservations:
                 if not reservation._released:
                     reservation._released = True
                     self._reserved -= reservation._amount
                     reservation._amount = 0
+        with self._native_control_lock:
+            self._native_processes.clear()
+            self._native_active.clear()
 
     def _close_staging_gate(self, fence: str) -> None:
         gate = self._staging_gates.pop(fence, None)
@@ -2076,6 +2192,7 @@ class ObjectStore:
         with self._lock:
             reservations = list(self._staging_reservations.values())
             self._staging_reservations.clear()
+            self._ledger_version += 1
         for reservation in reservations:
             reservation.release()
 
@@ -2089,6 +2206,7 @@ class ObjectStore:
             self._upload_reservations.clear()
             self._upload_visible.clear()
             self._staging_reservations.clear()
+            self._ledger_version += 1
         for reservation in reservations:
             reservation.release()
         self._release_all_native()

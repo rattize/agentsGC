@@ -170,6 +170,10 @@ class _NoSlot(Exception):
     """Internal: the conditional claim lost the race."""
 
 
+class _RetryCancelOrder(Exception):
+    """Internal: the job's fence changed before its ordering lock was taken."""
+
+
 class JobRepository:
     def __init__(
         self,
@@ -746,15 +750,14 @@ class JobRepository:
         return self.begin_cancelling(job_id, fence)
 
     def request_cancel(self, principal: Principal, job_id: str) -> dict[str, Any]:
-        order = (
-            self._objects.native_cancel_order()
-            if self._objects is not None
-            else contextlib.nullcontext()
-        )
-        fence: str | None = None
-        state = ""
-        with order:
-            with self._db.transaction() as connection:
+        objects = self._objects
+        while True:
+            # Resolve the target fence on a read connection before waiting for
+            # the SQLite writer.  A running job's own fence ordering lock is
+            # then held across the busy wait, COMMIT and stop publication,
+            # while a QUEUED/terminal cancel takes no fence lock at all and
+            # therefore cannot stall unrelated native grants.
+            with self._db.connect() as connection:
                 row = self._visible(connection, principal, job_id)
                 project_id = row["project_id"]
                 allowed = row["principal_id"] == principal.id or (
@@ -762,26 +765,57 @@ class JobRepository:
                 )
                 if not allowed:
                     raise ApiError(403, "FORBIDDEN", "The requested operation is not permitted")
-                state = str(row["state"])
-                fence = str(row["fence"]) if row["fence"] else None
-                if state == "QUEUED":
-                    self._transition(connection, job_id, ("QUEUED",), "CANCELLED")
-                elif state in RUNNING_STATES:
-                    self._transition(connection, job_id, (state,), "CANCELLING")
-                current = connection.execute(
-                    "SELECT * FROM jobs WHERE id = ?", (job_id,)
-                ).fetchone()
-                document = self._document(connection, current)
-            if (
-                self._objects is not None
-                and fence is not None
-                and state in (*RUNNING_STATES, "CANCELLING")
-            ):
-                # The durable cancellation wins the ordering boundary before
-                # this request returns, even if Dispatcher cancellation
-                # propagation is delayed.
-                self._objects.request_native_stop(fence)
-            return document
+                pre_state = str(row["state"])
+                pre_fence = str(row["fence"]) if row["fence"] else None
+            needs_order = (
+                objects is not None
+                and pre_fence is not None
+                and pre_state in (*RUNNING_STATES, "CANCELLING")
+            )
+            with contextlib.ExitStack() as stack:
+                if needs_order:
+                    assert objects is not None and pre_fence is not None
+                    stack.enter_context(
+                        objects.native_fence_cancel_order(pre_fence)
+                    )
+                try:
+                    with self._db.transaction() as connection:
+                        row = self._visible(connection, principal, job_id)
+                        project_id = row["project_id"]
+                        allowed = row["principal_id"] == principal.id or (
+                            principal.role == "operator" and project_id in principal.projects
+                        )
+                        if not allowed:
+                            raise ApiError(
+                                403, "FORBIDDEN", "The requested operation is not permitted"
+                            )
+                        state = str(row["state"])
+                        fence = str(row["fence"]) if row["fence"] else None
+                        needs_current_order = (
+                            objects is not None
+                            and fence is not None
+                            and state in (*RUNNING_STATES, "CANCELLING")
+                        )
+                        if needs_current_order and (
+                            not needs_order or fence != pre_fence
+                        ):
+                            raise _RetryCancelOrder()
+                        if state == "QUEUED":
+                            self._transition(connection, job_id, ("QUEUED",), "CANCELLED")
+                        elif state in RUNNING_STATES:
+                            self._transition(connection, job_id, (state,), "CANCELLING")
+                        current = connection.execute(
+                            "SELECT * FROM jobs WHERE id = ?", (job_id,)
+                        ).fetchone()
+                        document = self._document(connection, current)
+                    if needs_current_order and objects is not None and fence is not None:
+                        # The durable cancellation wins the ordering boundary
+                        # before this request returns, even if Dispatcher
+                        # cancellation propagation is delayed.
+                        objects.request_native_stop(fence)
+                    return document
+                except _RetryCancelOrder:
+                    continue
 
     # -- dispatcher support ---------------------------------------------
     def free_slots(self, lane: str) -> list[str]:

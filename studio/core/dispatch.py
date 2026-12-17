@@ -313,6 +313,11 @@ class Dispatcher:
         except Exception:
             # StoreIO retains the failed fence for a later attempt.
             logger.warning("staging cleanup deferred code=CLEANUP_UNVERIFIED")
+        else:
+            # A verified cleanup ends this fence's launch authority.  The
+            # guard inside clear_native_stop_intent still preserves a stop
+            # intent if any launch/process state remains owned.
+            self.container.objects.clear_native_stop_intent(fence)
         try:
             await self._retry_slot_releases()
         except Exception:
