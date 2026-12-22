@@ -20,6 +20,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 MODES = ("fake", "nvml")
+EXTERNAL_COMPUTE_POLICIES = ("strict", "shared")
 SCOPES = ("user", "system")
 LANES = ("gpu", "cpu", "remote")
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -62,6 +63,7 @@ class RuntimeSettings:
     warm_vram_headroom_mib: int = 1024
     sample_interval_seconds: float = 2.0
     stale_sample_seconds: float = 6.0
+    external_compute_policy: str = "strict"
     failure_threshold: int = 3
     total_mib: int | None = None
     free_mib: int | None = None
@@ -378,6 +380,13 @@ def parse_settings(raw: Mapping[str, object]) -> RuntimeSettings:
         # configuration is safer than silently keeping a worker warm forever.
         raise ConfigError("unit")
 
+    policy_value = raw.get("external_compute_policy", "strict")
+    if not isinstance(policy_value, str) or not policy_value.strip():
+        raise ConfigError("external_compute_policy")
+    external_compute_policy = policy_value.strip()
+    if external_compute_policy not in EXTERNAL_COMPUTE_POLICIES:
+        raise ConfigError("external_compute_policy")
+
     return RuntimeSettings(
         mode=mode,
         device_uuid=device_uuid,
@@ -393,6 +402,7 @@ def parse_settings(raw: Mapping[str, object]) -> RuntimeSettings:
         warm_vram_headroom_mib=_integer(raw, "warm_vram_headroom_mib", 1024),
         sample_interval_seconds=_number(raw, "sample_interval_seconds", 2.0, minimum=0.01),
         stale_sample_seconds=_number(raw, "stale_sample_seconds", 6.0),
+        external_compute_policy=external_compute_policy,
         failure_threshold=_integer(raw, "failure_threshold", 3, minimum=1),
         total_mib=_optional_integer(raw, "total_mib"),
         free_mib=_optional_integer(raw, "free_mib"),

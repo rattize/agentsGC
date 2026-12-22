@@ -419,13 +419,17 @@ def gpu_stack(
     idle_seconds: float = 0,
     limits: Mapping[str, int] | None = None,
     models: Sequence[Mapping[str, Any]] | None = None,
+    external_compute_policy: str | None = None,
 ) -> Iterator[GpuStack]:
     """Real app + runtime with an observable GPU lane and a fake unit."""
 
+    runtime_config: dict[str, Any] = {"idle_seconds": idle_seconds, **FAST_GRACE}
+    if external_compute_policy is not None:
+        runtime_config["external_compute_policy"] = external_compute_policy
     config = base_config(
         models=models if models is not None else GPU_IMAGE_MODELS,
         limits=limits,
-        runtime={"idle_seconds": idle_seconds, **FAST_GRACE},
+        runtime=runtime_config,
     )
     app = create_app(
         data_dir=tmp_path / "data",

@@ -326,6 +326,11 @@ class RuntimeService:
             return self._configure()
         return self._settings
 
+    def _shared_external_policy(self) -> bool:
+        """Whether external compute contexts are telemetry, not admission blockers."""
+
+        return self._required_settings().external_compute_policy == "shared"
+
     def _unit(self) -> UnitController:
         """The primary unit (startup reclaim only; never a plan target)."""
 
@@ -627,7 +632,9 @@ class RuntimeService:
         worker = self._worker
         if worker is not None and worker.fence is not None:
             return gpu.RESERVED
-        if (self._external_count(self._last_sample) or 0) > 0:
+        if not self._shared_external_policy() and (
+            self._external_count(self._last_sample) or 0
+        ) > 0:
             return gpu.BLOCKED_EXTERNAL
         if self._thermal_blocked(self._last_sample):
             return gpu.BLOCKED_THERMAL
@@ -759,7 +766,9 @@ class RuntimeService:
             return "gpu_offline"
         if not self._evidence_ok(sample):
             return "gpu_offline"
-        if (self._external_count(sample) or 0) > 0:
+        if not self._shared_external_policy() and (
+            self._external_count(sample) or 0
+        ) > 0:
             return "gpu_external"
         if self._thermal_blocked(sample):
             return "gpu_thermal"
@@ -776,20 +785,26 @@ class RuntimeService:
         if peak is None or peak < 0:
             # An unqualified GPU profile cannot be proven to fit.
             return False
-        headroom = self._required_settings().warm_vram_headroom_mib
-        worker = self._worker
-        warm = (
-            worker is not None
-            and worker.fence is None
-            and worker.healthy
-            and worker.reuse_key == plan.reuse_key
-            and not self._idle_expired(worker)
-        )
-        if warm:
-            resident = worker.resident_mib or 0
-            needed = max(0, peak - resident) + headroom
-        else:
+        settings = self._required_settings()
+        headroom = settings.warm_vram_headroom_mib
+        if settings.external_compute_policy == "shared":
+            # Resident deltas mix own residency with foreign allocations and
+            # releases; shared mode always budgets the full qualified peak.
             needed = peak + headroom
+        else:
+            worker = self._worker
+            warm = (
+                worker is not None
+                and worker.fence is None
+                and worker.healthy
+                and worker.reuse_key == plan.reuse_key
+                and not self._idle_expired(worker)
+            )
+            if warm:
+                resident = worker.resident_mib or 0
+                needed = max(0, peak - resident) + headroom
+            else:
+                needed = peak + headroom
         return sample.free_mib >= needed
 
     # ------------------------------------------------------------------
@@ -1250,9 +1265,10 @@ class RuntimeService:
                 self._record()
                 return
             assert worker is not None
-            # A hot GPU, foreign compute, or *unknown* evidence (missing sample,
-            # unknown temperature or compute list) means the worker is unloaded
-            # instead of being kept warm.
+            # A hot GPU, unknown evidence (missing sample, unknown temperature
+            # or compute list), or foreign compute under strict means the
+            # worker is unloaded instead of being kept warm; shared treats
+            # external contexts as telemetry only.
             keep = (
                 keep_warm
                 and worker.healthy
@@ -1260,7 +1276,10 @@ class RuntimeService:
                 and not state.keep_warm_forbidden
                 and self._evidence_ok(sample)
                 and not self._thermal_blocked(sample)
-                and (self._external_count(sample) or 0) == 0
+                and (
+                    self._shared_external_policy()
+                    or (self._external_count(sample) or 0) == 0
+                )
             )
             if keep:
                 idle_seconds = self._required_settings().idle_seconds
@@ -1412,7 +1431,9 @@ class RuntimeService:
                 if worker is None or worker.fence is not None:
                     self._record()
                     return
-                if (self._external_count(sample) or 0) > 0:
+                if not self._shared_external_policy() and (
+                    self._external_count(sample) or 0
+                ) > 0:
                     await self._stop_worker(worker, reason="external GPU compute detected")
                     return
                 if self._thermal_blocked(sample):
