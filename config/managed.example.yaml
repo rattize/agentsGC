@@ -59,6 +59,12 @@ runtime:
   mode: nvml
   device_uuid: GPU-00000000-0000-0000-0000-000000000000
   lock_path: /run/creation-studio/gpu.lock
+  # strict (default): block new admission while any external compute context
+  # exists.  shared (opt-in): retain external_compute_count telemetry and admit
+  # only with fresh complete evidence, acceptable temperature and
+  # peak_vram_mib + warm_vram_headroom_mib free VRAM.  Shared never signals or
+  # manages external processes and does not guarantee hardware exclusivity.
+  external_compute_policy: strict
   idle_seconds: 60
   thermal_limit_c: 80
   thermal_release_c: 75

@@ -28,6 +28,7 @@ tests; A16 is the gate that proves them on the target host.
      device_uuid: GPU-00000000-0000-0000-0000-000000000000  # host default
      lock_path: /run/creation-studio/gpu.lock
      unit_scope: user          # or "system" when the units are system-wide
+     external_compute_policy: strict  # default; shared is explicit opt-in
      idle_seconds: 60
      thermal_limit_c: 80
      thermal_release_c: 75
@@ -71,6 +72,20 @@ tests; A16 is the gate that proves them on the target host.
 4. `known_units:` (list) may name additional operator-registered units, and
    `unit:` still declares one unit for a single-backend profile.  Every listed
    unit is stopped and verified during `Runtime.start()`.
+5. `external_compute_policy` selects how independently managed GPU contexts
+   affect Studio.  `strict` (default) preserves the existing behaviour:
+   `gpu_external` / `BLOCKED_EXTERNAL` while any external compute context is
+   observed, and no warm keep under external contexts.  `shared` is an explicit
+   opt-in for a shared desktop: external contexts remain in
+   `external_compute_count` telemetry but do not by themselves block admission
+   or evict a resident Studio worker.  Shared still requires fresh complete
+   evidence, the thermal hysteresis and `free_mib >= peak + headroom` for both
+   cold load and warm reuse, and re-applies the decision immediately before
+   execute (a post-admit external allocation withdraws with `gpu_memory`).
+   Shared never signals or manages external processes and does not guarantee
+   exclusive hardware access; a later external allocation can cause OOM and is
+   handled only by recovering Studio's dedicated unit.  Invalid values fail
+   startup before any lock, unit or adapter action.
 
 `systemctl --user` needs a reachable user manager.  For a service that runs
 without a login session, either use `unit_scope: system` with a narrowly
@@ -116,11 +131,16 @@ nvidia-smi --query-compute-apps=gpu_uuid,pid --format=csv,noheader,nounits
   temperature must not run GPU jobs until the observer is repaired.
 * `status()` samples on demand (it is a read-through, not a cached value), so a
   failing `nvidia-smi` is visible immediately.
-* Admission re-samples.  New load needs `free_mib >= peak + 1024`; warm reuse
-  needs `free_mib >= max(0, peak - resident_mib) + 1024`.  When the resident
-  amount cannot be attributed the full peak is required.
+* Admission re-samples.  Under `strict`, new load needs
+  `free_mib >= peak + 1024`; warm reuse needs
+  `free_mib >= max(0, peak - resident_mib) + 1024`, with full peak required when
+  the resident amount cannot be attributed.  Under `shared`, both cold and warm
+  admission need `free_mib >= peak + warm_vram_headroom_mib` (the full measured
+  peak plus configurable safety margin, not a resident delta).
 * Any compute PID that is not inside the managed unit's cgroup counts as
-  external (`gpu_external`).  Graphics memory is already part of `free_mib`.
+  external telemetry (`external_compute_count`).  In `strict` it also yields
+  `gpu_external` / `BLOCKED_EXTERNAL`; in `shared` it does not block admission or
+  warm keep by itself.  Graphics memory is already part of `free_mib`.
 * NVML is a snapshot: a process may grab the GPU immediately after admission.
   The Runtime records external activity and never signals an external PID.
 
@@ -228,9 +248,11 @@ cache.  Record every value; do not claim GPU behaviour from the fake suite.
       the previous worker is verified reclaimed; record the event order.
 - [ ] `reuse_key` switch between two managed profiles that share the cache:
       record the order of "old unit inactive + cgroup empty" before "new load".
-- [ ] External LLM or desktop process holding the GPU: Studio waits
-      (`gpu_external`), the external process is not signalled, and admission is
-      re-evaluated after it exits.
+- [ ] External LLM or desktop process holding the GPU: under `strict` Studio
+      waits (`gpu_external`) and re-evaluates after it exits; under explicit
+      `shared` the same observation is telemetry, admission uses fresh evidence
+      and `peak + headroom`, and the external process is never signalled or
+      modified.
 - [ ] Existing standalone service still healthy (`GET /health`), unchanged.
 - [ ] Measured VRAM ceiling and the safety margin chosen for each GPU profile.
 - [ ] Lock: a second Core is refused with `CONFLICT`; the first Core's lock is

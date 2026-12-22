@@ -140,6 +140,7 @@ def test_shipped_configuration_examples_load(tmp_path: Path) -> None:
         data_dir=tmp_path / "managed",
     )
     assert managed.runtime["mode"] == "nvml"
+    assert managed.runtime["external_compute_policy"] == "strict"
     assert set(managed.backends) == {"mock", "stable-audio"}
     assert managed.allowed_hosts
 

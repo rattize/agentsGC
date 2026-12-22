@@ -417,3 +417,21 @@ Wait-deadline expiry, lane claims, quarantine slot release and GPU recovery
 audit writes run in tracked worker threads.  A busy SQLite writer defers the
 tick (`DB_BUSY`) and retries on the next one instead of aborting it; the
 publication deadline path still settles `FAILED/TIMEOUT` with zero assets.
+
+## D51 — Opt-in shared external-compute admission policy
+
+The physical A16 observation on a shared desktop (seven external CUDA
+contexts with more than 22 GiB free) showed that unconditional external-context
+blocking prevents ordinary desktop use.  The operator selects
+`runtime.external_compute_policy`, defaulting to `strict`; existing strict
+behaviour, tests and `BLOCKED_EXTERNAL`/`gpu_external` semantics are unchanged.
+Explicit `shared` keeps `external_compute_count` as telemetry only, does not
+evict a resident worker merely for external appearance, and admits/start/reuses
+only with fresh complete evidence, acceptable temperature hysteresis and
+`free_mib >= peak_vram_mib + warm_vram_headroom_mib` (full peak even when warm).
+`execute` re-applies the same non-bypassable decision immediately before start
+or reuse; a collapse returns `AdmissionWithdrawn(gpu_memory)` without unit or
+adapter action.  The host lock, single GPU slot, fence ownership, managed-unit
+stop/quarantine verification and no-signal rule for external processes remain.
+Shared mode does not guarantee hardware exclusivity; it is not selected
+implicitly and adds no public API, enum, contract or database migration change.
