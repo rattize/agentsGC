@@ -1,3 +1,8 @@
+> Historical partial record (implementation `678eb24`). The completed A16
+> acceptance under the approved shared policy is recorded in
+> [`SHARED_POLICY_ACCEPTANCE.md`](SHARED_POLICY_ACCEPTANCE.md) and
+> [`shared_policy_acceptance_2026-12-22.json`](shared_policy_acceptance_2026-12-22.json).
+
 # A16 physical GPU acceptance — partial result, 2026-12-22
 
 Implementation under review: 678eb24; starting HEAD: 063c02a.

@@ -1,0 +1,576 @@
+{
+  "after": {
+    "baseline_compute_pids_preserved": true,
+    "comfyui_health_ok": true,
+    "comfyui_pid": 400374,
+    "comfyui_unit_active": "active",
+    "comfyui_version_unchanged": true,
+    "existing_services": {
+      "comfyui": {
+        "comfyui_version": "0.46.0",
+        "python_version": "3.12.16 (main, Nov 11 2026, 00:15:59) [Clang 23.1.3 ]",
+        "pytorch_version": "2.14.1+cu130",
+        "status": 200
+      },
+      "stable_sound": {
+        "body": {
+          "cuda_available": true,
+          "default_model_cached": true,
+          "loaded_model": null,
+          "status": "ok"
+        },
+        "status": 200
+      }
+    },
+    "nvml": {
+      "complete": true,
+      "compute_pids": [
+        6270,
+        8563,
+        8785,
+        46238,
+        145958,
+        400374,
+        404046
+      ],
+      "compute_pids_count": 7,
+      "free_mib": 22341,
+      "temperature_c": 32,
+      "total_mib": 24576
+    },
+    "stable_sound_health_unchanged": true,
+    "stable_sound_pid": 46238
+  },
+  "baseline": {
+    "comfyui_pid": 400374,
+    "comfyui_unit_active": "active",
+    "existing_services": {
+      "comfyui": {
+        "comfyui_version": "0.46.0",
+        "python_version": "3.12.16 (main, Nov 11 2026, 00:15:59) [Clang 23.1.3 ]",
+        "pytorch_version": "2.14.1+cu130",
+        "status": 200
+      },
+      "stable_sound": {
+        "body": {
+          "cuda_available": true,
+          "default_model_cached": true,
+          "loaded_model": null,
+          "status": "ok"
+        },
+        "status": 200
+      }
+    },
+    "nvml": {
+      "complete": true,
+      "compute_pids": [
+        6270,
+        8563,
+        8785,
+        46238,
+        145958,
+        400374,
+        404046
+      ],
+      "compute_pids_count": 7,
+      "free_mib": 22356,
+      "temperature_c": 25,
+      "total_mib": 24576
+    },
+    "stable_sound_pid": 46238
+  },
+  "profile_switch": {
+    "existing_cache_shared_offline": true,
+    "final": {
+      "external_compute_count": 7,
+      "gpu_state": "IDLE",
+      "nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046
+        ],
+        "compute_pids_count": 7,
+        "free_mib": 22341,
+        "temperature_c": 32,
+        "total_mib": 24576
+      },
+      "unit_a": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      },
+      "unit_b": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      }
+    },
+    "policy": "shared",
+    "profile_a": {
+      "external_compute_count": 7,
+      "gpu": {
+        "external_compute_count": 7,
+        "free_mib": 12629,
+        "temperature_c": 35
+      },
+      "managed_compute_pids": [
+        710452
+      ],
+      "nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046,
+          710452
+        ],
+        "compute_pids_count": 8,
+        "free_mib": 12629,
+        "temperature_c": 35,
+        "total_mib": 24576
+      },
+      "service_metrics": {
+        "duration_seconds": 1.0,
+        "inference_peak_allocated_mib": 5115.47705078125,
+        "inference_peak_reserved_mib": 9382.0,
+        "inference_seconds": 0.7636548920127098,
+        "model_load_peak_allocated_mib": 8909.4794921875,
+        "model_load_seconds": 11.064510003983742
+      },
+      "state_after_warm": "RESIDENT_IDLE",
+      "unit_cgroup_pids_count": 22,
+      "unit_main_pid": 710452,
+      "wav": {
+        "bytes": 176444,
+        "channels": 2,
+        "frames": 44100,
+        "sample_rate": 44100,
+        "sha256": "cbd9c410d17726ce03b0695f386d457cdbc9afcf1098348d5ea4bdf08e9eb61a",
+        "width": 2
+      }
+    },
+    "profiles": [
+      "profile-a",
+      "profile-b"
+    ],
+    "reuse_keys_differ": true,
+    "switch": {
+      "before_profile_b_start": {
+        "nvml": {
+          "complete": true,
+          "compute_pids": [
+            6270,
+            8563,
+            8785,
+            46238,
+            145958,
+            400374,
+            404046
+          ],
+          "compute_pids_count": 7,
+          "free_mib": 22341,
+          "temperature_c": 32,
+          "total_mib": 24576
+        },
+        "offset_seconds": 0.873,
+        "unit_a_active": false,
+        "unit_a_cgroup_pids": [],
+        "unit_a_managed_pid": 710452,
+        "unit_a_pid_absent_from_nvml": true,
+        "unit_b_active_before_start": false
+      },
+      "elapsed_seconds": 15.01,
+      "events": [
+        {
+          "controller": "a",
+          "event": "stop_call",
+          "grace_seconds": 15.0,
+          "offset_seconds": 0.042
+        },
+        {
+          "controller": "a",
+          "event": "stop_return",
+          "offset_seconds": 0.64
+        },
+        {
+          "controller": "b",
+          "event": "start_call",
+          "offset_seconds": 0.806
+        },
+        {
+          "controller": "b",
+          "event": "start_return",
+          "offset_seconds": 0.879
+        },
+        {
+          "controller": "b",
+          "event": "stop_call",
+          "grace_seconds": 15.0,
+          "offset_seconds": 15.098
+        },
+        {
+          "controller": "b",
+          "event": "stop_return",
+          "offset_seconds": 15.703
+        }
+      ],
+      "profile_b_gpu": {
+        "external_compute_count": 7,
+        "free_mib": 12629,
+        "temperature_c": 34
+      },
+      "profile_b_managed_compute_pids": [
+        710697
+      ],
+      "profile_b_nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046,
+          710697
+        ],
+        "compute_pids_count": 8,
+        "free_mib": 12629,
+        "temperature_c": 34,
+        "total_mib": 24576
+      },
+      "profile_b_unit_cgroup_pids_count": 22,
+      "profile_b_unit_main_pid": 710697,
+      "profile_b_wav": {
+        "bytes": 176444,
+        "channels": 2,
+        "frames": 44100,
+        "sample_rate": 44100,
+        "sha256": "da734e358961fbd718bd9753683fb1c5ecf62d6ab79367a667075ad75ca455af",
+        "width": 2
+      },
+      "service_b_metrics": {
+        "duration_seconds": 1.0,
+        "inference_peak_allocated_mib": 5115.47705078125,
+        "inference_peak_reserved_mib": 9382.0,
+        "inference_seconds": 0.7700704240123741,
+        "model_load_peak_allocated_mib": 8909.4794921875,
+        "model_load_seconds": 11.137018940993585
+      }
+    }
+  },
+  "real_allocation_recheck": {
+    "admission_threshold_mib": 11264,
+    "admit_reason": null,
+    "execute_fault": {
+      "code": "INTERNAL",
+      "wait_reason": "gpu_memory"
+    },
+    "fixture_exit_code": 0,
+    "fixture_self_exited": true,
+    "free_after_allocation_mib": 9765,
+    "free_after_exit_mib": 22357,
+    "free_before_allocation_mib": 22357,
+    "unit_start_calls": 0,
+    "unit_stop_calls": []
+  },
+  "real_shared": {
+    "admission_threshold_mib": 11264,
+    "cancel_job": {
+      "artifact_count": 0,
+      "cancelled_during_sampling": true,
+      "elapsed_seconds": 0.82,
+      "final_state": "CANCELLED",
+      "nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046
+        ],
+        "compute_pids_count": 7,
+        "free_mib": 22328,
+        "temperature_c": 32,
+        "total_mib": 24576
+      },
+      "unit": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      }
+    },
+    "cold_job": {
+      "artifact_count": 1,
+      "elapsed_seconds": 13.91,
+      "gpu": {
+        "external_compute_count": 7,
+        "free_mib": 12645,
+        "state": "RESIDENT_IDLE",
+        "temperature_c": 31
+      },
+      "managed_compute_pids": [
+        709442
+      ],
+      "nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046,
+          709442
+        ],
+        "compute_pids_count": 8,
+        "free_mib": 12645,
+        "temperature_c": 31,
+        "total_mib": 24576
+      },
+      "service_metrics": {
+        "duration_seconds": 1.0,
+        "inference_peak_allocated_mib": 5115.47705078125,
+        "inference_peak_reserved_mib": 9382.0,
+        "inference_seconds": 0.7693688550207298,
+        "model_load_peak_allocated_mib": 8909.4794921875,
+        "model_load_seconds": 10.628409715020098
+      },
+      "state": "SUCCEEDED",
+      "unit": {
+        "active": true,
+        "cgroup_pids": [
+          709442,
+          709501,
+          709553,
+          709555,
+          709558,
+          709560,
+          709562,
+          709564,
+          709566,
+          709569,
+          709571,
+          709572,
+          709576,
+          709577,
+          709580,
+          709582,
+          709584,
+          709587,
+          709589,
+          709591,
+          709593,
+          709594
+        ],
+        "main_pid": 709442
+      },
+      "wav": {
+        "channels": 2,
+        "frames": 44100,
+        "sample_rate": 44100,
+        "width": 2
+      },
+      "wav_bytes": 176444,
+      "wav_sha256": "630f12489b2b20e8368bd53e6ae131326e4238208083af44b2d4bade450e03f6"
+    },
+    "failure_job": {
+      "artifact_count": 0,
+      "elapsed_seconds": 0.41,
+      "error_code": "UPSTREAM_ERROR",
+      "final_state": "FAILED",
+      "nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046
+        ],
+        "compute_pids_count": 7,
+        "free_mib": 22339,
+        "temperature_c": 30,
+        "total_mib": 24576
+      },
+      "unit": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      }
+    },
+    "final": {
+      "gpu": {
+        "external_compute_count": 7,
+        "free_mib": 22339,
+        "state": "IDLE",
+        "temperature_c": 30
+      },
+      "nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046
+        ],
+        "compute_pids_count": 7,
+        "free_mib": 22339,
+        "temperature_c": 30,
+        "total_mib": 24576
+      },
+      "unit": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      }
+    },
+    "idle_seconds": 5,
+    "idle_unload": {
+      "elapsed_seconds": 5.96,
+      "gpu": {
+        "external_compute_count": 7,
+        "free_mib": 22333,
+        "state": "IDLE",
+        "temperature_c": 31
+      },
+      "main_pid_gone_from_compute_contexts": true,
+      "nvml": {
+        "complete": true,
+        "compute_pids": [
+          6270,
+          8563,
+          8785,
+          46238,
+          145958,
+          400374,
+          404046
+        ],
+        "compute_pids_count": 7,
+        "free_mib": 22333,
+        "temperature_c": 31,
+        "total_mib": 24576
+      },
+      "unit": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      }
+    },
+    "initial": {
+      "gpu": {
+        "external_compute_count": 7,
+        "free_mib": 22357,
+        "state": "IDLE",
+        "temperature_c": 30
+      },
+      "unit": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      }
+    },
+    "model_repo": "stabilityai/stable-audio-3-medium",
+    "peak_vram_mib": 10240,
+    "policy": "shared",
+    "service_revision": "d4d3579395a8ac0df4ab13b5b1d7138ce7290f81",
+    "unit": "creation-a16-shared-9788473cc5.service",
+    "warm_job": {
+      "artifact_count": 1,
+      "elapsed_seconds": 0.61,
+      "gpu": {
+        "external_compute_count": 7,
+        "free_mib": 12645,
+        "state": "RESIDENT_IDLE",
+        "temperature_c": 36
+      },
+      "same_main_pid": true,
+      "service_metrics": {
+        "duration_seconds": 1.0,
+        "inference_peak_allocated_mib": 5117.97705078125,
+        "inference_peak_reserved_mib": 9382.0,
+        "inference_seconds": 0.2818717249901965,
+        "model_load_peak_allocated_mib": 0.0,
+        "model_load_seconds": 0.0
+      },
+      "state": "SUCCEEDED",
+      "unit": {
+        "active": true,
+        "cgroup_pids": [
+          709442,
+          709501,
+          709553,
+          709555,
+          709558,
+          709560,
+          709562,
+          709564,
+          709566,
+          709569,
+          709571,
+          709572,
+          709576,
+          709577,
+          709580,
+          709582,
+          709584,
+          709587,
+          709589,
+          709591,
+          709593,
+          709594
+        ],
+        "main_pid": 709442
+      },
+      "wav": {
+        "bytes": 176444,
+        "channels": 2,
+        "frames": 44100,
+        "sample_rate": 44100,
+        "sha256": "04987571b8bcce31f2b0a0b1f8071018a8e7591602ae96b1150cbab150310a7c",
+        "width": 2
+      }
+    },
+    "warm_vram_headroom_mib": 1024
+  },
+  "shared_recheck_probe": {
+    "admit_reason": null,
+    "execute_fault": {
+      "code": "INTERNAL",
+      "wait_reason": "gpu_memory"
+    },
+    "observer_calls": 7,
+    "unit_start_calls": 0,
+    "unit_stop_calls": []
+  },
+  "strict_probe": {
+    "admit_reason": "gpu_external",
+    "execute_fault": {
+      "code": "INTERNAL",
+      "wait_reason": "gpu_external"
+    },
+    "external_compute_count": 7,
+    "state": "BLOCKED_EXTERNAL",
+    "unit_start_calls": 0,
+    "unit_stop_calls": []
+  }
+}
