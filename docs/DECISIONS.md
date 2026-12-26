@@ -475,4 +475,3 @@ verification.  Closed cancellation waits for `GET /jobs/{id}` terminal proof
 within its bounded window or returns `CLEANUP_UNVERIFIED`, leaving unit
 verification to Runtime.  No public API, schema, enum, database migration or
 GPU-policy change is introduced.
-

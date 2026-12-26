@@ -1244,4 +1244,3 @@ def test_mcp_native_inspection_carries_local_digest_provenance(tmp_path: Path) -
             assert len(server.upstream.generate_requests) == 1
             client.assert_no_fixture_exception()
             client.assert_protocol_only()
-
