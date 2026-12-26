@@ -748,13 +748,17 @@ class AssetRepository:
         now: str,
     ) -> list[dict[str, Any]]:
         parameters = json.loads(job["parameters_json"])
-        prompt = parameters.get("prompt") if isinstance(parameters.get("prompt"), str) else None
+        effective = dict(result.effective_parameters or parameters)
+        effective_prompt = effective.get("prompt")
+        if isinstance(effective_prompt, str):
+            prompt = effective_prompt
+        else:
+            prompt = parameters.get("prompt") if isinstance(parameters.get("prompt"), str) else None
         seed = result.seed
         if seed is None:
             raw_seed = parameters.get("seed")
             if isinstance(raw_seed, int) and not isinstance(raw_seed, bool):
                 seed = int(raw_seed)
-        effective = dict(result.effective_parameters or parameters)
         input_parents: list[str] = []
         input_mock = False
         for item in connection.execute(

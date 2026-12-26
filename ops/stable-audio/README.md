@@ -371,6 +371,21 @@ Hardening rules implemented by the adapter:
   message `The upstream job was interrupted` (see CS-21 below);
 - artifact downloads use only the fixed path and `format` query parameter;
   metadata `path`/`download_url` are ignored;
+- both protocols stream artifact downloads with a hard bound: the configured
+  `max_artifact_bytes`, declared metadata `bytes` and valid `Content-Length`
+  stop the exchange before over-limit data is retained.  Abnormal or
+  contradictory `Content-Length`, compressed (`Content-Encoding` /
+  `Transfer-Encoding`) responses, unknown-length over-cap bodies, truncated
+  bodies and mid-stream transport errors fail closed and close the response;
+  a cancelled download closes its response too.  WAV/OGG validation,
+  all-or-nothing staging writes and extended upstream `sha256` verification are
+  unchanged;
+- native prompt handling matches the pinned `GenerateRequest`
+  (`str_strip_whitespace=True`): leading/trailing whitespace is stripped before
+  send, correlation and effective-parameter/provenance recording; a
+  whitespace-only prompt fails with `INVALID_INPUT` before any generation POST;
+  any upstream prompt change is rejected.  Extended prompt behaviour is
+  unchanged;
 - WAV is validated as RIFF/WAVE PCM16 with a final `data` chunk whose declared
   size equals the actual bytes; OGG is validated as real Ogg pages (capture
   pattern, segment table, CRC, BOS/EOS and page sequencing), not a header stub;

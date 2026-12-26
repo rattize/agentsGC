@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
+
+import httpx
 
 from tests.integration.native_audio_support import (
     AUDIO_MODEL,
@@ -17,7 +20,12 @@ from tests.integration.native_audio_support import (
     JOB_ID,
     native_audio_stack,
 )
-from tests.integration.support import OPERATOR, assert_contract, wait_terminal
+from tests.integration.support import (
+    OPERATOR,
+    assert_contract,
+    staging_dirs,
+    wait_terminal,
+)
 
 
 def _submit(api, key: str, *, duration: float, ogg: bool = False):
@@ -141,3 +149,174 @@ def test_native_implements_revision_pin_is_visible_in_model_and_asset(tmp_path) 
         assert inspection["metadata"]["digest_source"] == "local_sha256"
         assert inspection["metadata"]["upstream_sha256_verified"] is False
         assert IMPLEMENTATION_REVISION == stack.adapter._implementation_revision
+
+class RecordingStream(httpx.AsyncByteStream):
+    """Record how many bytes the adapter actually pulls from the response."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self.chunks = chunks
+        self.received = 0
+        self.closed = False
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.received += len(chunk)
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _assert_no_artifacts_or_reservations(stack, tmp_path: Path) -> None:
+    assets = stack.api.get("/v1/assets", params={"project_id": "demo"}, headers=OPERATOR)
+    assert assets.status_code == 200, assets.text
+    assert assets.json()["items"] == []
+    assert stack.container.objects.reserved_bytes == 0
+    assert stack.container.objects.usage() == 0
+    assert staging_dirs(tmp_path / "data") == []
+
+
+def test_rest_padded_prompt_is_normalized_for_request_and_provenance(
+    tmp_path,
+) -> None:
+    with native_audio_stack(tmp_path) as stack:
+        api = stack.api
+        submitted = api.post(
+            "/v1/jobs",
+            headers={**OPERATOR, "Idempotency-Key": "native-rest-padded"},
+            json={
+                "project_id": "demo",
+                "model": {"id": AUDIO_MODEL, "version": "1"},
+                "parameters": {
+                    "prompt": "\t  spaced native prompt  \n",
+                    "duration": 1,
+                    "ogg": False,
+                },
+            },
+        )
+        assert submitted.status_code == 202, submitted.text
+        final = wait_terminal(api, OPERATOR, submitted.json()["id"])
+        assert final["state"] == "SUCCEEDED", final
+        assert final["artifact_ids"]
+        asset_id = final["artifact_ids"][0]
+
+        sent = json.loads(stack.upstream.generate_requests[0].content)
+        assert sent["prompt"] == "spaced native prompt"
+        assert stack.upstream.parameters["prompt"] == "spaced native prompt"
+
+        asset = api.get(f"/v1/assets/{asset_id}", headers=OPERATOR).json()
+        assert_contract("Asset", asset)
+        assert asset["prompt"] == "spaced native prompt"
+        assert asset["parameters"]["prompt"] == "spaced native prompt"
+        # The upstream-resolved seed is in both provenance locations.
+        assert asset["seed"] == 4242
+        assert asset["parameters"]["seed"] == 4242
+        inspection = api.get(
+            f"/v1/assets/{asset_id}/inspection", headers=OPERATOR
+        ).json()
+        assert inspection["metadata"]["digest_source"] == "local_sha256"
+        assert inspection["metadata"]["upstream_sha256_verified"] is False
+
+
+def test_rest_whitespace_only_prompt_fails_before_generate(tmp_path) -> None:
+    with native_audio_stack(tmp_path) as stack:
+        submitted = stack.api.post(
+            "/v1/jobs",
+            headers={**OPERATOR, "Idempotency-Key": "native-rest-blank"},
+            json={
+                "project_id": "demo",
+                "model": {"id": AUDIO_MODEL, "version": "1"},
+                "parameters": {"prompt": " \t\n ", "duration": 1},
+            },
+        )
+        assert submitted.status_code == 202, submitted.text
+        final = wait_terminal(stack.api, OPERATOR, submitted.json()["id"])
+        assert final["state"] == "FAILED", final
+        assert final["error"]["code"] == "INVALID_INPUT"
+        assert final["artifact_ids"] == []
+        assert stack.upstream.generate_requests == []
+        assert stack.upstream.load_requests == []
+        _assert_no_artifacts_or_reservations(stack, tmp_path)
+
+
+def test_rest_upstream_prompt_change_fails_with_zero_artifacts_and_reclaims(
+    tmp_path,
+) -> None:
+    with native_audio_stack(tmp_path) as stack:
+        stack.upstream.artifact_prompt_override = "changed text"
+        submitted = stack.api.post(
+            "/v1/jobs",
+            headers={**OPERATOR, "Idempotency-Key": "native-rest-prompt-change"},
+            json={
+                "project_id": "demo",
+                "model": {"id": AUDIO_MODEL, "version": "1"},
+                "parameters": {
+                    "prompt": "  expected prompt  ",
+                    "duration": 1,
+                },
+            },
+        )
+        assert submitted.status_code == 202, submitted.text
+        final = wait_terminal(stack.api, OPERATOR, submitted.json()["id"])
+        assert final["state"] == "FAILED", final
+        assert final["error"]["code"] == "ARTIFACT_INVALID"
+        assert final["artifact_ids"] == []
+        assert len(stack.upstream.generate_requests) == 1
+        _assert_no_artifacts_or_reservations(stack, tmp_path)
+
+
+def test_rest_streaming_oversize_stops_early_and_reclaims(tmp_path) -> None:
+    with native_audio_stack(tmp_path, max_artifact_bytes=100_000) as stack:
+        original = stack.adapter.client._transport.handler
+        streams: list[RecordingStream] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == f"/artifacts/{JOB_ID}":
+                stream = RecordingStream([bytes(1024) for _ in range(64)])
+                streams.append(stream)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "audio/wav"},
+                    stream=stream,
+                )
+            return original(request)
+
+        stack.adapter.client._transport.handler = handler
+        submitted = _submit(stack.api, "native-rest-oversize", duration=1)
+        assert submitted.status_code == 202, submitted.text
+        final = wait_terminal(stack.api, OPERATOR, submitted.json()["id"])
+        assert final["state"] == "FAILED", final
+        assert final["error"]["code"] == "ARTIFACT_INVALID"
+        assert final["artifact_ids"] == []
+        assert streams and streams[0].closed is True
+        # Metadata declares 4,044 bytes; reading stopped far below 64 KiB.
+        assert 4_044 < streams[0].received <= 16 * 1024
+        assert streams[0].received < 64 * 1024
+        _assert_no_artifacts_or_reservations(stack, tmp_path)
+
+
+def test_rest_streaming_truncated_response_fails_with_zero_artifacts(tmp_path) -> None:
+    with native_audio_stack(tmp_path) as stack:
+        original = stack.adapter.client._transport.handler
+        streams: list[RecordingStream] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == f"/artifacts/{JOB_ID}":
+                stream = RecordingStream([bytes(1000)])
+                streams.append(stream)
+                return httpx.Response(
+                    200,
+                    headers={"content-type": "audio/wav"},
+                    stream=stream,
+                )
+            return original(request)
+
+        stack.adapter.client._transport.handler = handler
+        submitted = _submit(stack.api, "native-rest-truncated", duration=1)
+        assert submitted.status_code == 202, submitted.text
+        final = wait_terminal(stack.api, OPERATOR, submitted.json()["id"])
+        assert final["state"] == "FAILED", final
+        assert final["error"]["code"] == "ARTIFACT_INVALID"
+        assert final["artifact_ids"] == []
+        assert streams and streams[0].closed is True
+        _assert_no_artifacts_or_reservations(stack, tmp_path)

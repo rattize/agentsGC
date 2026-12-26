@@ -475,3 +475,24 @@ verification.  Closed cancellation waits for `GET /jobs/{id}` terminal proof
 within its bounded window or returns `CLEANUP_UNVERIFIED`, leaving unit
 verification to Runtime.  No public API, schema, enum, database migration or
 GPU-policy change is introduced.
+
+## D53 — Native prompt normalization and bounded artifact transfer
+
+The pinned native `GenerateRequest` strips leading/trailing whitespace
+(`str_strip_whitespace=True`, length bounds applied after stripping).  Native
+`prompt` is normalized by the same rule before the generation POST, metadata
+correlation and effective-parameter/provenance publication; a whitespace-only
+prompt is `INVALID_INPUT` before any generation POST, any upstream prompt
+change is `ARTIFACT_INVALID`, and extended prompt behaviour is unchanged.
+Asset prompt provenance follows the adapter's effective parameters (with the
+existing fallback when absent), keeping the normalized prompt and resolved
+seed consistent across REST and MCP.
+
+Both protocols download artifacts through one bounded streaming path.  The
+configured `max_artifact_bytes`, declared metadata bytes and a valid
+`Content-Length` bound received bytes while streaming; abnormal/duplicate
+`Content-Length`, compressed responses (no unbounded decompression), unknown
+length over-cap bodies, truncation and mid-stream errors fail closed, close
+the response, and never leave staging, object rows or capacity reservations.
+WAV/OGG validation, all-or-nothing writes, extended upstream SHA-256 checks and
+the no-retry rule for uncertain generation POSTs are retained.

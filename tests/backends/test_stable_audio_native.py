@@ -279,9 +279,17 @@ class NativeUpstream:
                     self.generate_status, {"detail": "generate"}
                 )
             body = json.loads(request.content)
+            raw_prompt = body.get("prompt")
+            if not isinstance(raw_prompt, str):
+                return _json_response(422, {"detail": "prompt is required"})
+            # Reproduce the fixed service's GenerateRequest
+            # (str_strip_whitespace=True, min_length=1, max_length=2000).
+            prompt = raw_prompt.strip()
+            if not prompt or len(prompt) > 2000:
+                return _json_response(422, {"detail": "prompt is invalid"})
             duration = body.get("duration", 10)
             parameters = {
-                "prompt": body["prompt"],
+                "prompt": prompt,
                 "duration": float(duration),
                 "seed": body.get("seed", self.resolved_seed),
                 "steps": body.get("steps", 8),
@@ -1436,6 +1444,85 @@ async def test_native_unload_treats_409_as_non_fatal(tmp_path) -> None:
         assert _paths(upstream) == ["/models/unload"]
     finally:
         await adapter.aclose()
+
+
+# -- A16-D03 prompt normalization -----------------------------------------
+async def test_native_prompt_is_stripped_for_send_and_provenance(tmp_path) -> None:
+    upstream = NativeUpstream()
+    adapter = make_native_adapter(tmp_path, upstream)
+    plan = stable_plan(
+        tmp_path,
+        parameters={"prompt": "\t  padded prompt  \n", "duration": 1, "ogg": False},
+    )
+    try:
+        result, _ = await run_plan(adapter, plan)
+    finally:
+        await adapter.aclose()
+    assert json.loads(upstream.generate_requests[0].content)["prompt"] == (
+        "padded prompt"
+    )
+    assert upstream.last_job_parameters["prompt"] == "padded prompt"
+    assert result.effective_parameters["prompt"] == "padded prompt"
+    assert upstream.artifact_document()["parameters"]["prompt"] == "padded prompt"
+
+
+@pytest.mark.parametrize("prompt", ["", "   ", "\t\n", " \u3000 "])
+async def test_native_whitespace_only_prompt_is_invalid_before_generate(
+    tmp_path, prompt: str
+) -> None:
+    upstream = NativeUpstream()
+    adapter = make_native_adapter(tmp_path, upstream)
+    plan = stable_plan(
+        tmp_path, parameters={"prompt": prompt, "duration": 1, "ogg": False}
+    )
+    try:
+        with pytest.raises(RuntimeFault) as caught:
+            await run_plan(adapter, plan)
+    finally:
+        await adapter.aclose()
+    assert caught.value.code == "INVALID_INPUT"
+    assert upstream.generate_requests == []
+    assert upstream.requests == []
+    assert _paths(upstream).count("/models/load") == 0
+
+
+async def test_native_rejects_arbitrary_upstream_prompt_changes(tmp_path) -> None:
+    for changed in ("padded prompt ", " padded prompt", "padded  prompt", "other"):
+        upstream = NativeUpstream()
+        upstream.artifact_mutator = _parameter_change("prompt", changed)
+        adapter = make_native_adapter(tmp_path, upstream)
+        plan = stable_plan(
+            tmp_path,
+            parameters={"prompt": "  padded prompt  ", "duration": 1, "ogg": False},
+        )
+        try:
+            with pytest.raises(RuntimeFault) as caught:
+                await run_plan(adapter, plan)
+        finally:
+            await adapter.aclose()
+        assert caught.value.code == "ARTIFACT_INVALID", changed
+
+
+async def test_extended_prompt_is_not_stripped(tmp_path) -> None:
+    from tests.backends.test_stable_audio_http import (
+        Upstream as ExtendedUpstream,
+        make_adapter,
+    )
+
+    upstream = ExtendedUpstream()
+    adapter = make_adapter(tmp_path, upstream)
+    plan = stable_plan(
+        tmp_path,
+        parameters={"prompt": "  padded prompt  ", "duration": 1, "ogg": False},
+    )
+    try:
+        result, _ = await run_plan(adapter, plan)
+    finally:
+        await adapter.aclose()
+    assert json.loads(upstream.generate_requests[0].content)["prompt"] == (
+        "  padded prompt  "
+    )
+    assert result.effective_parameters["prompt"] == "  padded prompt  "
 
 
 # -- invalid protocol defense in depth ------------------------------------

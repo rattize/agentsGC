@@ -61,6 +61,8 @@ class NativeAudioUpstream:
         self.parameters: dict[str, Any] | None = None
         self.revision = AUDIO_REVISION
         self.implementation_revision = IMPLEMENTATION_REVISION
+        self.artifact_prompt_override: str | None = None
+        self.job_prompt_override: str | None = None
 
     @property
     def paths(self) -> list[str]:
@@ -68,6 +70,8 @@ class NativeAudioUpstream:
 
     def artifact(self) -> dict[str, Any]:
         parameters = dict(self.parameters or {})
+        if self.artifact_prompt_override is not None:
+            parameters["prompt"] = self.artifact_prompt_override
         return {
             "artifact_id": JOB_ID,
             "model": "medium",
@@ -140,8 +144,16 @@ class NativeAudioUpstream:
         if path == "/audio/generate" and method == "POST":
             self.generate_requests.append(request)
             body = json.loads(request.content)
+            raw_prompt = body.get("prompt")
+            if not isinstance(raw_prompt, str):
+                return httpx.Response(422, json={"detail": "prompt is required"})
+            # Independent fixture of the pinned GenerateRequest:
+            # str_strip_whitespace=True, min_length=1, max_length=2000.
+            prompt = raw_prompt.strip()
+            if not prompt or len(prompt) > 2000:
+                return httpx.Response(422, json={"detail": "prompt is invalid"})
             self.parameters = {
-                "prompt": body["prompt"],
+                "prompt": prompt,
                 "duration": float(body.get("duration", 10)),
                 "seed": body.get("seed", 4242),
                 "steps": body.get("steps", 8),
@@ -171,12 +183,15 @@ class NativeAudioUpstream:
             entry = self.job_script[min(self.job_index, len(self.job_script) - 1)]
             self.job_index += 1
             status = entry["status"]
+            parameters = dict(self.parameters or {})
+            if self.job_prompt_override is not None:
+                parameters["prompt"] = self.job_prompt_override
             document = {
                 "job_id": JOB_ID,
                 "status": status,
                 "stage": entry["stage"],
                 "completed_steps": entry["completed_steps"],
-                "parameters": self.parameters,
+                "parameters": parameters,
                 "created_at": "2026-12-26T00:00:00Z",
                 "updated_at": "2026-12-26T00:00:01Z",
                 "error": None,
@@ -214,7 +229,7 @@ class NativeAudioServer:
     adapter: Any
 
 
-def _native_config(tmp_path: Path) -> tuple[dict[str, Any], Path]:
+def _native_config(tmp_path: Path, *, max_artifact_bytes: int | None = None) -> tuple[dict[str, Any], Path]:
     token_file = tmp_path / "stable-audio.token"
     token_file.write_text(AUDIO_TOKEN, encoding="utf-8")
     token_file.chmod(0o600)
@@ -252,11 +267,17 @@ def _native_config(tmp_path: Path) -> tuple[dict[str, Any], Path]:
         "service_max_duration": 30,
         "poll_interval_seconds": 0.001,
     }
+    if max_artifact_bytes is not None:
+        config["profiles"]["mock"]["backends"][AUDIO_MODEL][
+            "max_artifact_bytes"
+        ] = max_artifact_bytes
     return config, token_file
 
 
-def _build(tmp_path: Path):
-    config, token_file = _native_config(tmp_path)
+def _build(tmp_path: Path, *, max_artifact_bytes: int | None = None):
+    config, token_file = _native_config(
+        tmp_path, max_artifact_bytes=max_artifact_bytes
+    )
     app = create_app(
         data_dir=tmp_path / "data",
         config_path=write_config(tmp_path / "studio.yaml", config),
@@ -289,8 +310,12 @@ def _build(tmp_path: Path):
 
 
 @contextmanager
-def native_audio_stack(tmp_path: Path) -> Iterator[NativeAudioStack]:
-    app, container, runtime, unit, upstream, adapter, _ = _build(tmp_path)
+def native_audio_stack(
+    tmp_path: Path, *, max_artifact_bytes: int | None = None
+) -> Iterator[NativeAudioStack]:
+    app, container, runtime, unit, upstream, adapter, _ = _build(
+        tmp_path, max_artifact_bytes=max_artifact_bytes
+    )
     try:
         with TestClient(app) as api:
             yield NativeAudioStack(

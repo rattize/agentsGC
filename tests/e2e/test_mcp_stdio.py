@@ -1184,6 +1184,7 @@ def test_mcp_parity_while_a_successful_load_and_a_degraded_probe_overlap(
         finally:
             release_load.set()
 
+
 def test_mcp_native_inspection_carries_local_digest_provenance(tmp_path: Path) -> None:
     """A16-D02: real stdio MCP sees native local-SHA provenance and bounds."""
 
@@ -1200,7 +1201,7 @@ def test_mcp_native_inspection_carries_local_digest_provenance(tmp_path: Path) -
                         "project_id": "demo",
                         "model": {"id": "stable-audio", "version": "1"},
                         "parameters": {
-                            "prompt": "mcp native inspection",
+                            "prompt": "\t  mcp native inspection  \n",
                             "duration": 1,
                         },
                         "idempotency_key": "a16-d02-mcp-native-01",
@@ -1218,6 +1219,15 @@ def test_mcp_native_inspection_carries_local_digest_provenance(tmp_path: Path) -
             assert asset["model_revision"] == (
                 "d4d3579395a8ac0df4ab13b5b1d7138ce7290f81"
             )
+            # A16-D03: normalized prompt and upstream-resolved seed are the
+            # unified REST/MCP provenance.
+            assert asset["prompt"] == "mcp native inspection"
+            assert asset["parameters"]["prompt"] == "mcp native inspection"
+            assert asset["seed"] == 4242
+            assert asset["parameters"]["seed"] == 4242
+            assert json.loads(
+                server.upstream.generate_requests[0].content
+            )["prompt"] == "mcp native inspection"
             inspection = _assert_success(
                 client.call_tool("inspect_asset", {"asset_id": asset["id"]}),
                 "inspect_asset",
@@ -1242,5 +1252,72 @@ def test_mcp_native_inspection_carries_local_digest_provenance(tmp_path: Path) -
             assert server.upstream.load_requests == []
             assert "/models/load" not in server.upstream.paths
             assert len(server.upstream.generate_requests) == 1
+            client.assert_no_fixture_exception()
+            client.assert_protocol_only()
+
+
+def test_mcp_native_whitespace_prompt_and_tampered_prompt_are_rejected(
+    tmp_path: Path,
+) -> None:
+    """A16-D03: real stdio MCP sees pre-generate rejection and zero artifacts."""
+
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
+    with native_audio_http_server(tmp_path) as server:
+        with mcp(server.base_url, token_path) as client:
+            client.initialize()
+
+            blank = _assert_success(
+                client.call_tool(
+                    "submit_job",
+                    {
+                        "project_id": "demo",
+                        "model": {"id": "stable-audio", "version": "1"},
+                        "parameters": {"prompt": " \t\n ", "duration": 1},
+                        "idempotency_key": "a16-d03-mcp-blank-01",
+                    },
+                ),
+                "submit_job",
+            )
+            failed_blank = _poll_job(client, blank["id"])
+            assert failed_blank["state"] == "FAILED", failed_blank
+            assert failed_blank["error"]["code"] == "INVALID_INPUT"
+            assert failed_blank["artifact_ids"] == []
+            assert server.upstream.generate_requests == []
+            assert server.upstream.load_requests == []
+
+            # The upstream changes the normalized prompt: reject and publish 0.
+            server.upstream.artifact_prompt_override = "unexpected rewrite"
+            submitted = _assert_success(
+                client.call_tool(
+                    "submit_job",
+                    {
+                        "project_id": "demo",
+                        "model": {"id": "stable-audio", "version": "1"},
+                        "parameters": {
+                            "prompt": "  valid native prompt  ",
+                            "duration": 1,
+                        },
+                        "idempotency_key": "a16-d03-mcp-tamper-01",
+                    },
+                ),
+                "submit_job",
+            )
+            failed_tamper = _poll_job(client, submitted["id"])
+            assert failed_tamper["state"] == "FAILED", failed_tamper
+            assert failed_tamper["error"]["code"] == "ARTIFACT_INVALID"
+            assert failed_tamper["artifact_ids"] == []
+            assert len(server.upstream.generate_requests) == 1
+            assert server.container.objects.reserved_bytes == 0
+            assert server.container.objects.usage() == 0
+            assets = httpx.get(
+                f"{server.base_url}/v1/assets",
+                params={"project_id": "demo"},
+                headers=OPERATOR,
+                timeout=30,
+            )
+            assert assets.status_code == 200, assets.text
+            assert assets.json()["items"] == []
             client.assert_no_fixture_exception()
             client.assert_protocol_only()

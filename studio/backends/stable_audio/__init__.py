@@ -1249,7 +1249,15 @@ class StableAudioAdapter:
     def _parameters(self, plan: Plan) -> _Parameters:
         raw = plan.parameters
         prompt = raw.get("prompt")
-        if not isinstance(prompt, str) or not prompt or len(prompt) > 2000:
+        if not isinstance(prompt, str):
+            raise RuntimeFault("INVALID_INPUT", "prompt must be a non-empty string")
+        if self._protocol == _NATIVE_PROTOCOL:
+            # The pinned service's GenerateRequest uses
+            # ``str_strip_whitespace=True``; send, correlate and record the
+            # same normalized prompt.  Whitespace-only input is empty after
+            # normalization and must fail before any generation POST.
+            prompt = prompt.strip()
+        if not prompt or len(prompt) > 2000:
             raise RuntimeFault("INVALID_INPUT", "prompt must be a non-empty string")
 
         duration_raw = raw.get("duration", 10)
@@ -1521,13 +1529,29 @@ class StableAudioAdapter:
                 job_document,
             )
         metadata = await self._metadata(client, headers, job_id)
-        wav_data = await self._download(client, headers, job_id, "wav")
+        wav_entry = metadata.entries.get("wav")
+        wav_declared = (
+            wav_entry.get("bytes") if isinstance(wav_entry, Mapping) else None
+        )
+        if not _is_int(wav_declared) or wav_declared <= 0:
+            wav_declared = None
+        wav_data = await self._download(
+            client, headers, job_id, "wav", expected_bytes=wav_declared
+        )
         wav_info = _validate_wav(wav_data)
         _validate_expected(metadata.entries.get("wav"), wav_data, format_name="wav")
 
         ogg_data: bytes | None = None
         if parameters.ogg:
-            ogg_data = await self._download(client, headers, job_id, "ogg")
+            ogg_entry = metadata.entries.get("ogg")
+            ogg_declared = (
+                ogg_entry.get("bytes") if isinstance(ogg_entry, Mapping) else None
+            )
+            if not _is_int(ogg_declared) or ogg_declared <= 0:
+                ogg_declared = None
+            ogg_data = await self._download(
+                client, headers, job_id, "ogg", expected_bytes=ogg_declared
+            )
             _validate_ogg(ogg_data)
             _validate_expected(metadata.entries.get("ogg"), ogg_data, format_name="ogg")
 
@@ -1798,13 +1822,19 @@ class StableAudioAdapter:
             metadata, job_id, parameters, resolved_seed
         )
 
-        wav_data = await self._download(client, headers, job_id, "wav")
+        wav_declared = entries["wav"].get("bytes")
+        wav_data = await self._download(
+            client, headers, job_id, "wav", expected_bytes=wav_declared
+        )
         wav_info = _validate_wav(wav_data)
         self._validate_native_declared_bytes(entries["wav"], wav_data)
 
         ogg_data: bytes | None = None
         if parameters.ogg:
-            ogg_data = await self._download(client, headers, job_id, "ogg")
+            ogg_declared = entries["ogg"].get("bytes")
+            ogg_data = await self._download(
+                client, headers, job_id, "ogg", expected_bytes=ogg_declared
+            )
             _validate_ogg(ogg_data)
             self._validate_native_declared_bytes(entries["ogg"], ogg_data)
 
@@ -1920,32 +1950,152 @@ class StableAudioAdapter:
         headers: Mapping[str, str],
         job_id: str,
         format_name: str,
+        *,
+        expected_bytes: int | None = None,
     ) -> bytes:
+        """Download one artifact with a hard streaming byte bound.
+
+        Both protocols use the same bounded path.  The configured
+        ``max_artifact_bytes`` cap and (when supplied) the declared metadata
+        byte count are enforced *while reading*: a contradictory
+        ``Content-Length``, a compressed response, an unknown-length body that
+        crosses the bound, a truncated/mismatched body or a transport failure
+        ends the exchange immediately and closes the response.  No response
+        body is buffered beyond the configured bound, and nothing is written
+        to staging here; callers validate every artifact before writing.
+        """
+
+        if expected_bytes is not None:
+            if not _is_int(expected_bytes) or expected_bytes <= 0:
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact size is invalid"
+                )
+            if expected_bytes > self._max_artifact_bytes:
+                raise RuntimeFault(
+                    "ARTIFACT_INVALID", "The audio artifact is invalid"
+                )
+            limit = min(self._max_artifact_bytes, expected_bytes)
+        else:
+            limit = self._max_artifact_bytes
+
+        def size_invalid() -> RuntimeFault:
+            return RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact size is invalid"
+            )
+
         try:
-            response = await client.get(
+            async with client.stream(
+                "GET",
                 f"/artifacts/{_quote(job_id)}",
                 params={"format": format_name},
                 headers=headers,
-            )
+            ) as response:
+                if response.status_code == 404:
+                    raise RuntimeFault(
+                        "ARTIFACT_INVALID", "The audio artifact is missing"
+                    )
+                if response.status_code != 200:
+                    raise self._map_status(response.status_code)
+
+                # Never decode an encoded artifact: a compressed body would
+                # bypass the byte bound and permit unbounded expansion.
+                for header in response.headers.get_list("content-encoding"):
+                    tokens = [
+                        token.strip().lower()
+                        for token in header.split(",")
+                        if token.strip()
+                    ]
+                    if any(token not in ("identity",) for token in tokens):
+                        raise RuntimeFault(
+                            "ARTIFACT_INVALID",
+                            "The audio artifact encoding is invalid",
+                        )
+                for header in response.headers.get_list("transfer-encoding"):
+                    tokens = [
+                        token.strip().lower()
+                        for token in header.split(",")
+                        if token.strip()
+                    ]
+                    if any(token not in ("chunked", "identity") for token in tokens):
+                        raise RuntimeFault(
+                            "ARTIFACT_INVALID",
+                            "The audio artifact encoding is invalid",
+                        )
+
+                declared_type = response.headers.get("content-type")
+                if declared_type is not None and not _media_type_matches(
+                    declared_type, format_name
+                ):
+                    raise RuntimeFault(
+                        "ARTIFACT_INVALID",
+                        "The audio artifact media type is invalid",
+                    )
+
+                declared_length: int | None = None
+                lengths = response.headers.get_list("content-length")
+                if lengths:
+                    if len(lengths) != 1:
+                        raise size_invalid()
+                    raw_length = lengths[0].strip()
+                    if not raw_length.isascii() or not raw_length.isdigit():
+                        raise size_invalid()
+                    try:
+                        declared_length = int(raw_length)
+                    except (OverflowError, ValueError):
+                        raise size_invalid() from None
+                    if (
+                        declared_length <= 0
+                        or declared_length > self._max_artifact_bytes
+                        or declared_length > limit
+                        or (
+                            expected_bytes is not None
+                            and declared_length != expected_bytes
+                        )
+                    ):
+                        raise size_invalid()
+                    # A body longer than its declared Content-Length is also an
+                    # over-limit response: stop reading at that boundary too.
+                    limit = min(limit, declared_length)
+
+                chunks = bytearray()
+                received = 0
+                chunk_size = min(64 * 1024, max(1, limit // 8))
+                try:
+                    # ``aiter_bytes`` works for both a live network stream and
+                    # a pre-read MockTransport response; encoded bodies were
+                    # rejected above, so no bounded decoder expansion occurs.
+                    async for chunk in response.aiter_bytes(chunk_size=chunk_size):
+                        if not chunk:
+                            continue
+                        received += len(chunk)
+                        if received > limit:
+                            raise size_invalid()
+                        chunks.extend(chunk)
+                except RuntimeFault:
+                    raise
+                except httpx.HTTPError:
+                    raise RuntimeFault(
+                        "UPSTREAM_ERROR", "The audio service is unavailable"
+                    ) from None
+                if declared_length is not None and received != declared_length:
+                    raise size_invalid()
+                if expected_bytes is not None and received != expected_bytes:
+                    raise size_invalid()
+                if received <= 0:
+                    raise RuntimeFault(
+                        "ARTIFACT_INVALID", "The audio artifact is invalid"
+                    )
+                return bytes(chunks)
+        except RuntimeFault:
+            raise
         except (httpx.ConnectError, httpx.ConnectTimeout):
-            raise RuntimeFault("UPSTREAM_ERROR", "The audio service is unavailable") from None
-        except httpx.HTTPError:
-            raise RuntimeFault("UPSTREAM_ERROR", "The audio service is unavailable") from None
-        if response.status_code == 404:
-            raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is missing")
-        if response.status_code != 200:
-            raise self._map_status(response.status_code)
-        declared_type = response.headers.get("content-type")
-        if declared_type is not None and not _media_type_matches(
-            declared_type, format_name
-        ):
             raise RuntimeFault(
-                "ARTIFACT_INVALID", "The audio artifact media type is invalid"
-            )
-        data = response.content
-        if not data or len(data) > self._max_artifact_bytes:
-            raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact is invalid")
-        return data
+                "UPSTREAM_ERROR", "The audio service is unavailable"
+            ) from None
+        except httpx.HTTPError:
+            raise RuntimeFault(
+                "UPSTREAM_ERROR", "The audio service is unavailable"
+            ) from None
 
     # -- cancellation ---------------------------------------------------
     async def cancel(self, fence: str) -> None:
