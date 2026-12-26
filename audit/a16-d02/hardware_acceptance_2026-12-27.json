@@ -1,0 +1,366 @@
+{
+  "baseline": {
+    "existing_listeners": {
+      "8188": false,
+      "8320": false,
+      "8321": false
+    },
+    "nvml": {
+      "complete": true,
+      "compute_pids": [
+        6118
+      ],
+      "compute_pids_count": 1,
+      "free_mib": 23384,
+      "temperature_c": 34,
+      "total_mib": 24576
+    }
+  },
+  "cache_after": {
+    "hashes_unchanged": true,
+    "metadata_unchanged": true
+  },
+  "cache_mirror": {
+    "files": [
+      "model_config.json",
+      "model.safetensors",
+      "t5gemma-b-b-ul2/config.json",
+      "t5gemma-b-b-ul2/model.safetensors",
+      "t5gemma-b-b-ul2/tokenizer.json",
+      "t5gemma-b-b-ul2/tokenizer_config.json"
+    ],
+    "inode_distinct": true,
+    "mirror_hashes_match": true,
+    "mirror_read_only": true,
+    "source_hashes_sha256": {
+      "model.safetensors": "48d9c65e290e7bcd5194e0633bfc2424a59ee9683f5c2d58762d997b7d8ce0b5",
+      "model_config.json": "4f8846649df59167e1792d134acb6fc2bb7105227c5455300bad6cb107e20c88",
+      "t5gemma-b-b-ul2/config.json": "575334409716886ac2952f5a275ed92868deef8a0ea560258d9970a431c6fb3a",
+      "t5gemma-b-b-ul2/model.safetensors": "9b05ea5a4f211d023832f706fb2c0e83e4fc721b6da35ab69ceb0b55eb7800d3",
+      "t5gemma-b-b-ul2/tokenizer.json": "7794135caa3ea73918949c902a781cc61dab674a4b59c17d85931c77c1114cbd",
+      "t5gemma-b-b-ul2/tokenizer_config.json": "9546baec0dfefec0e29873edea9488ecde153f846e18c06ea48cb44587bf408f"
+    },
+    "source_meta_before": {
+      "model.safetensors": {
+        "inode": 26248352,
+        "is_symlink": true,
+        "lstat_inode": 26248438,
+        "lstat_mode": 511,
+        "mode": 292,
+        "mtime_ns": 1797066027571144678,
+        "size": 9222116660
+      },
+      "model_config.json": {
+        "inode": 26248364,
+        "is_symlink": true,
+        "lstat_inode": 26248379,
+        "lstat_mode": 511,
+        "mode": 436,
+        "mtime_ns": 1797064282434951223,
+        "size": 10360
+      },
+      "t5gemma-b-b-ul2/config.json": {
+        "inode": 26248357,
+        "is_symlink": true,
+        "lstat_inode": 26248371,
+        "lstat_mode": 511,
+        "mode": 436,
+        "mtime_ns": 1797064282412951181,
+        "size": 2540
+      },
+      "t5gemma-b-b-ul2/model.safetensors": {
+        "inode": 26248370,
+        "is_symlink": true,
+        "lstat_inode": 26248431,
+        "lstat_mode": 511,
+        "mode": 292,
+        "mtime_ns": 1797064879013052345,
+        "size": 1183022944
+      },
+      "t5gemma-b-b-ul2/tokenizer.json": {
+        "inode": 26248374,
+        "is_symlink": true,
+        "lstat_inode": 26248414,
+        "lstat_mode": 511,
+        "mode": 292,
+        "mtime_ns": 1797064402415178246,
+        "size": 34362429
+      },
+      "t5gemma-b-b-ul2/tokenizer_config.json": {
+        "inode": 26248384,
+        "is_symlink": true,
+        "lstat_inode": 26248386,
+        "lstat_mode": 511,
+        "mode": 436,
+        "mtime_ns": 1797064282962952222,
+        "size": 46437
+      }
+    }
+  },
+  "cleanup": {
+    "cgroup_empty": true,
+    "service_port_listener_open": false,
+    "unit_active": false,
+    "unit_file_removed": true
+  },
+  "date": "2026-12-27",
+  "final": {
+    "existing_listeners": {
+      "8188": false,
+      "8320": false,
+      "8321": false
+    },
+    "external_compute_pids_preserved": true,
+    "nvml": {
+      "compute_pids_count": 1,
+      "free_mib": 23383,
+      "temperature_c": 35
+    }
+  },
+  "implementation_revision": "4007b6f2987bcb760626c2b4ae3e3541753984e9",
+  "model_repo": "stabilityai/stable-audio-3-medium",
+  "model_revision": "d4d3579395a8ac0df4ab13b5b1d7138ce7290f81",
+  "openapi_compact_sha256": "4e7dec63c805eaf93ec6d636fc262c6847f7de0772d87973245ad795ec0365db",
+  "result": "PASS",
+  "service_version": "0.1.0",
+  "shared_acceptance": {
+    "admission_threshold_mib": 11264,
+    "cancellation": {
+      "artifact_count": 0,
+      "elapsed_seconds": 0.85,
+      "gpu": {
+        "external_compute_count": 1,
+        "free_mib": 23384,
+        "state": "IDLE",
+        "temperature_c": 35
+      },
+      "nvml": {
+        "compute_pids_count": 1,
+        "free_mib": 23384,
+        "managed_context_count": 0,
+        "temperature_c": 35
+      },
+      "state": "CANCELLED",
+      "unit": {
+        "active": false,
+        "cgroup_pids_count": 0,
+        "main_pid": null
+      }
+    },
+    "cold_job": {
+      "artifact_count": 1,
+      "elapsed_seconds": 17.08,
+      "gpu": {
+        "external_compute_count": 1,
+        "free_mib": 13673,
+        "state": "RESIDENT_IDLE",
+        "temperature_c": 35
+      },
+      "nvml": {
+        "compute_pids_count": 2,
+        "free_mib": 13673,
+        "managed_context_count": 1,
+        "temperature_c": 35
+      },
+      "prompt_normalized": true,
+      "provenance": {
+        "digest_source": "local_sha256",
+        "sha256": "630f12489b2b20e8368bd53e6ae131326e4238208083af44b2d4bade450e03f6",
+        "upstream_sha256_verified": false
+      },
+      "seed": 309003,
+      "service_metrics": {
+        "duration_seconds": 1.0,
+        "inference_peak_allocated_mib": 5115.42626953125,
+        "inference_peak_reserved_mib": 9382.0,
+        "inference_seconds": 1.119150749000255,
+        "model_load_peak_allocated_mib": 8909.4794921875,
+        "model_load_seconds": 10.352409411003464
+      },
+      "state": "SUCCEEDED",
+      "unit": {
+        "active": true,
+        "cgroup_pids_count": 22,
+        "main_pid": 91219
+      },
+      "wav": {
+        "channels": 2,
+        "duration_seconds": 1.0,
+        "frames": 44100,
+        "sample_rate": 44100,
+        "sample_width": 2
+      },
+      "wav_bytes": 176444,
+      "wav_sha256": "630f12489b2b20e8368bd53e6ae131326e4238208083af44b2d4bade450e03f6"
+    },
+    "failure": {
+      "artifact_count": 0,
+      "elapsed_seconds": 0.42,
+      "error_code": "UPSTREAM_ERROR",
+      "gpu": {
+        "external_compute_count": 1,
+        "free_mib": 23384,
+        "state": "IDLE",
+        "temperature_c": 35
+      },
+      "nvml": {
+        "compute_pids_count": 1,
+        "free_mib": 23384,
+        "managed_context_count": 0,
+        "temperature_c": 35
+      },
+      "state": "FAILED",
+      "unit": {
+        "active": false,
+        "cgroup_pids_count": 0,
+        "main_pid": null
+      }
+    },
+    "idle_seconds": 6,
+    "idle_unload": {
+      "elapsed_seconds": 7.24,
+      "gpu": {
+        "external_compute_count": 1,
+        "free_mib": 23384,
+        "state": "IDLE",
+        "temperature_c": 35
+      },
+      "nvml": {
+        "compute_pids_count": 1,
+        "free_mib": 23384,
+        "managed_context_count": 0,
+        "temperature_c": 35
+      },
+      "unit": {
+        "active": false,
+        "cgroup_pids_count": 0,
+        "main_pid": null
+      }
+    },
+    "implementation_revision": "4007b6f2987bcb760626c2b4ae3e3541753984e9",
+    "initial": {
+      "gpu": {
+        "external_compute_count": 1,
+        "free_mib": 23384,
+        "state": "IDLE",
+        "temperature_c": 34
+      },
+      "unit": {
+        "active": false,
+        "cgroup_pids": [],
+        "main_pid": null
+      }
+    },
+    "model_repo": "stabilityai/stable-audio-3-medium",
+    "openapi_compact_sha256": "4e7dec63c805eaf93ec6d636fc262c6847f7de0772d87973245ad795ec0365db",
+    "peak_vram_mib": 10240,
+    "policy": "shared",
+    "public_limits": {
+      "mcp_duration": {
+        "default": 10,
+        "maximum": 12.0
+      },
+      "mcp_over_limit": {
+        "code": "INVALID_INPUT",
+        "is_error": true
+      },
+      "rest_duration": {
+        "default": 10,
+        "maximum": 12.0
+      },
+      "rest_over_limit": {
+        "code": "INVALID_INPUT",
+        "status": 422
+      },
+      "service_jobs_unchanged_after_over_limit": true,
+      "service_models_service_max_duration": 12
+    },
+    "recovery": {
+      "artifact_count": 1,
+      "elapsed_seconds": 16.35,
+      "nvml": {
+        "compute_pids_count": 2,
+        "free_mib": 13672,
+        "managed_context_count": 1,
+        "temperature_c": 36
+      },
+      "state": "SUCCEEDED",
+      "unit": {
+        "active": true,
+        "cgroup_pids_count": 22,
+        "main_pid": 92438
+      },
+      "wav": {
+        "channels": 2,
+        "frames": 44100,
+        "sample_rate": 44100,
+        "sample_width": 2
+      },
+      "wav_sha256": "dc667e5011c293e177fa9915e55f7ba20f73ab8dc1655b93bf9e7f253e238612"
+    },
+    "service_max_duration_configured": 12.0,
+    "service_revision": "d4d3579395a8ac0df4ab13b5b1d7138ce7290f81",
+    "unit": "creation-a16-d02-4aa6cddb2f.service",
+    "warm_mcp_job": {
+      "artifact_count": 1,
+      "gpu": {
+        "external_compute_count": 1,
+        "free_mib": 13673,
+        "state": "RESIDENT_IDLE",
+        "temperature_c": 35
+      },
+      "nvml": {
+        "compute_pids_count": 2,
+        "free_mib": 13673,
+        "temperature_c": 35
+      },
+      "prompt_normalized": true,
+      "provenance": {
+        "digest_source": "local_sha256",
+        "sha256": "42548eff162c7c7c74d7911f86954fb25dafc2db19c96a0ec0f268504c24f1d5",
+        "upstream_sha256_verified": false
+      },
+      "same_worker_pid": true,
+      "seed": 309004,
+      "service_metrics": {
+        "duration_seconds": 1.0,
+        "inference_peak_allocated_mib": 5117.92626953125,
+        "inference_peak_reserved_mib": 9382.0,
+        "inference_seconds": 0.5891920279973419,
+        "model_load_peak_allocated_mib": 0.0,
+        "model_load_seconds": 0.0
+      },
+      "state": "SUCCEEDED",
+      "unit": {
+        "active": true,
+        "cgroup_pids_count": 22,
+        "main_pid": 91219
+      },
+      "wav_bytes": 176444,
+      "wav_sha256": "42548eff162c7c7c74d7911f86954fb25dafc2db19c96a0ec0f268504c24f1d5"
+    },
+    "warm_vram_headroom_mib": 1024
+  },
+  "source_hashes": {
+    "api.py": "c306d24e07a719a8c92819bb182eac4fdbd82335763165178acffee670be0787",
+    "inference.py": "79bce98c32b9333371eaf9c01cfdd53e726713f854cbb47f142977351db1cd2a",
+    "jobs.py": "4daaba5f6c601a056e517c8046463d7f8bb84ee8afed68f098dc71312aadb397",
+    "pyproject.toml": "80f05483ee1086e2dffb2f8fe5fd4e8486aedef0cc0c6b1931eea385ed5b4843",
+    "uv.lock": "781c01f0f3dad7dc7feaddc71398bd9fbce5344e9da2476cf43aa74f7e70bd5a"
+  },
+  "source_revision": "90d1df244e613a47acd01950eac78fb506695f72",
+  "strict_probe": {
+    "adapter_load_calls": 0,
+    "adapter_run_calls": 0,
+    "admit_reason": "gpu_external",
+    "execute_fault": {
+      "code": "INTERNAL",
+      "wait_reason": "gpu_external"
+    },
+    "external_compute_count": 1,
+    "free_mib": 23384,
+    "state": "BLOCKED_EXTERNAL",
+    "unit_start_calls": 0,
+    "unit_stop_calls": []
+  }
+}
