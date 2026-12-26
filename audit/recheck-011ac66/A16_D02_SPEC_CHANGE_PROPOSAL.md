@@ -3,7 +3,9 @@
 - **Status**: Proposed — pending maintainer approval
 - **Topic**: `a16-d02-native-stable-audio`
 - **Base**: `2446b719bc36e9304eb13e1e88b485cd0fe898cf`
-  (`fix/recheck-ddfcf78`)
+  (`fix/recheck-ddfcf78`), amended proposal after maintainer review: Core
+  `protocol` config validation and zero-action startup-rejection acceptance
+  added; all other proposal content retained.
 - **Finding**: [`FINDINGS.md`](FINDINGS.md) A16-D02; original specification:
   [`docs/BACKEND_SPEC.md`](../../docs/BACKEND_SPEC.md)
 - **Process**: Stop at the approval gate.  The current extended protocol,
@@ -82,11 +84,17 @@ backends:
   `implementation_revision` `4007b6f2987bcb760626c2b4ae3e3541753984e9`.
   The `medium` model pin is `stabilityai/stable-audio-3-medium` at
   `d4d3579395a8ac0df4ab13b5b1d7138ce7290f81`.
-- **Invalid/unknown `protocol`** fails closed locally: no HTTP client is
-  constructed, no unit is started/stopped, `describe()` is `unhealthy`,
-  `health()` is `offline`, `cold_start_ready()` is false, and load/run return
-  `MODEL_UNAVAILABLE`.  No new error code, public API field, DB migration, or
-  Core/Runtime change is introduced.
+- **Invalid/unknown `protocol` is a configuration error**: Core configuration
+  validation (`studio/core/config.py`) rejects any configured Stable Audio
+  backend whose explicit `protocol` value is not exactly `native` or `extended`
+  (including empty, non-string, wrong-case, whitespace-padded or unknown
+  values).  This raises `ConfigError` during configuration loading, before the
+  `Container` is created and before `Runtime.start()` can run.  No HTTP client
+  is constructed, no upstream HTTP request is made, and no unit start/stop or
+  Runtime lifecycle action is performed.  As defense in depth, constructing
+  `StableAudioAdapter` directly with an invalid protocol also fails before
+  creating any client.  No new error code, public API field, DB migration, or
+  public contract change is introduced.
 - Native qualification requires configured `model`, `model_repo`,
   `model_revision` and `implementation_revision`; missing or mismatched pins
   are degraded/unqualified and fail `load()` with `MODEL_UNAVAILABLE` before any
@@ -190,12 +198,20 @@ still never fabricates cancellation proof.
 | Area | Change |
 |---|---|
 | Public API/contracts/schemas/enums/MCP | None. No new fields, states, error codes or migrations. |
-| Core/Runtime | Expected none. Adapter implements native semantics inside the existing frozen `Adapter` protocol; Runtime deadline, ownership, cleanup and shared/strict policy remain unchanged. |
+| Core/config validation | Required for `protocol` validation only. `studio/core/config.py` rejects an unknown/invalid Stable Audio `protocol` with `ConfigError` during settings loading, before `Container`/`Runtime.start()`. Add Core config/real-app startup regression tests. No Core dispatch, registry, job, storage or API changes. |
+| Runtime | None expected. Adapter implements native semantics inside the existing frozen `Adapter` protocol; Runtime deadline, ownership, cleanup and shared/strict policy remain unchanged. |
 | DB/migrations | None. |
 | Backend config/docs | Add `protocol: native \| extended` (default `extended`) and native `implementation_revision` pin; document exact pinned service revision/protocol; update `docs/BACKEND_SPEC.md`, `docs/ACCEPTANCE_TESTS.md` A15/A16 wording, `docs/DECISIONS.md` (new D52), `ops/stable-audio/README.md` and both config examples. Examples select `protocol: native` explicitly. |
-| Studio adapter | `studio/backends/stable_audio/__init__.py`: protocol selection, native probe/qualification, lazy-load semantics, native progress/collection/metadata validation, local-hash provenance; retain extended code path and all existing assertions. |
-| Fixtures/tests | Add native OpenAPI fixture from pinned live service and response fixtures; add independent native tests (`protocol`, 401, missing/bad bounds, revision/implementation mismatch, invalid metadata, malformed media, bytes mismatch, timeout, lost/uncertain acknowledgements, cancel, no `/models/load`, no fallback, lazy-load progress, local provenance, strict extended regressions). Preserve existing extended fixture/tests. No synthetic endpoint substitution for real native acceptance. |
+| Studio adapter | `studio/backends/stable_audio/__init__.py`: protocol selection, native probe/qualification, lazy-load semantics, native progress/collection/metadata validation, local-hash provenance; retain extended code path and all existing assertions. Invalid protocol also rejected before client creation when constructed directly. |
+| Fixtures/tests | Add native OpenAPI fixture from pinned live service and response fixtures; add independent native tests (`protocol`, 401, missing/bad bounds, revision/implementation mismatch, invalid metadata, malformed media, bytes mismatch, timeout, lost/uncertain acknowledgements, cancel, no `/models/load`, no fallback, lazy-load progress, local provenance, strict extended regressions). Add Core config tests and a real-app startup test with unknown `protocol` asserting `ConfigError`, zero outbound HTTP requests/client creation, zero unit start/stop calls, and zero `Runtime.start()` calls. Preserve existing extended fixture/tests. No synthetic endpoint substitution for real native acceptance. |
 | Acceptance | Separate operator run against an isolated dedicated **unmodified** supported service instance, existing model cache, `external_compute_policy: shared`, no shims: real REST and real MCP generation, warm reuse, idle unload, cancellation, startup/recovery, external workloads preserved, existing Stable Sound/ComfyUI untouched. Implementation and evidence committed separately. |
+
+**Mandatory startup-rejection acceptance condition:** a real-application
+startup test with an unknown `protocol` value must fail with `ConfigError`
+before `Runtime.start()` is invoked, proving by instrumentation that outbound
+HTTP communication/client creation is zero, managed-unit starts are zero, and
+managed-unit stops are zero.  This condition applies to both the software gate
+and the acceptance record.
 
 ## 6. Out of scope / separate follow-up
 
@@ -209,7 +225,10 @@ after this native Stable Audio interoperability change.
 1. Approve explicit `protocol: native | extended`, with `extended` retained as
    the default and `native` pinned to service revision `90d1df2`, model
    revision `d4d357…`, and `implementation_revision: 4007b6…` (required for
-   native qualification).
+   native qualification).  Approve Core configuration validation that rejects
+   an unknown/invalid `protocol` with `ConfigError` before `Runtime.start()`;
+   the real-app startup regression must prove zero HTTP communication, zero
+   unit starts/stops and zero `Runtime.start()` calls for that rejection.
 2. Approve native duration qualification solely from the matched authenticated
    `/models` entry, with probe-local publication and existing readiness rules.
 3. Approve native lazy-load semantics: no `/models/load`, `load()` is a
