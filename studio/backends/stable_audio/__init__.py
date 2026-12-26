@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import struct
 from collections.abc import Mapping
 from copy import deepcopy
@@ -43,6 +44,7 @@ from studio.contracts.runtime import (
     Result,
     RuntimeFault,
 )
+from studio.core.config import ConfigError as _CoreConfigError
 
 __all__ = ["StableAudioAdapter"]
 
@@ -52,6 +54,36 @@ _DEFAULT_MODEL = "medium"
 _MAX_DURATION = 30.0
 _MIN_DURATION = 0.5
 _MAX_STEPS = 32
+_NATIVE_PROTOCOL = "native"
+_EXTENDED_PROTOCOL = "extended"
+_PROTOCOLS = (_NATIVE_PROTOCOL, _EXTENDED_PROTOCOL)
+_DEFAULT_PROTOCOL = _EXTENDED_PROTOCOL
+_NATIVE_MIN_SERVICE_MAX_DURATION = 0.5
+_NATIVE_MAX_SERVICE_MAX_DURATION = 600.0
+_NATIVE_SEED_MAX = 4294967295
+
+
+class _InvalidProtocolError(_CoreConfigError, ValueError):
+    """Invalid protocol at direct adapter construction (also a ValueError)."""
+
+
+def _finite_number(value: object) -> float | None:
+    """Return a finite float for an int/float (never bool), else ``None``."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
 _MAX_REQUEST_BYTES = 16 * 1024
 _DEFAULT_MAX_ARTIFACT_BYTES = 512 * 1024 * 1024
 #: Default HTTP readiness window after a managed unit start (``readiness_seconds``).
@@ -78,7 +110,7 @@ _TERMINAL_STATES = frozenset(
         "interrupted",
     }
 )
-_RUNNING_STATES = frozenset({"queued", "pending", "running", "processing"})
+_RUNNING_STATES = frozenset({"queued", "pending", "running", "processing", "cancelling"})
 _HEALTHY_STATUSES = frozenset({"ok", "healthy", "ready"})
 _MEDIA_TYPES: dict[str, tuple[str, ...]] = {
     "wav": ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"),
@@ -273,12 +305,27 @@ class StableAudioAdapter:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self._backend_id = backend_id
         self._settings = dict(settings)
+        protocol = (
+            settings["protocol"]
+            if "protocol" in settings
+            else _DEFAULT_PROTOCOL
+        )
+        if not isinstance(protocol, str) or protocol not in _PROTOCOLS:
+            # Defense in depth before any token read or HTTP client creation.
+            raise _InvalidProtocolError(
+                "Stable Audio protocol must be exactly 'native' or 'extended'"
+            )
+        self._protocol = protocol
+        self._backend_id = backend_id
         self._enabled = bool(settings.get("enabled", False))
-        self._model_name = _text_setting(settings, "model") or _DEFAULT_MODEL
+        self._model_explicit = _text_setting(settings, "model")
+        self._model_name = self._model_explicit or _DEFAULT_MODEL
         self._model_repo = _text_setting(settings, "model_repo")
         self._model_revision = _text_setting(settings, "model_revision")
+        self._implementation_revision = _text_setting(
+            settings, "implementation_revision"
+        )
         self._unit = _text_setting(settings, "unit")
         self._device_uuid = _text_setting(settings, "device_uuid")
         self._last_health: _HealthSnapshot | None = None
@@ -361,6 +408,22 @@ class StableAudioAdapter:
     @property
     def enabled(self) -> bool:
         return self._enabled
+
+    @property
+    def protocol(self) -> str:
+        """Configured upstream protocol (``native`` or ``extended``)."""
+
+        return self._protocol
+
+    def _native_configuration_complete(self) -> bool:
+        """Native qualification requires every explicit model/service pin."""
+
+        return bool(
+            self._model_explicit
+            and self._model_repo
+            and self._model_revision
+            and self._implementation_revision
+        )
 
     @property
     def backend_id(self) -> str:
@@ -485,7 +548,10 @@ class StableAudioAdapter:
             return False
         if not self._unit:
             return False
-        if self._model_revision is None:
+        if self._protocol == _NATIVE_PROTOCOL:
+            if not self._native_configuration_complete():
+                return False
+        elif self._model_revision is None:
             return False
         return self._read_token() is not None
 
@@ -719,7 +785,17 @@ class StableAudioAdapter:
 
         health_code = health_response.status_code
         health_document = _json_object(health_response) if health_code == 200 else None
-        cuda, max_duration = self._read_health_document(health_document)
+        if self._protocol == _NATIVE_PROTOCOL:
+            cuda: bool | None = None
+            if health_document is not None:
+                raw_cuda = health_document.get("cuda_available")
+                if isinstance(raw_cuda, bool):
+                    cuda = raw_cuda
+            # Native bounds come only from the matched authenticated catalogue
+            # entry, never from /health.
+            max_duration: float | None = None
+        else:
+            cuda, max_duration = self._read_health_document(health_document)
 
         if health_code != 200:
             # An explicit answer (401/403, 4xx, 5xx): keep it, never ask the
@@ -783,7 +859,84 @@ class StableAudioAdapter:
         matched_repo: str | None = None
         status = "ok"
 
-        if models_code != 200 or models_document is None:
+        if self._protocol == _NATIVE_PROTOCOL:
+            if health_document is None:
+                status = "degraded"
+            else:
+                raw_status = health_document.get("status")
+                if (
+                    not isinstance(raw_status, str)
+                    or raw_status.strip().lower() not in _HEALTHY_STATUSES
+                ):
+                    status = "degraded"
+                if health_document.get("cuda_available") is not True:
+                    # Stable Audio is a GPU-lane model: an absent or false CUDA
+                    # flag cannot be treated as ready.
+                    status = "degraded"
+            if models_code != 200 or models_document is None:
+                status = "degraded"
+            else:
+                if not self._native_configuration_complete():
+                    status = "degraded"
+                implementation = models_document.get("implementation_revision")
+                if (
+                    self._implementation_revision is None
+                    or not isinstance(implementation, str)
+                    or implementation != self._implementation_revision
+                ):
+                    status = "degraded"
+                entries = models_document.get("models")
+                if not isinstance(entries, list) or not entries:
+                    status = "degraded"
+                else:
+                    matches: list[Mapping[str, object]] = []
+                    for raw in entries:
+                        if not isinstance(raw, Mapping):
+                            continue
+                        if raw.get("id") != self._model_name:
+                            continue
+                        if (
+                            self._model_repo is None
+                            or raw.get("repo") != self._model_repo
+                        ):
+                            continue
+                        matches.append(raw)
+                    if len(matches) != 1:
+                        status = "degraded"
+                    else:
+                        entry = matches[0]
+                        raw_cached = entry.get("cached")
+                        if isinstance(raw_cached, bool):
+                            cached = raw_cached
+                        if cached is not True:
+                            status = "degraded"
+                        raw_revision = entry.get("revision")
+                        if isinstance(raw_revision, str) and raw_revision:
+                            revision = raw_revision
+                        if (
+                            self._model_revision is None
+                            or revision != self._model_revision
+                        ):
+                            status = "degraded"
+                        bound = _finite_number(entry.get("service_max_duration"))
+                        if (
+                            bound is None
+                            or not (
+                                _NATIVE_MIN_SERVICE_MAX_DURATION
+                                <= bound
+                                <= _NATIVE_MAX_SERVICE_MAX_DURATION
+                            )
+                        ):
+                            status = "degraded"
+                        else:
+                            max_duration = bound
+                        raw_name = entry.get("id")
+                        if isinstance(raw_name, str) and raw_name:
+                            matched_name = raw_name
+                        raw_repo = entry.get("repo")
+                        if isinstance(raw_repo, str) and raw_repo:
+                            matched_repo = raw_repo
+        elif models_code != 200 or models_document is None:
             status = "degraded"
         else:
             if health_document is not None:
@@ -975,19 +1128,22 @@ class StableAudioAdapter:
         bounded by one monotonic deadline (:meth:`_readiness_window`) and
         cancellable.  Missing or malformed credentials and an explicit 401/403
         fail immediately, and a reachable-but-degraded service is decided by the
-        first complete probe rather than by retrying forever.  Exactly one
-        ``POST /models/load`` is sent after readiness; generation is never
-        retried on an uncertain acknowledgement.
+        first complete probe rather than by retrying forever.
+
+        ``protocol: extended`` sends exactly one ``POST /models/load`` after
+        readiness.  ``protocol: native`` sends no load POST: the readiness and
+        qualification proof is the entire load gate, and the unmodified service
+        loads the model lazily inside the generation job.
 
         A load attempt starts unqualified: the observed duration bound is only
-        advertised after the service confirms the load, so a failed load keeps
-        the configured/service bound.  The readiness deadline is checked again
-        immediately before the load decision: a probe that became usable only
-        as the window elapsed never sends the POST.
+        advertised after a fully ``ok`` readiness/load confirmation, so a failed
+        load keeps the configured/service bound.  The readiness deadline is
+        checked again immediately before the load decision: a probe that became
+        usable only as the window elapsed never sends the POST.
 
         The qualification belongs to the probe *this* load ran: the bound that
         probe observed is what gets published.  A diagnostic ``health()`` that
-        completes while the ``POST /models/load`` is in flight owns
+        completes while the extended ``POST /models/load`` is in flight owns
         ``last_health`` afterwards, so its own (possibly degraded) observation
         stays unqualified instead of being stamped with this load's flag.
         """
@@ -1016,10 +1172,22 @@ class StableAudioAdapter:
         if snapshot.health_code is not None and snapshot.health_code != 200:
             raise self._map_status(snapshot.health_code)
         if snapshot.status != "ok":
-            # Empty catalogue, missing repo/revision, uncached model, missing
-            # CUDA or an unusable catalogue: fail before asking the service to
-            # load anything.
+            # Empty catalogue, missing pins/repo/revision, uncached model,
+            # missing CUDA, invalid bound or an unusable catalogue: fail before
+            # asking the service to load or generate anything.
             raise RuntimeFault("MODEL_UNAVAILABLE", "The audio service is not ready")
+        if self._protocol == _NATIVE_PROTOCOL:
+            # Native qualification is readiness-only; there is no
+            # POST /models/load.  The probe's own bound is published together
+            # with the qualification flag.
+            self._publish_observed(snapshot.max_duration)
+            if self._last_health is snapshot:
+                self._last_health = replace(
+                    snapshot, qualified=snapshot.max_duration is not None
+                )
+            if self._model_revision is not None:
+                self._revisions[plan.fence] = self._model_revision
+            return
         try:
             response = await client.post(
                 "/models/load",
@@ -1227,7 +1395,9 @@ class StableAudioAdapter:
             raise _cancelled_fault()
 
         await emit(Progress("RUNNING", "submitted", 0.0))
-        job_document = await self._poll(client, query_headers, job_id, plan, emit)
+        job_document = await self._poll(
+            client, query_headers, job_id, parameters, plan, emit
+        )
         return await self._collect(
             client,
             query_headers,
@@ -1238,11 +1408,32 @@ class StableAudioAdapter:
             plan.fence,
         )
 
+    def _native_stage_progress(
+        self,
+        document: Mapping[str, object],
+        state: str,
+        parameters: _Parameters,
+    ) -> tuple[str, float | None]:
+        """Map the native job lifecycle to sanitised Studio progress."""
+
+        if state == "queued":
+            return "submitted", 0.0
+        stage = _safe_stage(document.get("stage"), state)
+        if stage == "sampling":
+            completed = document.get("completed_steps")
+            if _is_int(completed):
+                percent = round(
+                    max(0.0, min(100.0, completed / parameters.steps * 100.0)), 1
+                )
+                return stage, percent
+        return stage, None
+
     async def _poll(
         self,
         client: httpx.AsyncClient,
         headers: Mapping[str, str],
         job_id: str,
+        parameters: _Parameters,
         plan: Plan,
         emit: Emit,
     ) -> Mapping[str, object]:
@@ -1285,13 +1476,23 @@ class StableAudioAdapter:
                 raise _cancelled_fault()
             if state in ("failed", "error", "interrupted"):
                 raise _terminal_fault(document, state)
-            if state not in _RUNNING_STATES:
-                raise RuntimeFault(
-                    "UPSTREAM_ERROR", "The audio service returned an unknown job state"
+            if self._protocol == _NATIVE_PROTOCOL:
+                if state not in ("queued", "running", "cancelling"):
+                    raise RuntimeFault(
+                        "UPSTREAM_ERROR",
+                        "The audio service returned an unknown job state",
+                    )
+                stage, percent = self._native_stage_progress(
+                    document, state, parameters
                 )
-
-            stage = _safe_stage(document.get("stage"), state)
-            percent = _percent(document, state)
+            else:
+                if state not in _RUNNING_STATES:
+                    raise RuntimeFault(
+                        "UPSTREAM_ERROR",
+                        "The audio service returned an unknown job state",
+                    )
+                stage = _safe_stage(document.get("stage"), state)
+                percent = _percent(document, state)
             if (stage, percent) != last:
                 await emit(Progress("RUNNING", stage, percent))
                 last = (stage, percent)
@@ -1310,6 +1511,15 @@ class StableAudioAdapter:
         job_document: Mapping[str, object],
         fence: str,
     ) -> Result:
+        if self._protocol == _NATIVE_PROTOCOL:
+            return await self._collect_native(
+                client,
+                headers,
+                job_id,
+                parameters,
+                staging,
+                job_document,
+            )
         metadata = await self._metadata(client, headers, job_id)
         wav_data = await self._download(client, headers, job_id, "wav")
         wav_info = _validate_wav(wav_data)
@@ -1378,6 +1588,272 @@ class StableAudioAdapter:
             artifacts=tuple(artifacts),
             actual_model_revision=revision,
             seed=seed,
+            effective_parameters=effective,
+        )
+
+    # -- native collection ----------------------------------------------
+    def _validate_native_parameters(
+        self,
+        raw: object,
+        parameters: _Parameters,
+        *,
+        expected_seed: int | None,
+        message: str,
+    ) -> int:
+        def fail() -> RuntimeFault:
+            return RuntimeFault("ARTIFACT_INVALID", message)
+
+        if not isinstance(raw, Mapping):
+            raise fail()
+        model = raw.get("model")
+        if not isinstance(model, str) or model != self._model_name:
+            raise fail()
+        mode = raw.get("mode")
+        if not isinstance(mode, str) or mode != "text-to-audio":
+            raise fail()
+        prompt = raw.get("prompt")
+        if not isinstance(prompt, str) or prompt != parameters.prompt:
+            raise fail()
+        duration = _finite_number(raw.get("duration"))
+        if duration is None or duration != parameters.duration:
+            raise fail()
+        steps = raw.get("steps")
+        if not _is_int(steps) or steps != parameters.steps:
+            raise fail()
+        ogg = raw.get("ogg")
+        if not isinstance(ogg, bool) or ogg != parameters.ogg:
+            raise fail()
+        seed = raw.get("seed")
+        if not _is_int(seed) or not 0 <= seed <= _NATIVE_SEED_MAX:
+            raise fail()
+        if expected_seed is not None and seed != expected_seed:
+            raise fail()
+        return seed
+
+    def _validate_native_job_document(
+        self,
+        job_document: Mapping[str, object],
+        job_id: str,
+        parameters: _Parameters,
+    ) -> int:
+        message = "The generated audio does not match the request"
+        document_job_id = job_document.get("job_id")
+        if not isinstance(document_job_id, str) or document_job_id != job_id:
+            raise RuntimeFault("ARTIFACT_INVALID", message)
+        return self._validate_native_parameters(
+            job_document.get("parameters"),
+            parameters,
+            expected_seed=parameters.seed,
+            message=message,
+        )
+
+    def _validate_native_artifact(
+        self,
+        document: Mapping[str, object],
+        job_id: str,
+        parameters: _Parameters,
+        resolved_seed: int,
+    ) -> dict[str, Mapping[str, object]]:
+        message = "The audio artifact metadata is invalid"
+
+        def fail() -> RuntimeFault:
+            return RuntimeFault("ARTIFACT_INVALID", message)
+
+        if document.get("artifact_id") != job_id or not isinstance(
+            document.get("artifact_id"), str
+        ):
+            raise fail()
+        expected_identities = {
+            "model": self._model_name,
+            "model_repo": self._model_repo,
+            "model_revision": self._model_revision,
+            "implementation_revision": self._implementation_revision,
+        }
+        for key, expected in expected_identities.items():
+            value = document.get(key)
+            if not isinstance(value, str) or expected is None or value != expected:
+                raise fail()
+        self._validate_native_parameters(
+            document.get("parameters"),
+            parameters,
+            expected_seed=resolved_seed,
+            message=message,
+        )
+        duration = _finite_number(document.get("duration_seconds"))
+        if duration is None or duration <= 0:
+            raise fail()
+        sample_rate = document.get("sample_rate")
+        if not _is_int(sample_rate) or sample_rate <= 0:
+            raise fail()
+        channels = document.get("channels")
+        if not _is_int(channels) or channels <= 0:
+            raise fail()
+        peak = _finite_number(document.get("peak_amplitude"))
+        if peak is None or peak < 0:
+            raise fail()
+        for key in (
+            "model_load_seconds",
+            "model_load_peak_allocated_mib",
+            "inference_seconds",
+            "inference_peak_allocated_mib",
+            "inference_peak_reserved_mib",
+        ):
+            metric = _finite_number(document.get(key))
+            if metric is None or metric < 0:
+                raise fail()
+
+        raw_files = document.get("files")
+        if not isinstance(raw_files, list):
+            raise fail()
+        entries: dict[str, Mapping[str, object]] = {}
+        for item in raw_files:
+            if not isinstance(item, Mapping):
+                raise fail()
+            format_name = item.get("format")
+            if not isinstance(format_name, str) or format_name not in ("wav", "ogg"):
+                raise fail()
+            if format_name in entries:
+                raise fail()
+            if not isinstance(item.get("path"), str) or not isinstance(
+                item.get("download_url"), str
+            ):
+                raise fail()
+            size = item.get("bytes")
+            if (
+                not _is_int(size)
+                or size <= 0
+                or size > self._max_artifact_bytes
+            ):
+                raise fail()
+            entries[format_name] = item
+        expected_formats = ["wav"] + (["ogg"] if parameters.ogg else [])
+        if len(entries) != len(expected_formats) or set(entries) != set(
+            expected_formats
+        ):
+            raise fail()
+        return entries
+
+    def _validate_native_declared_bytes(
+        self, entry: Mapping[str, object], data: bytes
+    ) -> None:
+        declared = entry.get("bytes")
+        if (
+            not _is_int(declared)
+            or declared <= 0
+            or declared > self._max_artifact_bytes
+            or declared != len(data)
+        ):
+            raise RuntimeFault("ARTIFACT_INVALID", "The audio artifact size is invalid")
+
+    async def _native_metadata(
+        self,
+        client: httpx.AsyncClient,
+        headers: Mapping[str, str],
+        job_id: str,
+    ) -> Mapping[str, object]:
+        try:
+            response = await client.get(
+                f"/artifacts/{_quote(job_id)}/metadata", headers=headers
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            raise RuntimeFault(
+                "UPSTREAM_ERROR", "The audio service is unavailable"
+            ) from None
+        except httpx.HTTPError:
+            raise RuntimeFault(
+                "UPSTREAM_ERROR", "The audio service is unavailable"
+            ) from None
+        if response.status_code == 404:
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact metadata is missing"
+            )
+        if response.status_code != 200:
+            raise self._map_status(response.status_code)
+        try:
+            document = response.json()
+        except ValueError:
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact metadata is invalid"
+            ) from None
+        if not isinstance(document, Mapping):
+            raise RuntimeFault(
+                "ARTIFACT_INVALID", "The audio artifact metadata is invalid"
+            )
+        return document
+
+    async def _collect_native(
+        self,
+        client: httpx.AsyncClient,
+        headers: Mapping[str, str],
+        job_id: str,
+        parameters: _Parameters,
+        staging: Path,
+        job_document: Mapping[str, object],
+    ) -> Result:
+        resolved_seed = self._validate_native_job_document(
+            job_document, job_id, parameters
+        )
+        metadata = await self._native_metadata(client, headers, job_id)
+        entries = self._validate_native_artifact(
+            metadata, job_id, parameters, resolved_seed
+        )
+
+        wav_data = await self._download(client, headers, job_id, "wav")
+        wav_info = _validate_wav(wav_data)
+        self._validate_native_declared_bytes(entries["wav"], wav_data)
+
+        ogg_data: bytes | None = None
+        if parameters.ogg:
+            ogg_data = await self._download(client, headers, job_id, "ogg")
+            _validate_ogg(ogg_data)
+            self._validate_native_declared_bytes(entries["ogg"], ogg_data)
+
+        # Validate every artifact before writing any of them, so a broken OGG
+        # never leaves a partially published WAV in staging.
+        write_artifact(staging, "audio.wav", wav_data)
+        if ogg_data is not None:
+            write_artifact(staging, "audio.ogg", ogg_data)
+
+        provenance: dict[str, object] = {
+            "digest_source": "local_sha256",
+            "upstream_sha256_verified": False,
+        }
+        artifacts: list[ArtifactCandidate] = [
+            _artifact_candidate(
+                "audio.wav",
+                wav_data,
+                role="source",
+                format_name="wav",
+                parent_paths=(),
+                extra={**wav_info, **provenance},
+            )
+        ]
+        if ogg_data is not None:
+            artifacts.append(
+                _artifact_candidate(
+                    "audio.ogg",
+                    ogg_data,
+                    role="derived",
+                    format_name="ogg",
+                    parent_paths=("audio.wav",),
+                    extra=provenance,
+                )
+            )
+
+        revision = metadata.get("model_revision")
+        effective: dict[str, object] = {
+            "prompt": parameters.prompt,
+            "duration": parameters.duration,
+            "steps": parameters.steps,
+            "ogg": parameters.ogg,
+            "model": self._model_name,
+            "mode": "text-to-audio",
+            "seed": resolved_seed,
+        }
+        return Result(
+            artifacts=tuple(artifacts),
+            actual_model_revision=revision if isinstance(revision, str) else None,
+            seed=resolved_seed,
             effective_parameters=effective,
         )
 
@@ -1501,6 +1977,10 @@ class StableAudioAdapter:
             except httpx.HTTPError:
                 raise _unverified_fault() from None
             if response.status_code == 404:
+                if self._protocol == _NATIVE_PROTOCOL:
+                    # Native requires a terminal job status; a lost job is not
+                    # proof of cancellation.
+                    raise _unverified_fault()
                 return
             if response.status_code == 200:
                 try:
