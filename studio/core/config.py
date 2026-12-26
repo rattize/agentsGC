@@ -31,6 +31,8 @@ import yaml
 
 Role = Literal["operator", "agent"]
 PROFILE_NAMES = ("mock", "fake-api", "managed")
+STABLE_AUDIO_PROTOCOLS = ("native", "extended")
+_STABLE_AUDIO_DRIVERS = frozenset({"stable-audio", "stable_audio"})
 
 SCOPES: dict[str, frozenset[str]] = {
     "operator": frozenset({"read", "generate", "asset:write", "asset:delete", "session"}),
@@ -294,6 +296,16 @@ def _parse_models(raw: object) -> tuple[Mapping[str, object], ...]:
     return tuple(models)
 
 
+def _is_stable_audio_backend(backend_id: str, body: Mapping[str, object]) -> bool:
+    backend_type = body.get("type")
+    if backend_type not in ("http", "stable-audio"):
+        return False
+    if backend_type == "stable-audio":
+        return True
+    driver = body.get("driver", backend_id)
+    return isinstance(driver, str) and driver in _STABLE_AUDIO_DRIVERS
+
+
 def _parse_backends(raw: object, profile: str) -> Mapping[str, Mapping[str, object]]:
     if raw is None:
         if profile in ("mock", "fake-api"):
@@ -307,6 +319,12 @@ def _parse_backends(raw: object, profile: str) -> Mapping[str, Mapping[str, obje
         body = _as_mapping(value, f"backends.{backend_id}")
         if "type" not in body:
             raise ConfigError(f"backends.{backend_id} needs a type")
+        if _is_stable_audio_backend(backend_id, body) and "protocol" in body:
+            protocol = body["protocol"]
+            if not isinstance(protocol, str) or protocol not in STABLE_AUDIO_PROTOCOLS:
+                raise ConfigError(
+                    f"backends.{backend_id}.protocol must be 'native' or 'extended'"
+                )
         parsed[backend_id] = body
     return parsed
 
@@ -462,6 +480,7 @@ __all__ = [
     "Principal",
     "Project",
     "SCOPES",
+    "STABLE_AUDIO_PROTOCOLS",
     "Settings",
     "load_settings",
     "token_digest",
