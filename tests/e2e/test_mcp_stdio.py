@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import queue
@@ -37,6 +38,7 @@ import uvicorn
 
 from studio.api import fixtures
 from studio.app import create_app
+from tests.integration.native_audio_support import native_audio_http_server
 from tests.integration.recheck_support import AUDIO_MODEL, audio_http_server
 from tests.integration.support import (
     AGENT,
@@ -1181,3 +1183,65 @@ def test_mcp_parity_while_a_successful_load_and_a_degraded_probe_overlap(
                 assert paths.count("/models/load") == 1
         finally:
             release_load.set()
+
+def test_mcp_native_inspection_carries_local_digest_provenance(tmp_path: Path) -> None:
+    """A16-D02: real stdio MCP sees native local-SHA provenance and bounds."""
+
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    token_path = _token_file(tmp_path, OPERATOR["Authorization"].split()[1])
+    with native_audio_http_server(tmp_path) as server:
+        with mcp(server.base_url, token_path) as client:
+            client.initialize()
+            submitted = _assert_success(
+                client.call_tool(
+                    "submit_job",
+                    {
+                        "project_id": "demo",
+                        "model": {"id": "stable-audio", "version": "1"},
+                        "parameters": {
+                            "prompt": "mcp native inspection",
+                            "duration": 1,
+                        },
+                        "idempotency_key": "a16-d02-mcp-native-01",
+                    },
+                ),
+                "submit_job",
+            )
+            job = _poll_job(client, submitted["id"])
+            assert job["state"] == "SUCCEEDED", job
+            assert job["artifact_ids"]
+            asset = _assert_success(
+                client.call_tool("get_asset", {"asset_id": job["artifact_ids"][0]}),
+                "get_asset",
+            )
+            assert asset["model_revision"] == (
+                "d4d3579395a8ac0df4ab13b5b1d7138ce7290f81"
+            )
+            inspection = _assert_success(
+                client.call_tool("inspect_asset", {"asset_id": asset["id"]}),
+                "inspect_asset",
+            )
+            assert_contract("Inspection", inspection)
+            metadata = inspection["metadata"]
+            assert metadata["digest_source"] == "local_sha256"
+            assert metadata["upstream_sha256_verified"] is False
+            assert metadata["sha256"] == hashlib.sha256(server.upstream.wav).hexdigest()
+            assert metadata["bytes"] == len(server.upstream.wav)
+
+            model = _assert_success(
+                client.call_tool(
+                    "get_model", {"model_id": "stable-audio", "version": "1"}
+                ),
+                "get_model",
+            )
+            duration = model["input_schema"]["properties"]["duration"]
+            assert (duration["maximum"], duration["default"]) == (3.0, 3.0)
+
+            # Native selects the unmodified API: no /models/load; one POST.
+            assert server.upstream.load_requests == []
+            assert "/models/load" not in server.upstream.paths
+            assert len(server.upstream.generate_requests) == 1
+            client.assert_no_fixture_exception()
+            client.assert_protocol_only()
+
