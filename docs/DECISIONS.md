@@ -435,3 +435,44 @@ adapter action.  The host lock, single GPU slot, fence ownership, managed-unit
 stop/quarantine verification and no-signal rule for external processes remain.
 Shared mode does not guarantee hardware exclusivity; it is not selected
 implicitly and adds no public API, enum, contract or database migration change.
+
+## D52 — Explicit Stable Audio protocol selection
+
+Stable Audio 3 integration supports two explicitly configured protocols and
+never probes or falls back between them.  `protocol: extended` is the default
+and freezes the existing fixture contract: `/health` `service_max_duration`,
+`POST /models/load`, `artifacts[]` metadata and mandatory upstream `sha256`
+verification.  `protocol: native` targets the unmodified pinned Stable Sound
+service (service revision `90d1df2`, OpenAPI `0.1.0`, implementation revision
+`4007b6f…`, Medium revision `d4d357…`).  Any explicit protocol other than the
+exact strings `native` or `extended` is a configuration error: Core settings
+loading raises `ConfigError` before `Container` creation, `Runtime.start()`,
+HTTP client construction, HTTP communication or unit actions; direct adapter
+construction also fails before creating a client.
+
+Native qualification reads its finite `service_max_duration` only from the
+matched, authenticated `GET /models` entry and requires model/repo/revision/
+implementation-revision pins, `cached: true` and `cuda_available: true`.
+Probe-local publication and readiness deadline/retry rules are unchanged.
+Native `load()` sends no `POST /models/load`; the upstream loads lazily in the
+generation job, so Studio `LOADING` is unit start plus readiness proof and
+Studio `RUNNING` begins before one `POST /audio/generate`.  Native progress maps
+`queued` to `submitted`/0%, `running` stages `loading`/`sampling`/`saving` to
+sanitised `RUNNING` stages, computes `sampling` percent from
+`completed_steps / effective steps`, and keeps `cancelling` running until a
+terminal state.  A lost acknowledgement stays `UPSTREAM_UNKNOWN` after exactly
+one POST; 404 or other errors never switch protocol or call `/models/load`.
+
+Native collection correlates the succeeded job id, effective parameters and
+upstream-resolved seed, then validates the documented `Artifact` metadata,
+matching model/repository/revision/implementation revision, exact requested
+`files[]` formats, positive declared bytes within the cap and actual downloaded
+length, plus independent WAV/OGG validation and fixed-path downloads.  Native
+has no upstream digest: it records local SHA-256 provenance with inspection
+metadata `digest_source: "local_sha256"` and
+`upstream_sha256_verified: false`.  Extended keeps strict upstream SHA-256
+verification.  Closed cancellation waits for `GET /jobs/{id}` terminal proof
+within its bounded window or returns `CLEANUP_UNVERIFIED`, leaving unit
+verification to Runtime.  No public API, schema, enum, database migration or
+GPU-policy change is introduced.
+

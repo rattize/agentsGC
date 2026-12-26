@@ -12,6 +12,10 @@ backends:
   stable-audio:
     type: http
     driver: stable-audio
+    # Explicit protocol: native (unmodified pinned service) or extended
+    # (existing fixture contract, default when omitted).  Never probed or
+    # switched automatically; any other value is rejected at config load.
+    protocol: native
     enabled: false
     # Dedicated loopback instance, not the existing shared service.
     base_url: http://127.0.0.1:8321
@@ -22,14 +26,16 @@ backends:
     # backend.  The unit is the only process tree Runtime may stop.
     unit: creation-stable-audio.service
     device_uuid: GPU-00000000-0000-0000-0000-000000000000
-    # Fixed model identity that health() verifies against GET /models.
-    # Set model_revision to the exact revision present in the dedicated
-    # read-only cache.  A mismatched revision is reported as degraded and
-    # load() fails closed with MODEL_UNAVAILABLE; leaving it empty means the
-    # revision is not pinned and the instance is not qualified for real use.
+    # Fixed model/service identity that health() verifies against the
+    # authenticated GET /models catalogue for protocol: native.
+    # Supported service revision: 90d1df244e613a47acd01950eac78fb506695f72
+    # (OpenAPI 0.1.0); implementation_revision is the upstream Stable Audio
+    # implementation pin.  Missing or mismatched pins are degraded and load()
+    # fails closed with MODEL_UNAVAILABLE before any generation POST.
     model: medium
     model_repo: stabilityai/stable-audio-3-medium
-    model_revision: REPLACE_WITH_PINNED_REVISION
+    model_revision: d4d3579395a8ac0df4ab13b5b1d7138ce7290f81
+    implementation_revision: 4007b6f2987bcb760626c2b4ae3e3541753984e9
     # Adapter-specific request settings.
     request_timeout_seconds: 5
     service_max_duration: 30
@@ -43,8 +49,10 @@ backends:
     # min(request_timeout_seconds, remaining); a response after the deadline is
     # rejected.  Only a connection refusal is retried; a read timeout, a
     # non-200 /health (no /models is sent) or a reachable-but-degraded service
-    # fails closed with MODEL_UNAVAILABLE before any /models/load or generation
-    # POST.  `0` means exactly one probe with no retry.
+    # fails closed with MODEL_UNAVAILABLE before any load or generation POST.
+    # protocol: native sends no POST /models/load; the model loads lazily in
+    # the generation job.  protocol: extended keeps POST /models/load and
+    # mandatory upstream sha256 metadata checks.  `0` means one probe.
     readiness_seconds: 5
     # The model is only advertised as ready after the operator records a
     # measured peak and marks the instance ready.  Replace this example value

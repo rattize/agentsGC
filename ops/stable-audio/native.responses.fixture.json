@@ -1,0 +1,270 @@
+{
+  "source": {
+    "service_revision": "90d1df244e613a47acd01950eac78fb506695f72",
+    "implementation_revision": "4007b6f2987bcb760626c2b4ae3e3541753984e9",
+    "openapi_compact_sha256": "4e7dec63c805eaf93ec6d636fc262c6847f7de0772d87973245ad795ec0365db"
+  },
+  "health": {
+    "status": "ok",
+    "cuda_available": true,
+    "default_model_cached": true,
+    "loaded_model": null
+  },
+  "models": {
+    "default_model": "medium",
+    "implementation_revision": "4007b6f2987bcb760626c2b4ae3e3541753984e9",
+    "idle_unload_seconds": 60,
+    "models": [
+      {
+        "id": "medium",
+        "repo": "stabilityai/stable-audio-3-medium",
+        "revision": "d4d3579395a8ac0df4ab13b5b1d7138ce7290f81",
+        "use": "music, SFX, ambience",
+        "official_max_duration": 380,
+        "service_max_duration": 120,
+        "cached": true,
+        "loaded": false
+      }
+    ]
+  },
+  "parameters": {
+    "prompt": "A short fixture chime",
+    "duration": 2.0,
+    "seed": 309003,
+    "steps": 8,
+    "model": "medium",
+    "mode": "text-to-audio",
+    "input_id": null,
+    "init_noise_level": null,
+    "regions": null,
+    "chunked_decode": null,
+    "ogg": false
+  },
+  "artifact": {
+    "artifact_id": "11111111-1111-4111-8111-111111111111",
+    "model": "medium",
+    "model_repo": "stabilityai/stable-audio-3-medium",
+    "model_revision": "d4d3579395a8ac0df4ab13b5b1d7138ce7290f81",
+    "implementation_revision": "4007b6f2987bcb760626c2b4ae3e3541753984e9",
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "duration_seconds": 2.0,
+    "sample_rate": 44100,
+    "channels": 2,
+    "peak_amplitude": 0.75,
+    "model_load_seconds": 10.5,
+    "model_load_peak_allocated_mib": 8909.5,
+    "inference_seconds": 0.75,
+    "inference_peak_allocated_mib": 5115.5,
+    "inference_peak_reserved_mib": 9382.0,
+    "files": [
+      {
+        "format": "wav",
+        "path": "artifacts/audio/11111111-1111-4111-8111-111111111111.wav",
+        "download_url": "/artifacts/11111111-1111-4111-8111-111111111111?format=wav",
+        "bytes": 176444
+      }
+    ]
+  },
+  "job_queued": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "queued",
+    "stage": "queued",
+    "completed_steps": 0,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:00Z",
+    "error": null,
+    "artifact": null
+  },
+  "job_loading": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "running",
+    "stage": "loading",
+    "completed_steps": 0,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:01Z",
+    "error": null,
+    "artifact": null
+  },
+  "job_sampling": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "running",
+    "stage": "sampling",
+    "completed_steps": 4,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:02Z",
+    "error": null,
+    "artifact": null
+  },
+  "job_saving": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "running",
+    "stage": "saving",
+    "completed_steps": 8,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:03Z",
+    "error": null,
+    "artifact": null
+  },
+  "job_cancelling": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "cancelling",
+    "stage": "sampling",
+    "completed_steps": 2,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:02Z",
+    "error": null,
+    "artifact": null
+  },
+  "job_cancelled": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "cancelled",
+    "stage": "cancelled",
+    "completed_steps": 2,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:03Z",
+    "error": null,
+    "artifact": null
+  },
+  "job_failed": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "failed",
+    "stage": "failed",
+    "completed_steps": 2,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:03Z",
+    "error": {
+      "code": "cuda_oom",
+      "message": "GPU memory exhausted. Try a shorter duration or a smaller model."
+    },
+    "artifact": null
+  },
+  "job_interrupted": {
+    "job_id": "11111111-1111-4111-8111-111111111111",
+    "status": "failed",
+    "stage": "failed",
+    "completed_steps": 2,
+    "parameters": {
+      "prompt": "A short fixture chime",
+      "duration": 2.0,
+      "seed": 309003,
+      "steps": 8,
+      "model": "medium",
+      "mode": "text-to-audio",
+      "input_id": null,
+      "init_noise_level": null,
+      "regions": null,
+      "chunked_decode": null,
+      "ogg": false
+    },
+    "created_at": "2026-12-26T00:00:00Z",
+    "updated_at": "2026-12-26T00:00:03Z",
+    "error": {
+      "code": "interrupted",
+      "message": "The service restarted during this job."
+    },
+    "artifact": null
+  }
+}

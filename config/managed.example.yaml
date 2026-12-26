@@ -44,6 +44,10 @@ backends:
     enabled: true
   stable-audio:
     type: http
+    # Explicit protocol selection: native (unmodified pinned Stable Sound
+    # service) or extended (existing fixture protocol, default when omitted).
+    # Any other value fails configuration loading before Runtime.start().
+    protocol: native
     enabled: false
     base_url: http://127.0.0.1:8321
     token_file: /etc/creation-studio/stable-audio.token
@@ -51,7 +55,8 @@ backends:
     device_uuid: GPU-00000000-0000-0000-0000-000000000000
     model: medium
     model_repo: stabilityai/stable-audio-3-medium
-    model_revision: REPLACE_WITH_PINNED_REVISION
+    model_revision: d4d3579395a8ac0df4ab13b5b1d7138ce7290f81
+    implementation_revision: 4007b6f2987bcb760626c2b4ae3e3541753984e9
     request_timeout_seconds: 5
     service_max_duration: 30
 

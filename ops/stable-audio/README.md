@@ -3,11 +3,87 @@
 Creation Studio talks to Stable Audio over HTTP through
 `studio/backends/stable_audio/`.  The adapter is **disabled by default** and the
 standard test suite never contacts a real service: it drives the adapter through
-`httpx.MockTransport` against the non-secret fixture in
-[`openapi.fixture.yaml`](openapi.fixture.yaml).
+`httpx.MockTransport` against the non-secret fixtures in
+[`openapi.fixture.yaml`](openapi.fixture.yaml) (extended protocol) and
+[`openapi.native.fixture.json`](openapi.native.fixture.json) /
+[`native.responses.fixture.json`](native.responses.fixture.json) (native
+protocol).  No credentials, prompts, host paths or model weights are included.
 
 Real generation is **out of scope for this implementation phase**.  A16 is a
 separate operator-run hardware gate.  No model weights are downloaded here.
+
+## Protocol selection (A16-D02)
+
+`protocol: native | extended` is selected explicitly by operator configuration;
+the adapter never probes or falls back between protocols.  Omitted means
+`extended`, preserving every existing fixture assertion and mandatory upstream
+`sha256` verification.  Any explicit value that is not exactly `native` or
+`extended` (empty, wrong case, whitespace-padded, non-string or unknown) is
+rejected by Core configuration loading (`studio/core/config.py`) with
+`ConfigError` before `Container` creation, `Runtime.start()`, HTTP client
+creation, HTTP communication or any unit start/stop.  Constructing
+`StableAudioAdapter` directly with an invalid protocol also fails before a
+client is created.
+
+| Protocol | Supported service | Load semantics | Limits source | Artifact provenance |
+|---|---|---|---|---|
+| `extended` (default) | Existing frozen fixture contract | readiness probe then one `POST /models/load` | `/health` `service_max_duration` (probe-local) | upstream `sha256` mandatory and verified |
+| `native` (opt-in) | Unmodified pinned Stable Sound service (`90d1df244e613a47acd01950eac78fb506695f72`, OpenAPI `0.1.0`, implementation revision `4007b6f2987bcb760626c2b4ae3e3541753984e9`; Medium `d4d3579395a8ac0df4ab13b5b1d7138ce7290f81`) | readiness/qualification only; no `POST /models/load`; model loads lazily inside the generation job | matched authenticated `GET /models` entry only, finite in `[0.5, 600]` | local SHA-256 only; inspection metadata marks `digest_source: "local_sha256"`, `upstream_sha256_verified: false` |
+
+Native qualification requires configured `model`, `model_repo`, `model_revision`
+and `implementation_revision`.  Missing/mismatched pins, absent/uncached model,
+`cuda_available` not true, unacceptable `/health` status, malformed/401/403
+catalogue or an invalid/missing/boolean/non-finite bound are degraded or
+offline and never qualify a bound; `load()` fails with `MODEL_UNAVAILABLE`
+before any generation POST.  Native `GET /health` fields are `status`,
+`cuda_available`, `default_model_cached` and `loaded_model`; it has no
+`service_max_duration`.  Native `GET /models` has top-level `default_model`,
+`implementation_revision`, `idle_unload_seconds` and `models[]` entries with
+`id`, `repo`, `revision`, `use`, `official_max_duration`,
+`service_max_duration`, `cached` and `loaded`.
+
+Native `load()` does not send `POST /models/load` and does not claim the model
+was loaded: Studio `LOADING` is managed unit start plus the authenticated
+readiness/qualification probe, and Studio `RUNNING` starts before one
+`POST /audio/generate`.  Native job `queued` maps to `submitted`/0%; `running`
+stages `loading`, `sampling` and `saving` map to sanitised `RUNNING` progress
+stages; `sampling` percent is `completed_steps / effective steps` (native has
+no `total_steps`); `cancelling` stays a running poll state until terminal.
+Succeeded jobs are correlated by `job_id`, effective parameters and the
+upstream-resolved seed (including random seeds), then `GET
+/artifacts/{id}/metadata` is validated as the documented `Artifact`:
+`artifact_id == job_id`, matching model/repo/revision/implementation revision,
+matching parameters/seed, exact requested `files[]` formats without duplicates
+or unknown formats, required field types, positive declared `bytes` within the
+size cap and equal to the actual downloaded length.  `path`/`download_url` are
+never followed.  WAV/OGG independent validation, content-type checks, staging
+isolation and all-or-nothing writes are retained.  Native files[] has no
+upstream digest; local SHA-256 is computed from the downloaded bytes and
+exposed as provenance.  Extended keeps mandatory upstream digest verification.
+
+Cancellation uses `POST /jobs/{id}/cancel` then `GET /jobs/{id}` terminal
+confirmation inside the existing bounded window; unconfirmed cancellation
+returns `CLEANUP_UNVERIFIED` so Runtime stops/verifies only the dedicated unit.
+Native lazy loading may not be interruptible until the next safe point; the
+adapter never fabricates cancellation proof.  A lost `POST /audio/generate`
+acknowledgement remains `UPSTREAM_UNKNOWN` after exactly one POST; 404 or any
+other error never switches protocol or attempts `/models/load`.
+
+## Pinned service identity evidence
+
+The approved proposal recorded the live read-only capture of the pinned
+service's `/openapi.json` as compact-JSON SHA-256
+`4e7dec63c805eaf93ec6d636fc262c6847f7de0772d87973245ad795ec0365db`.
+The local Stable Sound repository checkout at
+`90d1df244e613a47acd01950eac78fb506695f72` is clean and defines
+`UPSTREAM_REVISION = 4007b6f2987bcb760626c2b4ae3e3541753984e9`.  Importing its
+FastAPI application offline with inference modules stubbed produces an OpenAPI
+document whose compact JSON SHA-256 is exactly the same `4e7dec63…` value,
+which proves the committed `openapi.native.fixture.json` matches both the
+pinned source and the recorded live capture.  The live listener was not
+running during this implementation turn, so no new live request was made and
+no external repository was modified.  Hardware acceptance remains a separate
+operator-approved run.
 
 ## Keep the existing service untouched
 
@@ -87,17 +163,26 @@ query), the invalid adapter is never probed, its models are advertised as
 
 1. `GET /health` must be reachable.  For this GPU-lane model
    `cuda_available` must be `true`; a missing or false flag is `degraded`.
-   The observed `service_max_duration` is **probe-local**: it is reported in
-   `last_health` but is not published as the advertised bound unless the whole
-   probe (health and catalogue) is fully `ok`.
-2. `GET /models` must contain the configured `model_repo` with
-   `model_revision` and `cached: true`.  An empty list, a missing model, an
-   uncached model or a revision mismatch is `degraded`.  A transport failure is
-   `offline`.
+   In `extended` the observed `service_max_duration` is **probe-local**: it is
+   reported in `last_health` but is not published as the advertised bound
+   unless the whole probe (health and catalogue) is fully `ok`.  In `native`
+   `/health` is never a source of bounds; native additionally requires a
+   JSON `200` body with acceptable `status` (`ok`/`healthy`/`ready`) and
+   `cuda_available: true`.
+2. `GET /models` must contain the configured model.  `extended` matches
+   `model_repo`, `model_revision` and `cached: true`.  `native` requires exact
+   `id == model`, `repo == model_repo`, pinned `revision`, `cached: true`,
+   top-level `implementation_revision` equal to the pinned
+   `implementation_revision`, and a populated finite `service_max_duration` in
+   `[0.5, 600]`.  An empty list, missing/mismatched model, uncached model,
+   revision/implementation mismatch or invalid bound is `degraded`.  A
+   transport failure is `offline`.
 
 `load()` uses the same probe and fails closed with `MODEL_UNAVAILABLE` before
-`POST /models/load` when the catalogue is empty, the model is uncached or the
-revision differs.  `describe()` never performs I/O and advertises
+any load or generation POST when the catalogue/model/pins/bound are invalid.
+In `extended` it then sends one `POST /models/load`; in `native` it sends none
+and publishes the probe's bound after a fully `ok` readiness probe.  `describe()`
+never performs I/O and advertises
 `duration.maximum = min(30, configured service_max_duration, observed
 service_max_duration)` while the observed bound is **qualified**; before that it
 uses the configured value.  The advertised `duration.default` is clamped into
@@ -144,7 +229,7 @@ service that is already listening, and fails closed instead of blocking.
 
 | Observation during readiness | Result |
 |---|---|
-| transient connection refusal, then an authenticated `ok` probe | exactly one `POST /models/load`, then one generation POST |
+| transient connection refusal, then an authenticated `ok` probe | extended: exactly one `POST /models/load` then one generation POST; native: one generation POST, no `/models/load` |
 | persistent refusal/stop until the window ends | `MODEL_UNAVAILABLE`, zero load and generation POSTs; Runtime stops the owned unit |
 | `/health` or `/models` does not complete inside the window (including a trickled body) | `MODEL_UNAVAILABLE`, zero load and generation POSTs; the in-flight exchange is cancelled and a `/health` that consumed the window skips the catalogue GET |
 | missing/malformed token file | `MODEL_UNAVAILABLE` before any request |
@@ -192,15 +277,17 @@ flag are published together; neither is changed by a probe that did not fully
 succeed:
 
 - `qualified` is `false` when the adapter is constructed and at the start of
-  every `load()` attempt; a failed `POST /models/load` leaves it `false`, so the
+  every `load()` attempt; a failed load (`POST /models/load` in extended, or
+  the readiness/qualification probe in native) leaves it `false`, so the
   configured/service bound (30 s) stays advertised even though the probe saw a
   smaller value;
-- a successful `POST /models/load` publishes the value observed by the probe
-  that preceded it and sets the flag; a later failed generation does **not**
-  revoke it, so a load that succeeded keeps publishing the real bound;
+- a successful load publishes the value observed by the probe that preceded it
+  and sets the flag; a later failed generation does **not** revoke it, so a
+  load that succeeded keeps publishing the real bound;
 - a fully `ok` authenticated `health()` probe (health 200, catalogue 200, CUDA,
-  cached and pinned revision) also publishes the observed bound, which keeps the
-  recovered-service catalogue refresh working without any load;
+  cached and pinned revision/implementation revision and valid native bound)
+  also publishes the observed bound, which keeps the recovered-service
+  catalogue refresh working without any load;
 - a **failed or degraded** probe (a `503` catalogue, a CUDA/cache/revision
   mismatch, a late or cancelled response) publishes nothing: the previously
   qualified value and flag stay untouched.  A diagnostic `GET /v1/backends`
@@ -258,9 +345,9 @@ change.
 | `describe` | none (configuration only; never starts inference) |
 | `cold_start_ready` | none (enabled/unit/endpoint/credentials/revision only) |
 | `health` | `GET /health`, `GET /models` with the bearer token; verifies CUDA, cache, repo and revision |
-| `load` | `GET /health`, then `GET /models` only after a `200` health (each complete exchange, body included, is bounded by one monotonic `readiness_seconds` deadline; only a connection refusal is retried), then one `POST /models/load` |
+| `load` | `GET /health`, then `GET /models` only after a `200` health (each complete exchange, body included, is bounded by one monotonic `readiness_seconds` deadline; only a connection refusal is retried). Extended then sends one `POST /models/load`; native sends no load POST (lazy load in the generation job) |
 | `run` | exactly one `POST /audio/generate`, then `GET /jobs/{id}` polling |
-| collect | `GET /artifacts/{id}/metadata`, then `GET /artifacts/{id}?format=wav` (and `ogg` when requested) |
+| collect | `GET /artifacts/{id}/metadata`, then `GET /artifacts/{id}?format=wav` (and `ogg` when requested); extended requires `artifacts[]` + upstream `sha256`; native validates the documented `Artifact`/`files[]` and records local SHA-256 provenance |
 | `cancel` | `POST /jobs/{id}/cancel`, then `GET /jobs/{id}` confirmation |
 | `unload` | `POST /models/unload` (409 is non-fatal) |
 
@@ -287,8 +374,14 @@ Hardening rules implemented by the adapter:
 - WAV is validated as RIFF/WAVE PCM16 with a final `data` chunk whose declared
   size equals the actual bytes; OGG is validated as real Ogg pages (capture
   pattern, segment table, CRC, BOS/EOS and page sequencing), not a header stub;
-- the metadata entry must name the requested format, the exact byte count and
-  SHA-256, and a compatible media type; missing entries are rejected;
+- extended metadata entries must name the requested format, the exact byte
+  count and SHA-256, and a compatible media type; missing entries are rejected;
+- native `Artifact` metadata must type-check required fields, correlate
+  `artifact_id == job_id`, model/repo/revision/implementation revision,
+  effective parameters and resolved seed, contain exactly the requested
+  `files[]` formats with positive declared bytes equal to the downloaded length
+  within the cap, and mark inspection metadata with
+  `digest_source: "local_sha256"` and `upstream_sha256_verified: false`;
 - nothing is written below `plan.staging` until every requested artifact has
   passed validation, so a broken OGG never leaves a partial WAV;
 - cancellation that cannot be confirmed raises `CLEANUP_UNVERIFIED` so Runtime

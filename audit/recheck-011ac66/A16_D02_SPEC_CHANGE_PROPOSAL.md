@@ -1,6 +1,6 @@
 # Specification change proposal A16-D02 — native Stable Audio protocol
 
-- **Status**: Proposed — pending maintainer approval
+- **Status**: Approved — maintainer approval recorded 2026-12-26 (c8581bc proposal)
 - **Topic**: `a16-d02-native-stable-audio`
 - **Base**: `2446b719bc36e9304eb13e1e88b485cd0fe898cf`
   (`fix/recheck-ddfcf78`), amended proposal after maintainer review: Core
@@ -241,3 +241,9 @@ after this native Stable Audio interoperability change.
 5. Approve adding the native OpenAPI/response fixtures and implementation,
    followed by the full offline gate and separately committed real-service
    acceptance.  No external service repository edit is requested or made.
+
+**Approval result**: Approved on 2026-12-26 for the revision `c8581bc`:
+Core pre-start protocol validation, Studio native support, retention of the
+extended protocol, specification/fixture/regression updates and the full
+offline gate.  Real-hardware acceptance remains a separate approval and was
+not run in this turn.
