@@ -151,3 +151,11 @@ tests/           core / runtime / backends / integration / e2e
 ops/             systemd unit と Stable Audio の運用例
 docs/            仕様、進捗、判断、統合・引渡し記録
 ```
+
+## ライセンスとクレジット
+
+Creation Studio 本体は [Apache License 2.0](LICENSE) で提供します。
+フォークや改変版を公開・配布する場合は、ライセンスのコピーと該当する著作権表示を
+残し、変更したファイルには変更を明記してください。[NOTICE](NOTICE) のクレジットは
+配布物の NOTICE、ソース、付属文書など、ライセンス第4条で認められた場所に掲載してください。
+外部の依存ライブラリやモデルにはそれぞれの利用条件が適用されます。
